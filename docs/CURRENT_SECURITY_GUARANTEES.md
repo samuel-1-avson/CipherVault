@@ -29,13 +29,21 @@ and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
 - Historical v1 snapshots and v2 heads remain Ed25519-signed and keep verifying
   under their original rules. `ciphervault migrate pq --kit <file>` re-roots a
   legacy vault and re-encrypts every **locally retained** snapshot under fresh
-  epochs; it writes a v2 kit next to the v1 kit for recovery. It does not delete
-  operator-held X25519 envelopes for the old snapshots; those remain exposed
-  until an operator-side expiry proves they were dropped everywhere (Phase 3b).
+  epochs; it writes a v2 kit next to the v1 kit for recovery.
+  `ciphervault recovery expire --kit <file> --keep N` then signs an
+  `ExpiryCommitment` and asks every configured operator to remove the named
+  envelopes and tombstone the named objects before deleting them. The command
+  requires a verified signed receipt from each operator and aborts on a partial
+  set; a tombstone stops mesh repair from resurrecting deleted ciphertext on an
+  operator that has applied the commitment. A receipt is an operator
+  attestation, not cryptographic proof of deletion: a malicious or compromised
+  operator can lie, and one operator that withholds its receipt leaves the
+  exposure alive.
 - Phase 1 protects envelopes created after the upgrade. X25519 envelopes
   already recorded by operators for older snapshots remain harvest-now-
-  decrypt-later exposed; only re-encrypting that content under fresh epochs
-  (Phase 3) removes that exposure.
+  decrypt-later exposed until both steps happen: re-encrypting the content
+  under fresh epochs (Phase 3) removes the local copy, and operator-side expiry
+  removes the replicated old envelopes and chunks.
 - PIV hardware tokens cannot produce ML-DSA, so `init --hardware-token` keeps
   the legacy v1 suite and prints a warning. Hybrid recovery-set creation fails
   closed for a PQ vault on the hardware path.

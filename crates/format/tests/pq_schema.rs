@@ -7,8 +7,9 @@
 use ciphervault_crypto::pq::{open_hybrid, seal_hybrid, HybridSigningKey};
 use ciphervault_crypto::{generate_signing_key, RecoverySecret, VaultEpochKey};
 use ciphervault_format::{
-    to_canonical_cbor, CompactedRecoveryLog, DeviceCertificate, EpochEnvelope, GenesisRecord,
-    HeadRecord, SnapshotRecord, Suite, HEAD_RECORD_VERSION_PQ, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
+    to_canonical_cbor, CompactedRecoveryLog, DeviceCertificate, EpochEnvelope, ExpiryCommitment,
+    ExpiryReceipt, GenesisRecord, HeadRecord, SnapshotRecord, Suite, HEAD_RECORD_VERSION_PQ,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
 };
 
 fn recovery_material() -> (RecoverySecret, HybridSigningKey, Vec<u8>, HybridSigningKey) {
@@ -277,4 +278,93 @@ fn compacted_recovery_log_binds_the_retained_cids() {
     let mut wrong_tool = commitment.clone();
     wrong_tool.signature.clear();
     assert!(wrong_tool.sign(&ed_root).is_err());
+}
+
+#[test]
+fn expiry_commitment_and_receipt_bind_every_field() {
+    let (root_material, root, _kem_public, _device) = recovery_material();
+    let locator = vec![3u8; 32];
+    let mut commitment = ExpiryCommitment {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vec![7u8; 32],
+        locator: locator.clone(),
+        snapshot_ids: vec![vec![4u8; 32]],
+        epochs: vec![2],
+        envelope_cids: vec![vec![5u8; 32]],
+        object_cids: vec![vec![6u8; 32]],
+        created_at_utc: 1,
+        signature: Vec::new(),
+    };
+    commitment.sign_pq(&root).unwrap();
+    assert!(commitment.verify(&root.to_verifying_bytes()).is_ok());
+
+    let mut tampered_snapshot = commitment.clone();
+    tampered_snapshot.snapshot_ids[0][0] ^= 1;
+    assert!(tampered_snapshot.verify(&root.to_verifying_bytes()).is_err());
+
+    let mut tampered_object = commitment.clone();
+    tampered_object.object_cids[0][0] ^= 1;
+    assert!(tampered_object.verify(&root.to_verifying_bytes()).is_err());
+
+    let mut tampered_locator = commitment.clone();
+    tampered_locator.locator[0] ^= 1;
+    assert!(tampered_locator.verify(&root.to_verifying_bytes()).is_err());
+
+    let mut repeated = commitment.clone();
+    repeated.object_cids.push(repeated.snapshot_ids[0].clone());
+    assert!(repeated.verify(&root.to_verifying_bytes()).is_err());
+
+    let mut no_targets = commitment.clone();
+    no_targets.envelope_cids.clear();
+    no_targets.object_cids.clear();
+    assert!(no_targets.verify(&root.to_verifying_bytes()).is_err());
+
+    // The v1 helper refuses a v2 commitment.
+    let ed_root = root_material.derive_recovery_signing_key().unwrap();
+    let mut wrong_tool = commitment.clone();
+    wrong_tool.signature.clear();
+    assert!(wrong_tool.sign(&ed_root).is_err());
+
+    // A legacy commitment still verifies with the v1 recovery key.
+    let mut legacy = ExpiryCommitment {
+        version: PROTOCOL_VERSION,
+        vault_id: vec![7u8; 32],
+        locator,
+        snapshot_ids: vec![vec![4u8; 32]],
+        epochs: vec![2],
+        envelope_cids: vec![vec![5u8; 32]],
+        object_cids: Vec::new(),
+        created_at_utc: 1,
+        signature: Vec::new(),
+    };
+    legacy.sign(&ed_root).unwrap();
+    assert!(legacy.verify(&ed_root.verifying_key().to_bytes()).is_ok());
+
+    let mut receipt = ExpiryReceipt {
+        version: PROTOCOL_VERSION_PQ,
+        operator_id: "operator-test".into(),
+        locator: vec![3u8; 32],
+        commitment_cid: vec![7u8; 32],
+        deleted_envelopes: vec![vec![5u8; 32]],
+        deleted_objects: vec![vec![6u8; 32]],
+        already_absent: Vec::new(),
+        created_at_utc: 1,
+        signature: Vec::new(),
+    };
+    let operator_key = generate_signing_key();
+    receipt.sign(&operator_key).unwrap();
+    assert!(receipt
+        .verify(&operator_key.verifying_key().to_bytes())
+        .is_ok());
+
+    let mut tampered_receipt = receipt.clone();
+    tampered_receipt.deleted_objects[0][0] ^= 1;
+    assert!(tampered_receipt
+        .verify(&operator_key.verifying_key().to_bytes())
+        .is_err());
+
+    let other_operator = generate_signing_key();
+    assert!(receipt
+        .verify(&other_operator.verifying_key().to_bytes())
+        .is_err());
 }

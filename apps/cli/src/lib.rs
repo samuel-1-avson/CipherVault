@@ -2380,6 +2380,33 @@ enum RecoverySubcommand {
         )]
         operator: Vec<String>,
     },
+
+    /// Retire old snapshots, envelopes and object ciphertext from operators
+    Expire {
+        #[arg(short, long, help = "Path to the emergency recovery kit text file")]
+        kit: Option<PathBuf>,
+
+        #[arg(
+            long,
+            default_value = "1",
+            help = "Number of newest snapshots to retain (the active head is always retained)"
+        )]
+        keep: usize,
+
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "URL",
+            help = "Operator endpoints to expire from (default: configured fleet)"
+        )]
+        operator: Vec<String>,
+
+        #[arg(
+            long,
+            help = "Print the retirement set without contacting any operator"
+        )]
+        dry_run: bool,
+    },
 }
 
 /// Library entry point shared by the `ciphervault` and `cv` binary shims.

@@ -675,6 +675,20 @@ pub async fn post_recovery_compact(
     })))
 }
 
+/// Apply a recovery-key-signed expiry commitment. Returns the operator's
+/// signed receipt as canonical CBOR.
+pub async fn post_recovery_expire(
+    State(state): State<Arc<OperatorState>>,
+    Path(locator): Path<String>,
+    body: Bytes,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    let receipt = bounded_io(move || state.expire_recovery_records(&locator, &body))
+        .await?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    ciphervault_format::to_canonical_cbor(&receipt)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 /// Intentionally anonymous: the 32-byte locator is a KDF-derived capability
 /// (`derive_recovery_locator`, 256-bit, unenumerable without the recovery
 /// secret), and clean-machine recovery has no session by definition.

@@ -1687,3 +1687,163 @@ fn compact_recovery_log_drops_superseded_records_and_keeps_appends_working() {
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn expiry_removes_envelopes_and_objects_and_returns_a_verifiable_receipt() {
+    use ciphervault_crypto::RecoverySecret;
+    use ciphervault_format::{
+        compute_digest, to_canonical_cbor, EpochEnvelope, ExpiryCommitment,
+    };
+
+    let root = std::env::temp_dir().join(format!("cv-pq-expire-{}", rand::random::<u128>()));
+    let op_key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), op_key.clone());
+    let vault_id = vec![0x52u8; 32];
+    let locator_hex = "d".repeat(64);
+    let locator_bytes = hex::decode(&locator_hex).unwrap();
+
+    let root_material = RecoverySecret::generate();
+    let r_sk = root_material.derive_recovery_signing_key().unwrap();
+    let (_, r_enc) = root_material.derive_recovery_encryption_keys().unwrap();
+
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_sk.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: r_enc.as_bytes().to_vec(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![1u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign(&r_sk).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&genesis).unwrap())
+        .is_ok());
+
+    let device = ciphervault_crypto::generate_signing_key();
+    let mut cert = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![2u8; 32],
+        device_signing_pk: device.verifying_key().to_bytes().to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1,
+        signature: Vec::new(),
+    };
+    cert.sign(&r_sk).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&cert).unwrap())
+        .is_ok());
+
+    let mut envelope = EpochEnvelope {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        epoch: 1,
+        recipient_fingerprint: vec![0x77u8; 32],
+        sealed_epoch_key: vec![0x88u8; 96],
+        created_at_utc: 1,
+        signer_device_id: vec![0xCCu8; 32],
+        signature: Vec::new(),
+    };
+    envelope.sign(&device).unwrap();
+    let envelope_record = to_canonical_cbor(&envelope).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &envelope_record)
+        .is_ok());
+
+    for counter in 1..=3u64 {
+        let mut head = HeadRecord {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.clone(),
+            snapshot_id: vec![counter as u8; 32],
+            parent_snapshot_ids: Vec::new(),
+            closure_digest: vec![7u8; 32],
+            device_id: vec![0xCCu8; 32],
+            device_counter: counter,
+            authority_generation: None,
+            signature: Vec::new(),
+        };
+        head.sign(&device).unwrap();
+        assert!(state
+            .append_recovery_record(&locator_hex, &to_canonical_cbor(&head).unwrap())
+            .is_ok());
+    }
+
+    let payload = b"old snapshot object ciphertext";
+    let object_cid = compute_digest(payload);
+    let object_hex = hex::encode(object_cid);
+    state.put_object(&object_hex, payload).unwrap();
+
+    let envelope_cid = compute_digest(&envelope_record);
+    let mut commitment = ExpiryCommitment {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        locator: locator_bytes,
+        snapshot_ids: vec![vec![1u8; 32]],
+        epochs: vec![1],
+        envelope_cids: vec![envelope_cid.to_vec()],
+        object_cids: vec![object_cid.to_vec()],
+        created_at_utc: 10,
+        signature: Vec::new(),
+    };
+    commitment.sign(&r_sk).unwrap();
+
+    // The active head (snapshot 3) cannot be retired.
+    let mut active = commitment.clone();
+    active.snapshot_ids = vec![vec![3u8; 32]];
+    active.signature.clear();
+    active.sign(&r_sk).unwrap();
+    assert!(state
+        .expire_recovery_records(&locator_hex, &to_canonical_cbor(&active).unwrap())
+        .is_err());
+
+    // Genesis/head/certificate records are not envelopes and cannot be named.
+    let mut authority = commitment.clone();
+    authority.envelope_cids = vec![compute_digest(&to_canonical_cbor(&genesis).unwrap()).to_vec()];
+    authority.object_cids.clear();
+    authority.signature.clear();
+    authority.sign(&r_sk).unwrap();
+    assert!(state
+        .expire_recovery_records(&locator_hex, &to_canonical_cbor(&authority).unwrap())
+        .is_err());
+
+    let commitment_bytes = to_canonical_cbor(&commitment).unwrap();
+    let receipt = state
+        .expire_recovery_records(&locator_hex, &commitment_bytes)
+        .unwrap();
+    assert_eq!(receipt.deleted_envelopes, vec![envelope_cid.to_vec()]);
+    assert_eq!(receipt.deleted_objects, vec![object_cid.to_vec()]);
+    receipt.verify(&op_key.verifying_key().to_bytes()).unwrap();
+    assert!(!state
+        .get_recovery_records(&locator_hex)
+        .iter()
+        .any(|r| r.as_slice() == envelope_record.as_slice()));
+    assert!(state.get_object(&object_hex).is_none());
+    assert!(state.put_object(&object_hex, payload).is_err());
+    assert!(state.is_object_expired(&object_hex));
+
+    // Re-applying the same commitment is idempotent and reports the targets
+    // as already absent; nothing is deleted twice.
+    let replay = state
+        .expire_recovery_records(&locator_hex, &commitment_bytes)
+        .unwrap();
+    assert!(replay.deleted_envelopes.is_empty());
+    assert!(replay
+        .already_absent
+        .iter()
+        .any(|cid| cid.as_slice() == object_cid.as_slice()));
+
+    // Tombstones and the rewritten log survive an operator restart.
+    drop(state);
+    let reopened = legacy_state("test".into(), root.clone(), op_key);
+    assert!(reopened.is_object_expired(&object_hex));
+    assert!(reopened.get_object(&object_hex).is_none());
+    assert!(!reopened
+        .get_recovery_records(&locator_hex)
+        .iter()
+        .any(|r| r.as_slice() == envelope_record.as_slice()));
+
+    fs::remove_dir_all(root).unwrap();
+}

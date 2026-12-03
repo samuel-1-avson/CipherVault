@@ -25,6 +25,7 @@ pub(crate) mod project;
 pub(crate) mod push;
 pub(crate) mod recover;
 pub(crate) mod recovery_compact;
+pub(crate) mod recovery_expire;
 pub(crate) mod recovery_key;
 pub(crate) mod recovery_kit;
 pub(crate) mod release;
@@ -302,6 +303,12 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 keep,
                 operator,
             } => recovery_compact::cmd_recovery_compact(kit, keep, operator).await,
+            RecoverySubcommand::Expire {
+                kit,
+                keep,
+                operator,
+                dry_run,
+            } => recovery_expire::cmd_recovery_expire(kit, keep, operator, dry_run).await,
         },
         crate::Commands::AgentLog { sub } => cmd_agent_log(sub).await,
         crate::Commands::Token { sub } => cmd_token(sub).await,
