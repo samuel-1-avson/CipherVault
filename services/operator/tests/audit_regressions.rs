@@ -204,7 +204,9 @@ fn lease_owner_cannot_be_reassigned_or_renewed_by_another_vault() {
     let renewed = restarted
         .renew_owned_lease_with_voucher(&receipt.lease_id, 30, 100, &owner, None)
         .unwrap();
-    renewed.verify(&key.verifying_key().to_bytes()).unwrap();
+    renewed
+        .verify_with_key_hex(&restarted.operator_hybrid_pk_hex())
+        .unwrap();
     assert_eq!(restarted.list_leases_for_vault(&owner).len(), 1);
     assert!(restarted.list_leases_for_vault(&attacker).is_empty());
     drop(restarted);
@@ -267,15 +269,21 @@ fn first_genesis_is_atomic_and_torn_tail_is_recovered_before_append() {
     drop(state);
     let state = strict_state(&root, &generate_signing_key());
     assert!(state.get_recovery_page(&locator, 0).is_err());
+    // The append repairs the torn tail. The record itself is already present,
+    // so the idempotent path returns the existing sequence and writes no copy.
     assert_eq!(
         state
             .append_recovery_record(&locator, &committed[0])
             .unwrap(),
-        2
+        1
     );
     assert_eq!(
         state.get_recovery_page(&locator, 0).unwrap().records,
-        vec![committed[0].clone(), committed[0].clone()]
+        vec![committed[0].clone()]
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        4 + committed[0].len() as u64
     );
     drop(state);
     std::fs::remove_dir_all(root).unwrap();

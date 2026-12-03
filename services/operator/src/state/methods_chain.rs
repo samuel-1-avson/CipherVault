@@ -60,10 +60,14 @@ impl OperatorState {
         fs::create_dir_all(data_dir.join("objects")).expect("operator data dir must be creatable");
         fs::create_dir_all(data_dir.join("recovery")).expect("operator data dir must be creatable");
         fs::create_dir_all(data_dir.join("leases")).expect("operator data dir must be creatable");
+        let ml_dsa_seed = load_or_create_operator_ml_dsa_seed(&data_dir);
+        let hybrid_signing_key =
+            ciphervault_crypto::pq::HybridSigningKey::from_seeds(signing_key.to_bytes(), ml_dsa_seed);
 
         let mut state = Self {
             operator_id,
             signing_key,
+            hybrid_signing_key,
             data_dir,
             security,
             identity_lock: Mutex::new(()),
@@ -305,4 +309,43 @@ impl OperatorState {
             }
         }
     }
+}
+
+/// Loads the operator's independent 32-byte ML-DSA seed, creating it with
+/// owner-only permissions on first start. The seed is not derived from the
+/// Ed25519 key: a compromise of the classical half must not yield the PQ half.
+fn load_or_create_operator_ml_dsa_seed(data_dir: &std::path::Path) -> [u8; 32] {
+    const SEED_FILE: &str = "operator_mldsa.seed";
+    let path = data_dir.join(SEED_FILE);
+    if path.is_file() {
+        let bytes = std::fs::read(&path).expect("operator ML-DSA seed must be readable");
+        return bytes
+            .try_into()
+            .expect("operator ML-DSA seed must be exactly 32 bytes");
+    }
+
+    let seed: [u8; 32] = rand::random();
+    let tmp = path.with_extension(format!("tmp-{}", rand::random::<u128>()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .expect("operator ML-DSA seed temp must be creatable");
+    {
+        use std::io::Write as _;
+        file.write_all(&seed)
+            .expect("operator ML-DSA seed must be writable");
+    }
+    file.sync_all().expect("operator ML-DSA seed must fsync");
+    drop(file);
+    #[cfg(windows)]
+    ciphervault_file_lock::lock_secret_file(&tmp)
+        .expect("operator ML-DSA seed ACL must be owner-only");
+    std::fs::rename(&tmp, &path).expect("operator ML-DSA seed must be persisted");
+    seed
 }

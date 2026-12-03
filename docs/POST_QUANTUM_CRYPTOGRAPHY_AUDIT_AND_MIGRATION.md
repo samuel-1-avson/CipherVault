@@ -430,10 +430,18 @@ expiry is implemented and completed.
 ### Phase 4 - transport and account plane
 
 - DPoP: add `bind_pubkey_hybrid_hex` claim and accept it alongside the existing
-  Ed25519 claim during a transition window.
-- Operator vouchers/leases/PoS: algorithm-tagged hex signature blobs.
+  Ed25519 claim during a transition window (planned).
+- Operator vouchers/leases/PoS: **implemented in this change.** `/v1/info`
+  advertises `operator_hybrid_signing_pk_hex` plus an Ed25519-signed
+  `operator_hybrid_key_signature_hex` over
+  `(operator_id, operator_signing_pk_hex, hybrid_pk)` in domain
+  `operator_hybrid_key`; vouchers, leases and PoS receipts are emitted as
+  `cvpq1:` CVSP blobs; the voucher ledger accepts either the legacy Ed25519
+  issuer or the CVSP issuer, selecting the verifier from the signature tag, so
+  outstanding Ed25519 vouchers drain without a flag day. The ML-DSA seed is
+  independent (`operator_mldsa.seed`), never derived from the Ed25519 key.
 - Transparency log: ML-DSA-65 checkpoint signature alongside Ed25519 (C2SP
-  type `0x06` already exists for witnesses).
+  type `0x06` already exists for witnesses) (planned).
 - WebAuthn: cannot force PQ; document as accepted, hardware-bound factor.
 
 ### Phase 5 - CipherChain

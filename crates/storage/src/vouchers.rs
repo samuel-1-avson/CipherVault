@@ -172,15 +172,26 @@ impl WriteVoucher {
     /// Verifies everything except spend: version, issuer match, key shapes,
     /// signature, expiry, and a positive quota. Pure — no ledger access.
     pub fn verify(&self, expected_issuer_pk_hex: &str, now_utc: u64) -> Result<(), StorageError> {
+        self.verify_with_issuers(&[expected_issuer_pk_hex], now_utc)
+    }
+
+    /// Accepts any of the supplied issuer keys. Used during the operator
+    /// cutover so a ledger honors both its legacy Ed25519 key and its CVSP
+    /// hybrid key; the signature blob still selects the algorithm.
+    pub fn verify_with_issuers(
+        &self,
+        allowed_issuer_pk_hexes: &[&str],
+        now_utc: u64,
+    ) -> Result<(), StorageError> {
         if self.version != VOUCHER_VERSION {
             return Err(forbidden(format!(
                 "unsupported voucher version {}",
                 self.version
             )));
         }
-        if !self
-            .issuer_pk_hex
-            .eq_ignore_ascii_case(expected_issuer_pk_hex)
+        if !allowed_issuer_pk_hexes
+            .iter()
+            .any(|expected| self.issuer_pk_hex.eq_ignore_ascii_case(expected))
         {
             return Err(forbidden("voucher issuer mismatch"));
         }
@@ -285,8 +296,20 @@ impl VoucherLedger {
         now_utc: u64,
         bytes: u64,
     ) -> Result<(), StorageError> {
+        self.try_consume_with_issuers(voucher, &[expected_issuer_pk_hex], now_utc, bytes)
+    }
+
+    /// Dual-issuer variant for the operator cutover: accepts a voucher from
+    /// either the legacy Ed25519 key or the CVSP hybrid key.
+    pub fn try_consume_with_issuers(
+        &mut self,
+        voucher: &WriteVoucher,
+        allowed_issuer_pk_hexes: &[&str],
+        now_utc: u64,
+        bytes: u64,
+    ) -> Result<(), StorageError> {
         self.prune_expired(now_utc);
-        voucher.verify(expected_issuer_pk_hex, now_utc)?;
+        voucher.verify_with_issuers(allowed_issuer_pk_hexes, now_utc)?;
         if voucher.quota_bytes > self.max_quota_bytes {
             return Err(forbidden("voucher quota exceeds operator maximum"));
         }

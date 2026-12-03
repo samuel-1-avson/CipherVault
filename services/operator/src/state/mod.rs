@@ -17,7 +17,6 @@ use crate::swarm::repair::{TokenBucket, DEFAULT_REPAIR_BUDGET_PER_SEC};
 use crate::swarm::SwarmHandle;
 use ciphervault_chain::sync::ChainSyncHub;
 use ciphervault_chain::{ChainSyncEnvelope, SovereignLedger, ValidatorSet, SOVEREIGN_CHAIN_ID_STR};
-use ciphervault_crypto::signatures::sign_with_domain;
 use ciphervault_format::{
     compute_digest, from_canonical_cbor, DeviceCertificate, EpochEnvelope, GenesisRecord,
     HeadRecord, SnapshotRecord,
@@ -84,6 +83,11 @@ struct PersistedChallenge {
 pub struct OperatorState {
     pub operator_id: String,
     pub signing_key: SigningKey,
+    /// Independent CVSP Ed25519+ML-DSA-65 operator identity used for
+    /// vouchers, leases and PoS receipts after the Phase 4 cutover. The
+    /// ML-DSA half has its own persisted seed; it is not derived from the
+    /// Ed25519 key.
+    pub hybrid_signing_key: ciphervault_crypto::pq::HybridSigningKey,
     pub data_dir: PathBuf,
     pub security: OperatorSecurityConfig,
     // Serializes the single identities.json store (fixed temp-file persist).

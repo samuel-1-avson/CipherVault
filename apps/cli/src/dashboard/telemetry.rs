@@ -284,6 +284,8 @@ mod tests {
             identity_expires_at_utc: chrono::Utc::now().timestamp() as u64 + 3600,
             binary_version: String::new(),
             build_sha: String::new(),
+            operator_hybrid_signing_pk_hex: String::new(),
+            operator_hybrid_key_signature_hex: String::new(),
         };
         info.identity_signature_hex =
             hex::encode(ciphervault_crypto::signatures::sign_with_domain(
