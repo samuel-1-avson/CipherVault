@@ -142,7 +142,7 @@ async fn verify_plaintext_recovery(
         set.closure.total_bytes <= 1024 * 1024 * 1024,
         "In-memory recovery drill exceeds the 1 GiB plaintext bound"
     );
-    let (root_key, _, locator) = store.get_recovery_descriptors()?;
+    let (root_key, _, locator) = store.get_recovery_descriptor_blobs()?;
     ensure!(
         set.locator == locator,
         "Recovery inventory locator mismatch"

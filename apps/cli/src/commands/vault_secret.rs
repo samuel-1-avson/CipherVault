@@ -506,15 +506,19 @@ fn commit_in_memory_snapshot(
     let vault_id = store.get_vault_id()?;
     let (device_id, device_sk, counter, epoch) = store.get_device_state()?;
     let epoch_key = store.get_epoch_key(epoch)?;
-    let signing_key = device_sk.verifying_key().to_bytes();
-
     let certs = store.list_device_certificates()?;
-    let (recovery_root, _, _) = store.get_recovery_descriptors()?;
+    let (recovery_root, _, _) = store.get_recovery_descriptor_blobs()?;
+    let device_pq = store.get_device_pq_signing_key()?;
+    let signing_key = if let Some(device_pq) = device_pq.as_ref() {
+        device_pq.to_verifying_bytes()
+    } else {
+        device_sk.verifying_key().to_bytes().to_vec()
+    };
     let authority_generation = certs
         .iter()
         .filter(|certificate| {
             certificate.vault_id == vault_id
-                && certificate.device_signing_pk == signing_key
+                && certificate.device_signing_pk.as_slice() == signing_key.as_slice()
                 && certificate.permissions & 1 != 0
                 && certificate.verify(&recovery_root).is_ok()
         })
@@ -604,7 +608,11 @@ fn commit_in_memory_snapshot(
     let manifest_cid = compute_digest(&encrypted_manifest);
 
     let mut record = SnapshotRecord {
-        version: PROTOCOL_VERSION,
+        version: if device_pq.is_some() {
+            ciphervault_format::PROTOCOL_VERSION_PQ
+        } else {
+            PROTOCOL_VERSION
+        },
         vault_id: vault_id.to_vec(),
         snapshot_id: snapshot_id.to_vec(),
         parent_snapshot_ids: parent_ids,
@@ -617,7 +625,11 @@ fn commit_in_memory_snapshot(
         advisory_timestamp_utc: Utc::now().timestamp() as u64,
         signature: Vec::new(),
     };
-    record.sign(&device_sk)?;
+    if let Some(device_pq) = device_pq.as_ref() {
+        record.sign_pq(device_pq)?;
+    } else {
+        record.sign(&device_sk)?;
+    }
 
     store.save_snapshot(&record, &encrypted_manifest, &all_chunks)?;
     store.increment_device_counter()?;
@@ -626,7 +638,11 @@ fn commit_in_memory_snapshot(
     let record_cid = record.compute_record_cid()?;
 
     let mut head = HeadRecord {
-        version: HEAD_RECORD_VERSION_V2,
+        version: if device_pq.is_some() {
+            ciphervault_format::HEAD_RECORD_VERSION_PQ
+        } else {
+            HEAD_RECORD_VERSION_V2
+        },
         vault_id: vault_id.to_vec(),
         snapshot_id: record_cid.to_vec(),
         parent_snapshot_ids: record.parent_snapshot_ids.clone(),
@@ -636,7 +652,11 @@ fn commit_in_memory_snapshot(
         authority_generation: Some(record.authority_generation),
         signature: Vec::new(),
     };
-    head.sign(&device_sk)?;
+    if let Some(device_pq) = device_pq.as_ref() {
+        head.sign_pq(device_pq)?;
+    } else {
+        head.sign(&device_sk)?;
+    }
     store.set_head(&head)?;
 
     Ok(hex::encode(record_cid))

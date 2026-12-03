@@ -20,7 +20,7 @@ use ciphervault_chain::{ChainSyncEnvelope, SovereignLedger, ValidatorSet, SOVERE
 use ciphervault_crypto::signatures::sign_with_domain;
 use ciphervault_format::{
     compute_digest, from_canonical_cbor, DeviceCertificate, EpochEnvelope, GenesisRecord,
-    HeadRecord, SnapshotRecord, PROTOCOL_VERSION,
+    HeadRecord, SnapshotRecord,
 };
 use ciphervault_storage::invites::JoinInvite;
 use ciphervault_storage::types::LeaseReceipt;

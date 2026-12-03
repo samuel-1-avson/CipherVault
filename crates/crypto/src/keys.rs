@@ -8,6 +8,7 @@ use crate::kdf::{
     derive_subkey, CTX_MANIFEST_KEY, CTX_RECOVERY_ENCRYPT, CTX_RECOVERY_LOCATOR,
     CTX_RECOVERY_SIGNING,
 };
+use crate::pq::{HybridKemPublicKey, HybridKemSecretKey, HybridSigningKey};
 
 /// 32-byte offline random root recovery secret R.
 /// Zeroized automatically from memory on drop.
@@ -54,6 +55,34 @@ impl RecoverySecret {
     /// Derives the opaque recovery locator used to index records at storage operators.
     pub fn derive_recovery_locator(&self) -> Result<[u8; 32], CryptoError> {
         derive_subkey(&self.0, 1, CTX_RECOVERY_LOCATOR)
+    }
+
+    /// Derives the hybrid Ed25519 + ML-DSA-65 recovery signing key.
+    ///
+    /// The Ed25519 half is the existing `CV_RSIGN` child, so v1 records keep
+    /// verifying. The ML-DSA seed is a new, domain-separated child of R and
+    /// never changes the legacy derivations.
+    pub fn derive_recovery_pq_signing_key(&self) -> Result<HybridSigningKey, CryptoError> {
+        let mut ed_seed = derive_subkey(&self.0, 1, CTX_RECOVERY_SIGNING)?;
+        let ml_seed = zeroize::Zeroizing::new(crate::pq::derive_ml_dsa_seed(&self.0));
+        let signing = HybridSigningKey::from_seeds(ed_seed, *ml_seed);
+        ed_seed.zeroize();
+        Ok(signing)
+    }
+
+    /// Derives the hybrid X25519 + ML-KEM-768 recovery encryption key.
+    ///
+    /// The X25519 half reuses the existing `CV_RENCR` child for v1 envelope
+    /// compatibility; the ML-KEM seed is a new child of R.
+    pub fn derive_recovery_pq_encryption_keys(
+        &self,
+    ) -> Result<(HybridKemSecretKey, HybridKemPublicKey), CryptoError> {
+        let mut x_seed = derive_subkey(&self.0, 1, CTX_RECOVERY_ENCRYPT)?;
+        let ml_seed = zeroize::Zeroizing::new(crate::pq::derive_ml_kem_seed(&self.0));
+        let holder = HybridKemSecretKey::from_seeds(x_seed, *ml_seed);
+        let public = holder.public_key();
+        x_seed.zeroize();
+        Ok((holder, public))
     }
 }
 

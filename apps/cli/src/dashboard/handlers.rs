@@ -816,14 +816,14 @@ pub(crate) async fn api_snapshots_handler() -> impl axum::response::IntoResponse
             "epoch": snap.epoch,
             "timestamp_utc": snap.advisory_timestamp_utc,
             "is_head": is_head,
-            "signature_verified": snap.version == ciphervault_format::PROTOCOL_VERSION && store.get_vault_id().is_ok_and(|vault| snap.vault_id == vault) && keys.iter().any(|key| snap.verify(key).is_ok()),
+            "signature_verified": ciphervault_format::protocol_version_supported(snap.version) && store.get_vault_id().is_ok_and(|vault| snap.vault_id == vault) && keys.iter().any(|key| snapshot_record_verified_by(snap, key)),
         })
     }).collect();
 
     axum::Json(serde_json::json!(json_snaps))
 }
 
-fn trusted_snapshot_keys(store: &LocalVaultStore) -> Vec<[u8; 32]> {
+fn trusted_snapshot_keys(store: &LocalVaultStore) -> Vec<Vec<u8>> {
     let Ok(genesis) = store.get_genesis_record() else {
         return Vec::new();
     };
@@ -833,9 +833,7 @@ fn trusted_snapshot_keys(store: &LocalVaultStore) -> Vec<[u8; 32]> {
     if genesis.vault_id != vault_id || genesis.verify().is_err() {
         return Vec::new();
     }
-    let Ok(root) = genesis.recovery_signing_pk.as_slice().try_into() else {
-        return Vec::new();
-    };
+    let root = genesis.recovery_signing_pk.clone();
     store
         .list_device_certificates()
         .unwrap_or_default()
@@ -843,21 +841,41 @@ fn trusted_snapshot_keys(store: &LocalVaultStore) -> Vec<[u8; 32]> {
         .filter(|cert| {
             cert.vault_id == vault_id && cert.permissions & 1 != 0 && cert.verify(&root).is_ok()
         })
-        .filter_map(|cert| cert.device_signing_pk.as_slice().try_into().ok())
+        .map(|cert| cert.device_signing_pk.clone())
         .collect()
+}
+
+fn snapshot_record_verified_by(
+    record: &ciphervault_format::SnapshotRecord,
+    certificate_key: &[u8],
+) -> bool {
+    let Ok(suite) = ciphervault_format::Suite::from_recovery_key(certificate_key) else {
+        return false;
+    };
+    if !suite.accepts_snapshot(record.version) {
+        return false;
+    }
+    let key = if suite.is_pq() {
+        Some(certificate_key.to_vec())
+    } else {
+        ciphervault_crypto::pq::verification_ed25519_half(certificate_key)
+            .ok()
+            .map(|key| key.to_vec())
+    };
+    key.is_some_and(|key| record.verify(&key).is_ok())
 }
 
 pub(crate) fn local_snapshot_signature_verified(
     store: &LocalVaultStore,
     record: &ciphervault_format::SnapshotRecord,
 ) -> bool {
-    record.version == ciphervault_format::PROTOCOL_VERSION
+    ciphervault_format::protocol_version_supported(record.version)
         && store
             .get_vault_id()
             .is_ok_and(|vault| record.vault_id == vault)
         && trusted_snapshot_keys(store)
             .iter()
-            .any(|key| record.verify(key).is_ok())
+            .any(|key| snapshot_record_verified_by(record, key))
 }
 
 pub(crate) async fn api_anchors_handler() -> impl axum::response::IntoResponse {

@@ -1,4 +1,5 @@
 use super::*;
+use ciphervault_format::PROTOCOL_VERSION;
 fn legacy_state(id: String, dir: PathBuf, key: SigningKey) -> OperatorState {
     OperatorState::new_with_security(id, dir, key, OperatorSecurityConfig::legacy())
 }
@@ -1324,5 +1325,229 @@ fn graduate_peer_admin_override() {
     assert!(!state.graduate_peer("unknown-node").unwrap());
     drop(state);
     std::env::remove_var("CIPHERVAULT_FLEET_KEY");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_operator_allows_v1_to_pq_transition_with_the_same_root() {
+    use ciphervault_crypto::RecoverySecret;
+    use ciphervault_format::{
+        to_canonical_cbor, DeviceCertificate, GenesisRecord, HeadRecord, HEAD_RECORD_VERSION_PQ,
+        PROTOCOL_VERSION_PQ,
+    };
+
+    let root = std::env::temp_dir().join(format!("cv-pq-transition-{}", rand::random::<u128>()));
+    let op_key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), op_key);
+    let vault_id = vec![0x42u8; 32];
+    let locator_hex = "a".repeat(64);
+
+    let root_material = RecoverySecret::generate();
+    let r_v1 = root_material.derive_recovery_signing_key().unwrap();
+    let (_, r_v1_enc) = root_material.derive_recovery_encryption_keys().unwrap();
+
+    let mut genesis_v1 = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_v1.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: r_v1_enc.as_bytes().to_vec(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![1u8; 32],
+        signature: Vec::new(),
+    };
+    genesis_v1.sign(&r_v1).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&genesis_v1).unwrap())
+        .is_ok());
+
+    let dev_v1 = ciphervault_crypto::generate_signing_key();
+    let mut cert_v1 = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![2u8; 32],
+        device_signing_pk: dev_v1.verifying_key().to_bytes().to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1,
+        signature: Vec::new(),
+    };
+    cert_v1.sign(&r_v1).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&cert_v1).unwrap())
+        .is_ok());
+
+    let mut head_v1 = HeadRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        snapshot_id: vec![0xAA; 32],
+        parent_snapshot_ids: Vec::new(),
+        closure_digest: vec![0xBB; 32],
+        device_id: vec![0xCC; 32],
+        device_counter: 1,
+        authority_generation: None,
+        signature: Vec::new(),
+    };
+    head_v1.sign(&dev_v1).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&head_v1).unwrap())
+        .is_ok());
+
+    // The v2 genesis shares the v1 Ed25519 root half, so the operator may
+    // transition this locator to CV-PQ-1.
+    let r_v2 = root_material.derive_recovery_pq_signing_key().unwrap();
+    let (_, r_v2_enc) = root_material.derive_recovery_pq_encryption_keys().unwrap();
+    let mut genesis_v2 = GenesisRecord {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_v2.to_verifying_bytes(),
+        recovery_encryption_pk: r_v2_enc.to_bytes(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 2,
+        creation_nonce: vec![3u8; 32],
+        signature: Vec::new(),
+    };
+    genesis_v2.sign_pq(&r_v2).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&genesis_v2).unwrap())
+        .is_ok());
+
+    let dev_v2 = ciphervault_crypto::pq::HybridSigningKey::from_ed25519(
+        ciphervault_crypto::generate_signing_key(),
+    );
+    let mut cert_v2 = DeviceCertificate {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![4u8; 32],
+        device_signing_pk: dev_v2.to_verifying_bytes(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 2,
+        signature: Vec::new(),
+    };
+    cert_v2.sign_pq(&r_v2).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&cert_v2).unwrap())
+        .is_ok());
+
+    let mut head_v3 = HeadRecord {
+        version: HEAD_RECORD_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        snapshot_id: vec![0xDD; 32],
+        parent_snapshot_ids: Vec::new(),
+        closure_digest: vec![0xEE; 32],
+        device_id: vec![0xFF; 32],
+        device_counter: 2,
+        authority_generation: Some(1),
+        signature: Vec::new(),
+    };
+    head_v3.sign_pq(&dev_v2).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&head_v3).unwrap())
+        .is_ok());
+
+    // Once the locator is PQ, a classical head is rejected.
+    let mut late_v1 = head_v1.clone();
+    late_v1.device_counter = 3;
+    late_v1.sign(&dev_v1).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&late_v1).unwrap())
+        .is_err());
+
+    // A different offline root cannot transition this locator.
+    let rogue = RecoverySecret::generate();
+    let rogue_pq = rogue.derive_recovery_pq_signing_key().unwrap();
+    let (_, rogue_enc) = rogue.derive_recovery_pq_encryption_keys().unwrap();
+    let mut rogue_genesis = genesis_v2.clone();
+    rogue_genesis.recovery_signing_pk = rogue_pq.to_verifying_bytes();
+    rogue_genesis.recovery_encryption_pk = rogue_enc.to_bytes();
+    rogue_genesis.signature.clear();
+    rogue_genesis.sign_pq(&rogue_pq).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&rogue_genesis).unwrap())
+        .is_err());
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn duplicate_recovery_records_are_idempotent() {
+    use ciphervault_crypto::RecoverySecret;
+    use ciphervault_format::to_canonical_cbor;
+
+    let root = std::env::temp_dir().join(format!("cv-pq-dedupe-{}", rand::random::<u128>()));
+    let op_key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), op_key);
+    let vault_id = vec![0x42u8; 32];
+    let locator_hex = "b".repeat(64);
+
+    let root_material = RecoverySecret::generate();
+    let r_sk = root_material.derive_recovery_signing_key().unwrap();
+    let (_, r_enc) = root_material.derive_recovery_encryption_keys().unwrap();
+
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_sk.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: r_enc.as_bytes().to_vec(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![1u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign(&r_sk).unwrap();
+    let genesis_cbor = to_canonical_cbor(&genesis).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &genesis_cbor)
+        .is_ok());
+    assert!(state
+        .append_recovery_record(&locator_hex, &genesis_cbor)
+        .is_ok());
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 1);
+
+    let device = ciphervault_crypto::generate_signing_key();
+    let mut cert = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![2u8; 32],
+        device_signing_pk: device.verifying_key().to_bytes().to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1,
+        signature: Vec::new(),
+    };
+    cert.sign(&r_sk).unwrap();
+    let cert_cbor = to_canonical_cbor(&cert).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &cert_cbor)
+        .is_ok());
+    assert!(state
+        .append_recovery_record(&locator_hex, &cert_cbor)
+        .is_ok());
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 2);
+
+    let mut head = HeadRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        snapshot_id: vec![0xAA; 32],
+        parent_snapshot_ids: Vec::new(),
+        closure_digest: vec![0xBB; 32],
+        device_id: vec![0xCC; 32],
+        device_counter: 1,
+        authority_generation: None,
+        signature: Vec::new(),
+    };
+    head.sign(&device).unwrap();
+    let head_cbor = to_canonical_cbor(&head).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &head_cbor)
+        .is_ok());
+    assert!(state
+        .append_recovery_record(&locator_hex, &head_cbor)
+        .is_ok());
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 3);
+
+    drop(state);
     fs::remove_dir_all(root).unwrap();
 }

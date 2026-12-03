@@ -376,6 +376,11 @@ pub(crate) async fn cmd_migrate(sub: MigrateSubcommand) -> Result<()> {
             )
             .await
         }
+        MigrateSubcommand::Pq {
+            vault,
+            kit,
+            purge_legacy,
+        } => super::pq_migrate::cmd_pq_rekey(&vault, &kit, purge_legacy).await,
     }
 }
 

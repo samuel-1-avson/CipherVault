@@ -34,4 +34,7 @@ pub enum CryptoError {
 
     #[error("Threshold secret sharing error: {0}")]
     ThresholdError(String),
+
+    #[error("Post-quantum container error: {0}")]
+    PostQuantum(String),
 }

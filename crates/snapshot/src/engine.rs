@@ -65,17 +65,32 @@ impl ChunkWriteVersion {
 
 use ciphervault_crypto::{HardwareSecurityModule, HsmSlot};
 
-/// Device signing authority: either local software key or physical hardware token / HSM.
+/// Device signing authority: local software Ed25519, hybrid software key, or a
+/// physical hardware token / HSM.
 pub enum DeviceSigner<'a> {
     Software(&'a SigningKey),
+    /// Ed25519 + ML-DSA-65 capture authority for a CV-PQ-1 vault.
+    SoftwarePq(&'a ciphervault_crypto::pq::HybridSigningKey),
     Hardware(&'a dyn HardwareSecurityModule, HsmSlot),
 }
 
 impl<'a> DeviceSigner<'a> {
+    /// Record version this signer must write. A PQ signer writes v2 snapshots;
+    /// legacy and hardware signers keep the v1 encoding.
+    pub fn snapshot_record_version(&self) -> u32 {
+        match self {
+            Self::SoftwarePq(_) => ciphervault_format::PROTOCOL_VERSION_PQ,
+            Self::Software(_) | Self::Hardware(_, _) => PROTOCOL_VERSION,
+        }
+    }
+
     pub fn sign_snapshot(&self, record: &mut SnapshotRecord) -> Result<(), SnapshotError> {
         match self {
             DeviceSigner::Software(sk) => {
                 record.sign(sk).map_err(SnapshotError::FormatError)?;
+            }
+            DeviceSigner::SoftwarePq(sk) => {
+                record.sign_pq(sk).map_err(SnapshotError::FormatError)?;
             }
             DeviceSigner::Hardware(hsm, slot) => {
                 record
@@ -275,7 +290,7 @@ pub fn create_snapshot_with_signer_and_write_version(
     let manifest_cid = compute_digest(&encrypted_manifest);
 
     let mut record = SnapshotRecord {
-        version: PROTOCOL_VERSION,
+        version: signer.snapshot_record_version(),
         vault_id: vault_id.to_vec(),
         snapshot_id: snapshot_id.to_vec(),
         parent_snapshot_ids: parent_ids.into_iter().map(|id| id.to_vec()).collect(),

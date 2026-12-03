@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use ciphervault_format::{to_canonical_cbor, HeadRecord, HEAD_RECORD_VERSION_V2};
+use ciphervault_format::{
+    to_canonical_cbor, HeadRecord, HEAD_RECORD_VERSION_PQ, HEAD_RECORD_VERSION_V2,
+};
 use ciphervault_local_store::LocalVaultStore;
-use ciphervault_snapshot::create_snapshot;
+use ciphervault_snapshot::{create_snapshot, create_snapshot_with_signer, DeviceSigner};
 use ciphervault_storage::MultiOperatorPool;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -209,7 +211,7 @@ impl VaultWatcher {
         let tracked = self.store.list_tracked_files()?;
         let authority_generation = self
             .store
-            .latest_capture_authority_for_key(&device_sk.verifying_key().to_bytes())?
+            .latest_capture_authority_for_key(&self.store.device_capture_public_key()?)?
             .authority_generation;
 
         let active_head = self.store.get_active_head()?;
@@ -222,18 +224,34 @@ impl VaultWatcher {
             None => Vec::new(),
         };
 
-        let output = create_snapshot(
-            &self.config.root_dir,
-            &tracked,
-            &vault_id,
-            epoch,
-            &epoch_key,
-            parent_ids,
-            &device_id,
-            counter + 1,
-            authority_generation,
-            &device_sk,
-        )?;
+        let device_pq = self.store.get_device_pq_signing_key()?;
+        let output = if let Some(device_pq) = device_pq.as_ref() {
+            create_snapshot_with_signer(
+                &self.config.root_dir,
+                &tracked,
+                &vault_id,
+                epoch,
+                &epoch_key,
+                parent_ids,
+                &device_id,
+                counter + 1,
+                authority_generation,
+                &DeviceSigner::SoftwarePq(device_pq),
+            )?
+        } else {
+            create_snapshot(
+                &self.config.root_dir,
+                &tracked,
+                &vault_id,
+                epoch,
+                &epoch_key,
+                parent_ids,
+                &device_id,
+                counter + 1,
+                authority_generation,
+                &device_sk,
+            )?
+        };
         let bytes: u64 = output
             .chunks
             .iter()
@@ -264,7 +282,7 @@ impl VaultWatcher {
         let tracked = self.store.list_tracked_files()?;
         let authority_generation = self
             .store
-            .latest_capture_authority_for_key(&device_sk.verifying_key().to_bytes())?
+            .latest_capture_authority_for_key(&self.store.device_capture_public_key()?)?
             .authority_generation;
 
         let active_head = self.store.get_active_head()?;
@@ -279,18 +297,34 @@ impl VaultWatcher {
 
         println!("{}", "Agent: Capturing new snapshot...".cyan());
 
-        let output = create_snapshot(
-            &self.config.root_dir,
-            &tracked,
-            &vault_id,
-            epoch,
-            &epoch_key,
-            parent_ids,
-            &device_id,
-            counter + 1,
-            authority_generation,
-            &device_sk,
-        )?;
+        let device_pq = self.store.get_device_pq_signing_key()?;
+        let output = if let Some(device_pq) = device_pq.as_ref() {
+            create_snapshot_with_signer(
+                &self.config.root_dir,
+                &tracked,
+                &vault_id,
+                epoch,
+                &epoch_key,
+                parent_ids,
+                &device_id,
+                counter + 1,
+                authority_generation,
+                &DeviceSigner::SoftwarePq(device_pq),
+            )?
+        } else {
+            create_snapshot(
+                &self.config.root_dir,
+                &tracked,
+                &vault_id,
+                epoch,
+                &epoch_key,
+                parent_ids,
+                &device_id,
+                counter + 1,
+                authority_generation,
+                &device_sk,
+            )?
+        };
 
         self.store
             .save_snapshot(&output.record, &output.encrypted_manifest, &output.chunks)?;
@@ -299,8 +333,13 @@ impl VaultWatcher {
         let recovery_set = self.store.prepare_recovery_set(&output.record)?;
         let record_cid = output.record.compute_record_cid()?;
 
+        let head_pq = self.store.get_device_pq_signing_key()?;
         let mut head = HeadRecord {
-            version: HEAD_RECORD_VERSION_V2,
+            version: if head_pq.is_some() {
+                HEAD_RECORD_VERSION_PQ
+            } else {
+                HEAD_RECORD_VERSION_V2
+            },
             vault_id: vault_id.to_vec(),
             snapshot_id: record_cid.to_vec(),
             parent_snapshot_ids: output.record.parent_snapshot_ids.clone(),
@@ -310,7 +349,11 @@ impl VaultWatcher {
             authority_generation: Some(authority_generation),
             signature: Vec::new(),
         };
-        head.sign(&device_sk)?;
+        if let Some(device_pq) = head_pq.as_ref() {
+            head.sign_pq(device_pq)?;
+        } else {
+            head.sign(&device_sk)?;
+        }
         self.store.set_head(&head)?;
         self.acknowledge_capture(&output.captured_file_hashes)?;
         if let Some(status) = &self.status {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use ciphervault_crypto::{
     generate_signing_key, HardwareSecurityModule, RecoverySecret, VaultEpochKey,
 };
-use ciphervault_format::{DeviceCertificate, GenesisRecord, PROTOCOL_VERSION};
+use ciphervault_format::{DeviceCertificate, GenesisRecord, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ};
 use ciphervault_local_store::LocalVaultStore;
 use ciphervault_recovery::OfflineRecoveryKit;
 
@@ -73,14 +73,40 @@ pub(crate) async fn cmd_init(
 
     let recovery_secret = RecoverySecret::generate();
     let recovery_sk = recovery_secret.derive_recovery_signing_key()?;
-    let (_, recovery_enc_pk) = recovery_secret.derive_recovery_encryption_keys()?;
     let recovery_locator = recovery_secret.derive_recovery_locator()?;
+    let recovery_pq_signing = if hardware_token {
+        None
+    } else {
+        Some(recovery_secret.derive_recovery_pq_signing_key()?)
+    };
+    let recovery_pq_encryption = if hardware_token {
+        None
+    } else {
+        Some(recovery_secret.derive_recovery_pq_encryption_keys()?.1)
+    };
+
+    let (genesis_version, genesis_signing_pk, genesis_encryption_pk) =
+        match (&recovery_pq_signing, &recovery_pq_encryption) {
+            (Some(signing), Some(encryption)) => (
+                PROTOCOL_VERSION_PQ,
+                signing.to_verifying_bytes(),
+                encryption.to_bytes(),
+            ),
+            _ => {
+                let (_, legacy_encryption) = recovery_secret.derive_recovery_encryption_keys()?;
+                (
+                    PROTOCOL_VERSION,
+                    recovery_sk.verifying_key().as_bytes().to_vec(),
+                    legacy_encryption.as_bytes().to_vec(),
+                )
+            }
+        };
 
     let mut genesis = GenesisRecord {
-        version: PROTOCOL_VERSION,
+        version: genesis_version,
         vault_id: vault_id.to_vec(),
-        recovery_signing_pk: recovery_sk.verifying_key().as_bytes().to_vec(),
-        recovery_encryption_pk: recovery_enc_pk.as_bytes().to_vec(),
+        recovery_signing_pk: genesis_signing_pk,
+        recovery_encryption_pk: genesis_encryption_pk,
         policy_digest: vec![0u8; 32],
         created_at_utc: Utc::now().timestamp() as u64,
         creation_nonce: {
@@ -90,7 +116,11 @@ pub(crate) async fn cmd_init(
         },
         signature: Vec::new(),
     };
-    genesis.sign(&recovery_sk)?;
+    if let Some(ref signing) = recovery_pq_signing {
+        genesis.sign_pq(signing)?;
+    } else {
+        genesis.sign(&recovery_sk)?;
+    }
 
     let (device_sk, device_pk) = if hardware_token {
         println!(
@@ -138,31 +168,44 @@ pub(crate) async fn cmd_init(
         fs::remove_file(&db_path)?;
     }
     let store = LocalVaultStore::open(&db_path)?;
-    store.init_vault(
+    let device_pq = store.init_vault_pq_at_epoch(
         &vault_id,
         &genesis,
         &device_sk,
         &device_id,
         &initial_epoch_key,
         &recovery_locator,
+        1,
+        None,
     )?;
 
     // Create, sign, and store device certificate rooted in recovery authority
     let mut cert = DeviceCertificate {
-        version: PROTOCOL_VERSION,
+        version: if device_pq.is_some() {
+            PROTOCOL_VERSION_PQ
+        } else {
+            PROTOCOL_VERSION
+        },
         vault_id: vault_id.to_vec(),
         certificate_id: {
             let mut cid = vec![0u8; 32];
             rand::thread_rng().fill_bytes(&mut cid);
             cid
         },
-        device_signing_pk: device_pk,
+        device_signing_pk: device_pq
+            .as_ref()
+            .map(|key| key.to_verifying_bytes())
+            .unwrap_or(device_pk),
         permissions: 0xFFFFFFFF,
         authority_generation: 1,
         issued_at_utc: Utc::now().timestamp() as u64,
         signature: Vec::new(),
     };
-    cert.sign(&recovery_sk)?;
+    if let Some(ref signing) = recovery_pq_signing {
+        cert.sign_pq(signing)?;
+    } else {
+        cert.sign(&recovery_sk)?;
+    }
     store.save_device_certificate(&cert)?;
 
     let operator_endpoints: Vec<String> = custom_operators.unwrap_or_else(|| {
@@ -211,8 +254,26 @@ pub(crate) async fn cmd_init(
     let ops_json = serde_json::to_string_pretty(&operator_endpoints)?;
     fs::write(vault_dir.join(OPERATORS_FILE), ops_json)?;
 
-    let kit = OfflineRecoveryKit::create(&vault_id, &recovery_secret, operator_endpoints)?;
+    let kit = OfflineRecoveryKit::create_with_version(
+        &vault_id,
+        &recovery_secret,
+        operator_endpoints,
+        if hardware_token { 1 } else { 2 },
+    )?;
     let printable_kit = kit.format_printable();
+    if hardware_token {
+        println!(
+            "{}",
+            "NOTE: PIV tokens cannot sign ML-DSA; this vault keeps the legacy v1 suite. Use a software-key vault for CV-PQ-1."
+                .yellow()
+        );
+    } else {
+        println!(
+            "{}",
+            "NOTE: CV-PQ-1 recovery descriptors are long. Save this kit with --save-kit; do not rely on copying wrapped terminal output."
+                .yellow()
+        );
+    }
 
     if let Some(ref path) = save_kit {
         fs::write(path, &printable_kit)?;

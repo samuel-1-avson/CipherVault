@@ -5,7 +5,7 @@ use crate::error::StorageError;
 use crate::types::LeaseReceipt;
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Default per-operator object concurrency for replication pipelines.
 pub const DEFAULT_OBJECT_CONCURRENCY: usize = 4;
@@ -15,6 +15,27 @@ pub const MAX_OBJECT_CONCURRENCY: usize = 32;
 /// passes no explicit count (`push --replicas`, `repair --replicas`).
 /// Matches the documented 3-operator topology (compose, docs, tests).
 pub const DEFAULT_REQUIRED_REPLICAS: usize = 3;
+
+/// Mirrors the operator's `MAX_RECORDS_PER_LOCATOR`. The operator remains
+/// authoritative; this is only used to warn before a push starts failing.
+pub const RECOVERY_LOG_RECORD_LIMIT: u64 = 10_000;
+/// Warn once per process when a locator passes this many records.
+pub const RECOVERY_LOG_WARN_AT: u64 = 7_000;
+
+static RECOVERY_LOG_CAPACITY_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
+    if sequence < RECOVERY_LOG_WARN_AT
+        || RECOVERY_LOG_CAPACITY_WARNED.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    eprintln!(
+        "Warning: recovery log on {endpoint} is at {sequence}/{RECOVERY_LOG_RECORD_LIMIT} records. \
+         Once it fills, pushes fail and no new head can be published; retire old snapshots or \
+         compact the log before that happens."
+    );
+}
 
 pub struct MultiOperatorPool {
     clients: Vec<OperatorClient>,
@@ -338,32 +359,38 @@ impl MultiOperatorPool {
         // the record and let the discovery readback below decide. A rejection
         // proves the operator is alive; transport errors still fail fast.
         for record in recovery_records {
-            if let Err(e) = client
+            match client
                 .append_recovery_record(token, locator, record.clone())
                 .await
             {
-                if matches!(e, StorageError::ServerError { .. }) {
-                    eprintln!(
-                        "Warning: operator {} rejected a bootstrap record ({}); continuing, discovery readback will decide",
-                        client.endpoint(),
-                        e
-                    );
-                    continue;
+                Ok(sequence) => warn_if_recovery_log_is_full(client.endpoint(), sequence),
+                Err(e) => {
+                    if matches!(e, StorageError::ServerError { .. }) {
+                        eprintln!(
+                            "Warning: operator {} rejected a bootstrap record ({}); continuing, discovery readback will decide",
+                            client.endpoint(),
+                            e
+                        );
+                        continue;
+                    }
+                    return None;
                 }
-                return None;
             }
         }
         // 4. Append head record to recovery log
-        if let Err(e) = client
+        match client
             .append_recovery_record(token, locator, head_record_bytes.to_vec())
             .await
         {
-            eprintln!(
-                "Failed to append recovery head record on {}: {}",
-                client.endpoint(),
-                e
-            );
-            return None;
+            Ok(sequence) => warn_if_recovery_log_is_full(client.endpoint(), sequence),
+            Err(e) => {
+                eprintln!(
+                    "Failed to append recovery head record on {}: {}",
+                    client.endpoint(),
+                    e
+                );
+                return None;
+            }
         }
 
         let discovered = match client.get_recovery_records(locator).await {

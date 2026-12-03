@@ -110,7 +110,11 @@ pub(crate) fn cmd_restore(
     let certs = store.list_device_certificates()?;
     let is_hardware_bound = certs
         .first()
-        .map(|c| c.device_signing_pk != device_sk.verifying_key().to_bytes())
+        .map(|c| {
+            ciphervault_crypto::pq::verification_ed25519_half(&c.device_signing_pk)
+                .map(|key| key != device_sk.verifying_key().to_bytes())
+                .unwrap_or(true)
+        })
         .unwrap_or(false);
 
     if hardware_token || is_hardware_bound {
@@ -423,7 +427,11 @@ fn build_restore_preview(
     let certs = store.list_device_certificates().map_err(Failure::store)?;
     let is_hardware_bound = certs
         .first()
-        .map(|c| c.device_signing_pk != device_sk.verifying_key().to_bytes())
+        .map(|c| {
+            ciphervault_crypto::pq::verification_ed25519_half(&c.device_signing_pk)
+                .map(|key| key != device_sk.verifying_key().to_bytes())
+                .unwrap_or(true)
+        })
         .unwrap_or(false);
     if hardware_token || is_hardware_bound {
         // Headless: an interactive token picker would corrupt the JSON on stdout.
@@ -673,7 +681,7 @@ fn build_restore_preview(
 pub(crate) async fn cmd_pull(dry_run: bool, force: bool) -> Result<()> {
     let store = get_vault_store()?;
     let vault_id = store.get_vault_id()?;
-    let (recovery_signing_pk, _, locator) = store.get_recovery_descriptors()?;
+    let (recovery_signing_pk, _, locator) = store.get_recovery_descriptor_blobs()?;
 
     let operators = get_configured_operators();
     if operators.is_empty() {
