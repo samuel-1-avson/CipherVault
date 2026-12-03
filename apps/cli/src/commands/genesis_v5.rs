@@ -103,7 +103,7 @@ fn load_or_create_mldsa_seed(path: &std::path::Path) -> Result<[u8; 32]> {
     Ok(seed)
 }
 
-fn local_v5_signer(chain_dir: &std::path::Path) -> Result<HybridConsensusSigner> {
+pub(crate) fn local_v5_signer(chain_dir: &std::path::Path) -> Result<HybridConsensusSigner> {
     let device =
         ciphervault_chain::ConsensusSigner::load_or_create(&chain_dir.join("device.key"))
             .context("load device consensus key")?;

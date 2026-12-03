@@ -73,6 +73,7 @@ Developer: run & automate:
   anchor               Anchor a snapshot head commitment to CipherChain (sovereign PoA ledger)
   verify-anchor        Verify a CipherChain sovereign commitment and Merkle inclusion proof
   chain-explorer       Read verified local CipherChain blocks as JSON without opening private keys
+  chain                Initialize a local chain or export this node's validator key
   approve             Out-of-band cryptographic approval and multi-party authorization
   token                Manage physical hardware security tokens (YubiKey PIV / PC/SC)
 
@@ -770,6 +771,12 @@ enum Commands {
     ChainExplorer {
         #[arg(long, help = "Block height, block hash, or opaque commitment")]
         query: Option<String>,
+    },
+
+    /// Initialize a local chain or export this node's validator key
+    Chain {
+        #[command(subcommand)]
+        sub: ChainSubcommand,
     },
 
     /// Multi-party genesis ceremony for the sovereign CipherChain
@@ -1782,6 +1789,29 @@ enum ApproveSubcommand {
     Status {
         #[arg(help = "The 32-character hex ID of the challenge")]
         challenge_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChainSubcommand {
+    /// Initialize a local CipherChain (defaults to the CVSP v5 suite)
+    Init {
+        #[arg(long, default_value = "pq", help = "Chain suite: pq (v5) or v4")]
+        suite: String,
+        #[arg(long, help = "Chain directory (defaults to <vault>/chain)")]
+        chain_dir: Option<String>,
+        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        chain_id: String,
+        #[arg(long, help = "Genesis timestamp in millis since epoch")]
+        timestamp: Option<u64>,
+    },
+
+    /// Export this node's validator public key
+    KeyExport {
+        #[arg(long, default_value = "pq", help = "Chain suite: pq (CVSP) or v4")]
+        suite: String,
+        #[arg(long, help = "Output file (prints to stdout when omitted)")]
+        out: Option<String>,
     },
 }
 

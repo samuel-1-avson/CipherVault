@@ -9,6 +9,7 @@ pub(crate) mod audit;
 pub(crate) mod auth;
 pub(crate) mod backup_status;
 pub(crate) mod chain_explorer;
+pub(crate) mod chain_init;
 pub(crate) mod context;
 pub(crate) mod dpop;
 pub(crate) mod feed;
@@ -49,6 +50,7 @@ pub(crate) use anchor::*;
 pub(crate) use approvals::*;
 pub(crate) use audit::*;
 pub(crate) use auth::*;
+pub(crate) use chain_init::*;
 pub(crate) use context::*;
 pub(crate) use feed::*;
 pub(crate) use fleet_cli::*;
@@ -377,6 +379,17 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
             println!("{}", serde_json::to_string_pretty(&view)?);
             Ok(())
         }
+        crate::Commands::Chain { sub } => match sub {
+            crate::ChainSubcommand::Init {
+                suite,
+                chain_dir,
+                chain_id,
+                timestamp,
+            } => cmd_chain_init(&suite, chain_dir.as_deref(), &chain_id, timestamp),
+            crate::ChainSubcommand::KeyExport { suite, out } => {
+                cmd_chain_key_export(&suite, out.as_deref())
+            }
+        },
         crate::Commands::Genesis { sub } => match sub {
             GenesisSubcommand::Propose {
                 validators,

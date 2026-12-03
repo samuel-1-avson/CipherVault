@@ -36,7 +36,7 @@ v1-v4 blocks until the explicit activation boundary.
 
 ## Activation procedure
 
-Current libraries:
+Current libraries and CLI:
 
 ```text
 SovereignLedgerV5::create_activation(
@@ -45,11 +45,19 @@ SovereignLedgerV5::create_activation(
   v4.cumulative_commitments().to_vec(), storage_path)
 ```
 
-Planned CLI surface (not yet wired):
+Local v5 chain:
 
 ```text
-ciphervault chain init --suite pq --validators-v5 <hex,hex,...> --activation-height <H>
-ciphervault chain validator-key export --suite pq --out validator.v5.vkey
+ciphervault chain init --suite pq --chain-dir <dir> --chain-id <id> --timestamp <ms>
+ciphervault chain key-export --suite pq --out validator.v5.vkey
+```
+
+Multi-party v5 ceremony:
+
+```text
+ciphervault genesis propose-pq <hex,hex,...> --timestamp <ms> --chain-id <id>
+ciphervault genesis sign-pq genesis_proposal_v5.json
+ciphervault genesis assemble-pq genesis_proposal_v5.json <sig...> --chain-dir <dir>
 ```
 
 The activation block is the first v5 block. It must link to the v4 parent by
