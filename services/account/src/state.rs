@@ -123,7 +123,7 @@ impl AccountState {
         // even when SQLite owns another descriptor in this process. Metadata
         // checks and path-based permission changes preserve those locks.
         let db_path = lock_database_files(&data_dir)?;
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             &db_path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
