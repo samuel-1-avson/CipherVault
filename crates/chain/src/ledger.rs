@@ -542,6 +542,12 @@ impl SovereignLedger {
         self.state_merkle_tree.root()
     }
 
+    /// Committed commitment-leaf history, in order. Used to seed a v5 chain
+    /// at an activation boundary without recomputing the v4 state root.
+    pub fn cumulative_commitments(&self) -> &[[u8; 32]] {
+        &self.cumulative_commitments
+    }
+
     /// Validator set authorized on this ledger.
     pub fn validator_set(&self) -> &ValidatorSet {
         &self.validator_set

@@ -18,6 +18,10 @@ use crate::types::{
 /// Genesis validator-set file for a v5 chain directory.
 pub const V5_GENESIS_VALIDATORS_FILE: &str = "genesis_validators_v5.json";
 
+/// Commitment-leaf state at the activation boundary. Empty for a height-0
+/// genesis; seeded from the v4 chain for an activation block.
+pub const V5_INITIAL_STATE_FILE: &str = "initial_state_v5.json";
+
 /// In-memory and optionally disk-backed v5 chain.
 pub struct SovereignLedgerV5 {
     chain_id: String,
@@ -89,6 +93,85 @@ impl SovereignLedgerV5 {
         if let Some(path) = ledger.storage_path.as_ref() {
             ledger.persist_block(&genesis, path)?;
             ledger.persist_genesis_validators(path)?;
+            ledger.persist_initial_state(path)?;
+        }
+        Ok(ledger)
+    }
+
+    /// Creates the first v5 block on an existing v4 chain.
+    ///
+    /// The activation block links to the v4 parent by hash and height, reuses
+    /// its state root, and seeds the v5 ledger with the v4 commitment history
+    /// so later v5 blocks extend the same state tree. The new CVSP set signs
+    /// the activation block; v1-v4 blocks remain untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_activation(
+        chain_id: &str,
+        validator_set: ValidatorSetV5,
+        signers: &[&HybridConsensusSigner],
+        timestamp_ms: u64,
+        parent_height: u64,
+        parent_hash: [u8; 32],
+        parent_state_root: [u8; 32],
+        initial_commitments: Vec<[u8; 32]>,
+        storage_path: Option<PathBuf>,
+    ) -> Result<Self, ChainError> {
+        if signers.is_empty() {
+            return Err(ChainError::InvalidGenesis(
+                "At least one activation signer is required".to_string(),
+            ));
+        }
+        let state_tree = MerkleTree::new(initial_commitments.clone());
+        if state_tree.root() != parent_state_root {
+            return Err(ChainError::InvalidStateRoot {
+                expected: hex::encode(state_tree.root()),
+                found: hex::encode(parent_state_root),
+            });
+        }
+        let proposer = signers[0].validator_id();
+        if !validator_set.contains_id(&proposer) {
+            return Err(ChainError::InvalidProposer(hex::encode(proposer)));
+        }
+        let mut header = BlockHeaderV5 {
+            version: BLOCK_VERSION_V5,
+            chain_id: chain_id.to_string(),
+            height: parent_height + 1,
+            prev_block_hash: parent_hash,
+            state_root: parent_state_root,
+            tx_root: EMPTY_TREE_ROOT,
+            timestamp_ms,
+            proposer,
+            validator_set_hash: validator_set.set_hash(),
+            next_validator_keys: None,
+            hybrid_signatures: Vec::new(),
+        };
+        for signer in signers {
+            if validator_set.contains_id(&signer.validator_id()) {
+                header.hybrid_signatures.push(signer.sign_header(&header)?);
+            }
+        }
+        validator_set.verify_header_signatures(&header)?;
+        validator_set.verify_proposer_signature(&header)?;
+
+        let activation = CipherChainBlockV5 {
+            header,
+            transactions: Vec::new(),
+        };
+        let ledger = Self {
+            chain_id: chain_id.to_string(),
+            validator_set,
+            blocks: vec![activation.clone()],
+            cumulative_commitments: initial_commitments.clone(),
+            commitments_index: HashMap::new(),
+            cid_to_commitment: HashMap::new(),
+            nonces: HashMap::new(),
+            state_merkle_tree: state_tree,
+            storage_path,
+        };
+        if let Some(path) = ledger.storage_path.as_ref() {
+            ledger.persist_block(&activation, path)?;
+            ledger.persist_genesis_validators(path)?;
+            ledger.persist_initial_state(path)?;
         }
         Ok(ledger)
     }
@@ -102,6 +185,13 @@ impl SovereignLedgerV5 {
         )
         .map_err(|e| ChainError::Serialization(e.to_string()))?;
         let validator_set = ValidatorSetV5::new(keys)?;
+        let initial_commitments: Vec<[u8; 32]> =
+            match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
+                Ok(raw) => serde_json::from_str(&raw)
+                    .map_err(|e| ChainError::Serialization(e.to_string()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(ChainError::Io(e.to_string())),
+            };
 
         let mut blocks = Vec::new();
         let blocks_dir = dir.join("blocks");
@@ -118,10 +208,10 @@ impl SovereignLedgerV5 {
             }
         }
         blocks.sort_by_key(|block| block.header.height);
-        if blocks.first().map(|block| block.header.height) != Some(0) {
+        if blocks.is_empty() {
             return Err(ChainError::BlockNotFound(0));
         }
-        let mut ledger = Self::replay_history(chain_id, validator_set, blocks)?;
+        let mut ledger = Self::replay_history(chain_id, validator_set, blocks, initial_commitments)?;
         ledger.storage_path = Some(dir);
         Ok(ledger)
     }
@@ -131,37 +221,40 @@ impl SovereignLedgerV5 {
         chain_id: &str,
         validator_set: ValidatorSetV5,
         blocks: Vec<CipherChainBlockV5>,
+        initial_commitments: Vec<[u8; 32]>,
     ) -> Result<Self, ChainError> {
-        Self::replay_history(chain_id, validator_set, blocks)
+        Self::replay_history(chain_id, validator_set, blocks, initial_commitments)
     }
 
     fn replay_history(
         chain_id: &str,
         validator_set: ValidatorSetV5,
         blocks: Vec<CipherChainBlockV5>,
+        initial_commitments: Vec<[u8; 32]>,
     ) -> Result<Self, ChainError> {
         let genesis = blocks.first().ok_or(ChainError::BlockNotFound(0))?;
-        if genesis.header.height != 0 {
-            return Err(ChainError::InvalidHeight {
-                expected: 0,
-                found: genesis.header.height,
-            });
-        }
         if !genesis.transactions.is_empty() {
             return Err(ChainError::InvalidGenesis(
-                "v5 genesis must carry no transactions".to_string(),
+                "the first v5 block must carry no transactions".to_string(),
             ));
+        }
+        let state_merkle_tree = MerkleTree::new(initial_commitments.clone());
+        if state_merkle_tree.root() != genesis.header.state_root {
+            return Err(ChainError::InvalidStateRoot {
+                expected: hex::encode(state_merkle_tree.root()),
+                found: hex::encode(genesis.header.state_root),
+            });
         }
         validator_set.verify_header_signatures(&genesis.header)?;
         let mut ledger = Self {
             chain_id: chain_id.to_string(),
             validator_set,
             blocks: vec![genesis.clone()],
-            cumulative_commitments: Vec::new(),
+            cumulative_commitments: initial_commitments,
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
             nonces: HashMap::new(),
-            state_merkle_tree: MerkleTree::new(Vec::new()),
+            state_merkle_tree,
             storage_path: None,
         };
         for block in blocks.into_iter().skip(1) {
@@ -389,6 +482,12 @@ impl SovereignLedgerV5 {
         let json = serde_json::to_string_pretty(self.validator_set.keys())
             .map_err(|e| ChainError::Serialization(e.to_string()))?;
         write_atomic(&dir.join(V5_GENESIS_VALIDATORS_FILE), json.as_bytes())
+    }
+
+    fn persist_initial_state(&self, dir: &Path) -> Result<(), ChainError> {
+        let json = serde_json::to_string_pretty(&self.cumulative_commitments)
+            .map_err(|e| ChainError::Serialization(e.to_string()))?;
+        write_atomic(&dir.join(V5_INITIAL_STATE_FILE), json.as_bytes())
     }
 
     /// Chain ID.

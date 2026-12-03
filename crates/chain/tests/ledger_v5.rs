@@ -1,8 +1,8 @@
 //! Sovereign v5 ledger lifecycle: genesis, commit, rotation, reload.
 
 use ciphervault_chain::{
-    ChainError, CipherChainBlockV5, HybridConsensusSigner, SovereignLedgerV5,
-    SovereignLightClientV5, ValidatorSetV5,
+    ChainError, CipherChainBlockV5, ConsensusSigner, HybridConsensusSigner, SovereignLedger,
+    SovereignLedgerV5, SovereignLightClientV5, ValidatorSet, ValidatorSetV5,
 };
 
 fn make_signers(start: u8, count: u8) -> Vec<HybridConsensusSigner> {
@@ -110,6 +110,55 @@ fn v5_persistence_reloads_and_reverifies() {
     assert_eq!(loaded.latest_block().header.block_hash(), committed_hash);
     assert_eq!(loaded.validator_set().set_hash(), set_hash);
     assert_eq!(loaded.latest_block().header.hybrid_signatures.len(), 3);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v4_to_v5_activation_links_parent_and_reloads() {
+    let ed: Vec<_> = (1..=3)
+        .map(|i| ConsensusSigner::from_bytes(&[i; 32]))
+        .collect();
+    let ed_set = ValidatorSet::new(ed.iter().map(ConsensusSigner::public_key).collect()).unwrap();
+    let ed_refs: Vec<&ConsensusSigner> = ed.iter().collect();
+    let v4 = SovereignLedger::create_genesis(
+        "ciphervault-sovereign-v5-test",
+        ed_set,
+        &ed_refs,
+        1_000,
+        None,
+    )
+    .unwrap();
+
+    let v5_signers = make_signers(30, 4);
+    let root = std::env::temp_dir().join(format!("cv-activate-v5-{}", rand::random::<u128>()));
+    let refs: Vec<&HybridConsensusSigner> = v5_signers.iter().collect();
+    let mut v5 = SovereignLedgerV5::create_activation(
+        "ciphervault-sovereign-v5-test",
+        set(&v5_signers),
+        &refs,
+        1_001,
+        v4.height(),
+        v4.latest_block().header.block_hash(),
+        v4.state_root(),
+        v4.cumulative_commitments().to_vec(),
+        Some(root.clone()),
+    )
+    .unwrap();
+    assert_eq!(v5.height(), 1);
+    assert_eq!(
+        v5.latest_block().header.prev_block_hash,
+        v4.latest_block().header.block_hash()
+    );
+
+    let mut block = v5.propose_block(&v5_signers[0], vec![], 1_002, None).unwrap();
+    sign_at(&mut block, &v5_signers[1..3], 1_002);
+    let hash = block.header.block_hash();
+    v5.commit_block(block).unwrap();
+    drop(v5);
+
+    let loaded = SovereignLedgerV5::load("ciphervault-sovereign-v5-test", root.clone()).unwrap();
+    assert_eq!(loaded.height(), 2);
+    assert_eq!(loaded.latest_block().header.block_hash(), hash);
     std::fs::remove_dir_all(root).unwrap();
 }
 

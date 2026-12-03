@@ -21,7 +21,7 @@ pub mod types;
 pub use consensus::{ConsensusSigner, HybridConsensusSigner, ValidatorSet, ValidatorSetV5};
 pub use error::ChainError;
 pub use ledger::{CommitmentRecord, SovereignLedger, GENESIS_VALIDATORS_FILE};
-pub use ledger_v5::{SovereignLedgerV5, V5_GENESIS_VALIDATORS_FILE};
+pub use ledger_v5::{SovereignLedgerV5, V5_GENESIS_VALIDATORS_FILE, V5_INITIAL_STATE_FILE};
 pub use light_client::{SovereignLightClient, SovereignVerificationResult};
 pub use light_client_v5::SovereignLightClientV5;
 pub use merkle::{hash_leaf, hash_nodes, InclusionProof, MerkleTree, EMPTY_TREE_ROOT};
