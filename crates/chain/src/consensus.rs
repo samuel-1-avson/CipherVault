@@ -441,6 +441,13 @@ impl HybridConsensusSigner {
         self.id
     }
 
+    /// Signs an opaque gossip body with the CVSP key.
+    pub fn sign_raw(&self, payload: &[u8]) -> Result<Vec<u8>, ChainError> {
+        self.signing_key
+            .sign(crate::sync_v5::SYNC_V5_CONTEXT, payload)
+            .map_err(|e| ChainError::InvalidSignature(e.to_string()))
+    }
+
     /// The algorithm-tagged key to put in a validator set.
     pub fn validator_key(&self) -> ValidatorKey {
         ValidatorKey {
