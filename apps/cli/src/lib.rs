@@ -1813,6 +1813,18 @@ enum ChainSubcommand {
         #[arg(long, help = "Output file (prints to stdout when omitted)")]
         out: Option<String>,
     },
+
+    /// Activate a v5 chain from a completed v4 chain (single-validator path)
+    ActivatePq {
+        #[arg(long, help = "Existing v4 chain directory")]
+        v4_chain_dir: String,
+        #[arg(long, help = "New v5 chain directory")]
+        v5_chain_dir: String,
+        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        chain_id: String,
+        #[arg(long, help = "Activation timestamp in millis since epoch")]
+        timestamp: u64,
+    },
 }
 
 #[derive(Subcommand)]

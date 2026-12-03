@@ -21,6 +21,17 @@ Status: working runbook for CV-PQ-1 and CipherChain v5. Commands marked
 Old nodes reject v5 blocks as an unknown version. v5 nodes must keep accepting
 v1-v4 blocks until the explicit activation boundary.
 
+## Operator runtime
+
+- A v5 operator detects `chain/genesis_validators_v5.json` on boot, opens the
+  v5 replica from `chain/blocks`, and serves the `ciphervault/chain/5` topic.
+- V4 and v5 gossip are separate topics; a v4-only operator ignores v5
+  envelopes and keeps producing v4 blocks.
+- `chain activate-pq` is the local single-validator activation path. It links
+  the activation block to the v4 parent and reuses the v4 state root.
+- Multi-party v5 activation still requires the signature ceremony; do not
+  run the local activation path on a production multi-validator chain.
+
 ## Pre-activation checklist
 
 1. Every active validator has an independent CVSP key and a secure backup.
@@ -50,6 +61,7 @@ Local v5 chain:
 ```text
 ciphervault chain init --suite pq --chain-dir <dir> --chain-id <id> --timestamp <ms>
 ciphervault chain key-export --suite pq --out validator.v5.vkey
+ciphervault chain activate-pq --v4-chain-dir <v4> --v5-chain-dir <v5> --timestamp <ms>
 ```
 
 Multi-party v5 ceremony:

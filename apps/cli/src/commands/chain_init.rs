@@ -108,6 +108,60 @@ pub(crate) fn cmd_chain_key_export(suite: &str, out: Option<&str>) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn cmd_chain_activate_pq(
+    v4_chain_dir: &str,
+    v5_chain_dir: &str,
+    chain_id: &str,
+    timestamp: u64,
+) -> Result<()> {
+    let v4_dir = std::path::PathBuf::from(v4_chain_dir);
+    let v4_set = SovereignLedger::read_genesis_validators(&v4_dir)?
+        .ok_or_else(|| anyhow::anyhow!("v4 chain has no genesis validator record"))?;
+    let v4 = SovereignLedger::open(chain_id, v4_set, &v4_dir)?;
+    if timestamp <= v4.latest_block().header.timestamp_ms {
+        bail!(
+            "activation timestamp {timestamp} must exceed the v4 tip timestamp {}",
+            v4.latest_block().header.timestamp_ms
+        );
+    }
+    let v5_dir = std::path::PathBuf::from(v5_chain_dir);
+    if v5_dir.join("blocks").exists() {
+        bail!("v5 chain dir {} already holds blocks", v5_dir.display());
+    }
+    std::fs::create_dir_all(&v5_dir)?;
+    let signer = super::genesis_v5::local_v5_signer(&v5_dir)?;
+    let v5_set = ValidatorSetV5::new(vec![signer.validator_key()])?;
+    let parent_height = v4.height();
+    let parent_hash = v4.latest_block().header.block_hash();
+    let parent_state_root = v4.state_root();
+    let ledger = SovereignLedgerV5::create_activation(
+        chain_id,
+        v5_set,
+        &[&signer],
+        timestamp,
+        parent_height,
+        parent_hash,
+        parent_state_root,
+        v4.cumulative_commitments().to_vec(),
+        Some(v5_dir.clone()),
+    )?;
+    write_validators(
+        &v5_dir,
+        "validators_v5.json",
+        &[hex::encode(signer.validator_key().key)],
+    )?;
+    println!("Activated CipherChain v5 at {}", v5_dir.display());
+    println!("  Chain ID:      {chain_id}");
+    println!("  Parent:        {parent_height} {}", hex::encode(parent_hash));
+    println!("  State root:    {}", hex::encode(parent_state_root));
+    println!(
+        "  Activation:    {} {}",
+        ledger.height(),
+        hex::encode(ledger.latest_block().header.block_hash())
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,5 +203,37 @@ mod tests {
         assert!(is_pq("ml-dsa").is_err());
         assert!(is_pq("pq").unwrap());
         assert!(!is_pq("v4").unwrap());
+    }
+
+    #[test]
+    fn activate_pq_links_to_the_v4_tip() {
+        let v4 = temp("activate-v4");
+        let v5 = temp("activate-v5");
+        cmd_chain_init("v4", Some(&v4.to_string_lossy()), "test-activation", Some(1_000)).unwrap();
+        cmd_chain_activate_pq(
+            &v4.to_string_lossy(),
+            &v5.to_string_lossy(),
+            "test-activation",
+            1_001,
+        )
+        .unwrap();
+        let loaded = SovereignLedgerV5::load("test-activation", v5.clone()).unwrap();
+        assert_eq!(loaded.height(), 1);
+        assert_eq!(loaded.latest_block().header.prev_block_hash, {
+            let set = SovereignLedger::read_genesis_validators(&v4)
+                .unwrap()
+                .unwrap();
+            SovereignLedger::open("test-activation", set, &v4)
+                .unwrap()
+                .latest_block()
+                .header
+                .block_hash()
+        });
+        assert_eq!(
+            loaded.latest_block().header.state_root,
+            loaded.state_root()
+        );
+        std::fs::remove_dir_all(v4).unwrap();
+        std::fs::remove_dir_all(v5).unwrap();
     }
 }

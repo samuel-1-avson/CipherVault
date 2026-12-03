@@ -389,6 +389,12 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
             crate::ChainSubcommand::KeyExport { suite, out } => {
                 cmd_chain_key_export(&suite, out.as_deref())
             }
+            crate::ChainSubcommand::ActivatePq {
+                v4_chain_dir,
+                v5_chain_dir,
+                chain_id,
+                timestamp,
+            } => cmd_chain_activate_pq(&v4_chain_dir, &v5_chain_dir, &chain_id, timestamp),
         },
         crate::Commands::Genesis { sub } => match sub {
             GenesisSubcommand::Propose {
