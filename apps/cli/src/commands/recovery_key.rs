@@ -84,7 +84,7 @@ fn prompt_new_passphrase() -> Result<Zeroizing<String>> {
 /// Loads key material from a kit file or threshold guardian sheets and
 /// returns the canonical validated kit text. Fails closed before anything
 /// is sealed or written.
-fn load_canonical_kit_text(
+pub(crate) fn load_canonical_kit_text(
     kit: Option<PathBuf>,
     shares: Vec<PathBuf>,
 ) -> Result<Zeroizing<String>> {

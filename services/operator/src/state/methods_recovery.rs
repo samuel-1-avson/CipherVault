@@ -348,6 +348,130 @@ impl OperatorState {
         self.append_authorized_recovery_record(locator_hex, record, None)
     }
 
+    /// Compact the locator log to the records committed to by a
+    /// recovery-key-signed `CompactedRecoveryLog`.
+    ///
+    /// The commitment is self-authenticating: it must verify against the
+    /// recovery authority already registered in the log. Every retained CID
+    /// must exist in the current log exactly once, and the retained set must
+    /// include the registered genesis record. The log is rewritten atomically
+    /// (temporary file + rename) and the previous log is kept as
+    /// `<log>.pre-compact`.
+    pub fn compact_recovery_log(
+        &self,
+        locator_hex: &str,
+        record: &[u8],
+    ) -> Result<(u64, u64), String> {
+        use ciphervault_format::{
+            compute_digest, from_canonical_cbor, CompactedRecoveryLog, GenesisRecord, Suite,
+        };
+        use std::collections::HashSet;
+
+        if locator_hex.len() != 64 || hex::decode(locator_hex).is_err() {
+            return Err("Invalid recovery locator (must be 64 hex characters)".into());
+        }
+        let commitment: CompactedRecoveryLog = from_canonical_cbor(record)
+            .map_err(|e| format!("invalid compaction commitment: {e}"))?;
+        let log_path = self
+            .data_dir
+            .join("recovery")
+            .join(format!("{locator_hex}.log"));
+        let _guard = lock_or_recover(self.io_stripe(locator_hex), "io_stripe");
+
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut registered_pk: Option<Vec<u8>> = None;
+        let mut registered_suite: Option<Suite> = None;
+        let mut genesis_vault: Option<Vec<u8>> = None;
+        let (record_count, committed_offset) = Self::scan_recovery_log(&log_path, |r| {
+            records.push(r.to_vec());
+            if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
+                if genesis.verify().is_ok() {
+                    if let Ok(suite) = Suite::from_genesis(&genesis) {
+                        registered_pk = Some(genesis.recovery_signing_pk.clone());
+                        registered_suite = Some(suite);
+                        genesis_vault = Some(genesis.vault_id.clone());
+                    }
+                }
+            }
+        })?;
+        let recovery_pk = registered_pk.ok_or("No registered recovery authority")?;
+        let suite = registered_suite.ok_or("No registered recovery suite")?;
+        if commitment.vault_id.as_slice() != genesis_vault.as_deref().unwrap_or(&[]) {
+            return Err("Compaction commitment vault does not match the log".into());
+        }
+        commitment
+            .verify(&recovery_pk)
+            .map_err(|e| format!("invalid compaction signature: {e}"))?;
+        if !suite.accepts_compacted(commitment.version) {
+            return Err("Compaction commitment suite mismatch".into());
+        }
+
+        let mut retained_cids: HashSet<&[u8]> = HashSet::new();
+        for cid in &commitment.retained_record_cids {
+            if !retained_cids.insert(cid.as_slice()) {
+                return Err("Compaction commitment repeats a retained CID".into());
+            }
+        }
+
+        // Keep the retained records in their original log order. Duplicate
+        // record bytes appear at most once in the new log.
+        let mut new_records: Vec<Vec<u8>> = Vec::new();
+        let mut found: HashSet<[u8; 32]> = HashSet::new();
+        let mut keeps_genesis = false;
+        for r in &records {
+            let cid = compute_digest(r);
+            if retained_cids.contains(cid.as_slice()) && found.insert(cid) {
+                if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
+                    keeps_genesis = genesis.recovery_signing_pk == recovery_pk;
+                }
+                new_records.push(r.clone());
+            }
+        }
+        if found.len() != retained_cids.len() {
+            return Err("Compaction commitment references a record not in the log".into());
+        }
+        if !keeps_genesis {
+            return Err("Compaction commitment must retain the registered genesis".into());
+        }
+
+        new_records.push(record.to_vec());
+        let new_bytes: u64 = new_records.iter().map(|r| 4 + r.len() as u64).sum();
+        if new_records.len() > MAX_RECORDS_PER_LOCATOR || new_bytes > MAX_RECOVERY_LOG_BYTES {
+            return Err("Compaction result exceeds the log limits".into());
+        }
+        if new_records.len() >= record_count && new_bytes >= committed_offset {
+            return Err("Compaction would not reduce the log".into());
+        }
+
+        let tmp_path = log_path.with_extension("compact.tmp");
+        let backup_path = log_path.with_extension("pre-compact");
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)
+                .map_err(|e| e.to_string())?;
+            for r in &new_records {
+                let len = (r.len() as u32).to_be_bytes();
+                file.write_all(&len)
+                    .and_then(|_| file.write_all(r))
+                    .map_err(|e| e.to_string())?;
+            }
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
+        if backup_path.exists() {
+            let _ = fs::remove_file(&backup_path);
+        }
+        fs::rename(&log_path, &backup_path).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::rename(&tmp_path, &log_path) {
+            let _ = fs::rename(&backup_path, &log_path);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        Ok((new_records.len() as u64, new_bytes))
+    }
+
     pub fn get_recovery_records(&self, locator_hex: &str) -> Vec<Vec<u8>> {
         let records = self.get_recovery_records_inner(locator_hex);
         self.metrics.observe_recovery_read(&records);

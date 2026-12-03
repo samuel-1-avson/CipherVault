@@ -13,9 +13,9 @@ pub mod secret_value;
 pub use canonical::{compute_digest, from_canonical_cbor, to_canonical_cbor, MAX_RECORD_SIZE};
 pub use error::FormatError;
 pub use schema::{
-    protocol_version_supported, CheckpointEvidence, ChunkWireObject, DeviceCertificate,
-    EpochEnvelope, GenesisRecord, HeadRecord, ManifestFileEntry, PlacementUpdate, RecoveryClosure,
-    RecoverySet, SnapshotManifest, SnapshotRecord, Suite, CHUNK_WIRE_VERSION_V2,
+    protocol_version_supported, CheckpointEvidence, ChunkWireObject, CompactedRecoveryLog,
+    DeviceCertificate, EpochEnvelope, GenesisRecord, HeadRecord, ManifestFileEntry, PlacementUpdate,
+    RecoveryClosure, RecoverySet, SnapshotManifest, SnapshotRecord, Suite, CHUNK_WIRE_VERSION_V2,
     HEAD_RECORD_VERSION_PQ, HEAD_RECORD_VERSION_V2, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
 };
 pub use scope::{

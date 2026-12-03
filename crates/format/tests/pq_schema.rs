@@ -7,8 +7,8 @@
 use ciphervault_crypto::pq::{open_hybrid, seal_hybrid, HybridSigningKey};
 use ciphervault_crypto::{generate_signing_key, RecoverySecret, VaultEpochKey};
 use ciphervault_format::{
-    to_canonical_cbor, DeviceCertificate, EpochEnvelope, GenesisRecord, HeadRecord, SnapshotRecord,
-    Suite, HEAD_RECORD_VERSION_PQ, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
+    to_canonical_cbor, CompactedRecoveryLog, DeviceCertificate, EpochEnvelope, GenesisRecord,
+    HeadRecord, SnapshotRecord, Suite, HEAD_RECORD_VERSION_PQ, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
 };
 
 fn recovery_material() -> (RecoverySecret, HybridSigningKey, Vec<u8>, HybridSigningKey) {
@@ -244,4 +244,37 @@ fn v1_records_still_serialize_and_verify_unchanged() {
     assert_eq!(decoded, genesis);
     assert_eq!(decoded.recovery_signing_pk.len(), 32);
     assert_eq!(decoded.signature.len(), 64);
+}
+
+#[test]
+fn compacted_recovery_log_binds_the_retained_cids() {
+    let root_material = RecoverySecret::generate();
+    let root = root_material.derive_recovery_pq_signing_key().unwrap();
+    let mut commitment = CompactedRecoveryLog {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vec![7u8; 32],
+        retained_record_cids: vec![vec![1u8; 32], vec![2u8; 32]],
+        created_at_utc: 1,
+        signature: Vec::new(),
+    };
+    commitment.sign_pq(&root).unwrap();
+    assert!(commitment.verify(&root.to_verifying_bytes()).is_ok());
+
+    let mut tampered = commitment.clone();
+    tampered.retained_record_cids[0][0] ^= 1;
+    assert!(tampered.verify(&root.to_verifying_bytes()).is_err());
+
+    let mut empty = commitment.clone();
+    empty.retained_record_cids.clear();
+    assert!(empty.verify(&root.to_verifying_bytes()).is_err());
+
+    let mut wrong_length = commitment.clone();
+    wrong_length.retained_record_cids.push(vec![3u8; 31]);
+    assert!(wrong_length.verify(&root.to_verifying_bytes()).is_err());
+
+    // The v1 helper refuses a v2 commitment, and vice versa.
+    let ed_root = root_material.derive_recovery_signing_key().unwrap();
+    let mut wrong_tool = commitment.clone();
+    wrong_tool.signature.clear();
+    assert!(wrong_tool.sign(&ed_root).is_err());
 }

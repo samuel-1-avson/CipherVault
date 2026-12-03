@@ -654,6 +654,27 @@ pub async fn post_recovery_record(
     }))
 }
 
+/// Apply a recovery-key-signed compaction commitment.
+///
+/// Intentionally anonymous at the transport layer: the commitment carries a
+/// hybrid/Ed25519 signature from the vault's recovery authority, and that
+/// signature is the authorization. Operators still rate-limit the recovery
+/// tier and reject anything that does not verify or does not name records
+/// already present in the log.
+pub async fn post_recovery_compact(
+    State(state): State<Arc<OperatorState>>,
+    Path(locator): Path<String>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (retained, bytes) = bounded_io(move || state.compact_recovery_log(&locator, &body))
+        .await?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({
+        "retained": retained,
+        "bytes": bytes,
+    })))
+}
+
 /// Intentionally anonymous: the 32-byte locator is a KDF-derived capability
 /// (`derive_recovery_locator`, 256-bit, unenumerable without the recovery
 /// secret), and clean-machine recovery has no session by definition.

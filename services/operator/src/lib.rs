@@ -154,6 +154,28 @@ const MAX_HTTP_RATE_TRACKED_KEYS: usize = 4096;
 /// `CIPHERVAULT_RECOVERY_READ_LIMIT_PER_MIN` overrides; 0 disables the extra
 /// tier (global limiter still applies).
 const DEFAULT_RECOVERY_READ_LIMIT_PER_MIN: u32 = 60;
+/// Compaction rewrites the whole log, so it gets a much tighter budget than
+/// the global write tier. `CIPHERVAULT_RECOVERY_COMPACT_LIMIT_PER_MIN`
+/// overrides; 0 disables the extra tier (global limiter still applies).
+const DEFAULT_RECOVERY_COMPACT_LIMIT_PER_MIN: u32 = 6;
+
+fn recovery_compact_limit_per_min() -> u32 {
+    match std::env::var("CIPHERVAULT_RECOVERY_COMPACT_LIMIT_PER_MIN")
+        .ok()
+        .as_deref()
+    {
+        Some(value) if !value.trim().is_empty() => match value.trim().parse::<u32>() {
+            Ok(limit) => limit,
+            Err(_) => {
+                eprintln!(
+                    "operator limit CIPHERVAULT_RECOVERY_COMPACT_LIMIT_PER_MIN={value} invalid; using default {DEFAULT_RECOVERY_COMPACT_LIMIT_PER_MIN}"
+                );
+                DEFAULT_RECOVERY_COMPACT_LIMIT_PER_MIN
+            }
+        },
+        _ => DEFAULT_RECOVERY_COMPACT_LIMIT_PER_MIN,
+    }
+}
 
 fn recovery_read_limit_per_min() -> u32 {
     match std::env::var("CIPHERVAULT_RECOVERY_READ_LIMIT_PER_MIN")
@@ -348,6 +370,13 @@ pub fn create_router(state: Arc<OperatorState>) -> Router {
         .route(
             "/v1/recovery/{locator}/records",
             post(handlers::post_recovery_record),
+        )
+        .route(
+            "/v1/recovery/{locator}/compact",
+            post(handlers::post_recovery_compact).route_layer(middleware::from_fn_with_state(
+                HttpRateLimiter::new(recovery_compact_limit_per_min()),
+                http_rate_limit,
+            )),
         )
         .route(
             "/v1/recovery/{locator}/records",

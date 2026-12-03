@@ -2359,6 +2359,27 @@ enum RecoverySubcommand {
         #[arg(short, long, help = "Output kit file (must not exist)")]
         output: PathBuf,
     },
+
+    /// Compact the operator recovery log to a signed retained window
+    Compact {
+        #[arg(short, long, help = "Path to the emergency recovery kit text file")]
+        kit: Option<PathBuf>,
+
+        #[arg(
+            long,
+            default_value = "256",
+            help = "Number of recent pushes to retain (each push keeps its head and envelope)"
+        )]
+        keep: usize,
+
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "URL",
+            help = "Operator endpoints to compact (default: configured fleet)"
+        )]
+        operator: Vec<String>,
+    },
 }
 
 /// Library entry point shared by the `ciphervault` and `cv` binary shims.

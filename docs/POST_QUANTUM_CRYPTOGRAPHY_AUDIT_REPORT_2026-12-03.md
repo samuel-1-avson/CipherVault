@@ -268,8 +268,10 @@ change can reach this in weeks; an hourly capture in about four months.
 **Update (WP-2, 3 December 2026):** the operator now deduplicates exact records. Repeated
 genesis and certificate records are no-ops, so the log grows 2 records per push (~8.1 KiB)
 instead of 4 (~20 KiB). The record cap then binds at ~5,000 pushes, not 2,500. Signed
-compaction is still required to reach the 10,000-record ceiling and to keep the append-time
-scan cheap.
+compaction is now implemented (`ciphervault recovery compact --keep N`): a
+recovery-key-signed `CompactedRecoveryLog` retains the latest genesis, all certificates and
+the last `2N` records, and each operator rewrites its log atomically. The record cap is no
+longer a hard ceiling; the retained window is an explicit operational choice.
 
 **Fix**
 
