@@ -1831,6 +1831,36 @@ pub(crate) enum GenesisSubcommand {
         #[arg(long, help = "Empty chain dir to write blocks + genesis record into")]
         chain_dir: String,
     },
+
+    /// Build a CVSP (v5) genesis proposal
+    ProposePq {
+        #[arg(help = "Comma-separated hex CVSP validator public keys")]
+        validators: String,
+        #[arg(long, help = "Genesis timestamp in millis since epoch")]
+        timestamp: u64,
+        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        chain_id: String,
+        #[arg(long, default_value = "genesis_proposal_v5.json", help = "Output proposal file")]
+        out: String,
+    },
+
+    /// Sign a CVSP (v5) genesis proposal with this member's v5 device key
+    SignPq {
+        #[arg(help = "Proposal file from genesis propose-pq")]
+        proposal: String,
+        #[arg(long, default_value = "genesis_signature_v5.json", help = "Output signature file")]
+        out: String,
+    },
+
+    /// Combine CVSP (v5) signatures into a chain dir
+    AssemblePq {
+        #[arg(help = "Proposal file from genesis propose-pq")]
+        proposal: String,
+        #[arg(help = "Signature files from members (quorum required)")]
+        signatures: Vec<String>,
+        #[arg(long, help = "Empty chain dir to write v5 blocks into")]
+        chain_dir: String,
+    },
 }
 
 #[derive(Subcommand)]

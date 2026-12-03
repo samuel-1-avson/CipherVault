@@ -14,6 +14,7 @@ pub(crate) mod dpop;
 pub(crate) mod feed;
 pub(crate) mod fleet_cli;
 pub(crate) mod genesis;
+pub(crate) mod genesis_v5;
 pub(crate) mod hook;
 pub(crate) mod init;
 pub(crate) mod inspect;
@@ -51,6 +52,7 @@ pub(crate) use auth::*;
 pub(crate) use context::*;
 pub(crate) use feed::*;
 pub(crate) use fleet_cli::*;
+pub(crate) use genesis_v5::*;
 pub(crate) use hook::*;
 pub(crate) use init::*;
 pub(crate) use inspect::*;
@@ -388,6 +390,20 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 signatures,
                 chain_dir,
             } => genesis::cmd_genesis_assemble(&proposal, &signatures, &chain_dir),
+            GenesisSubcommand::ProposePq {
+                validators,
+                timestamp,
+                chain_id,
+                out,
+            } => cmd_genesis_propose_pq(&validators, timestamp, &chain_id, &out),
+            GenesisSubcommand::SignPq { proposal, out } => {
+                cmd_genesis_sign_pq(&proposal, &out)
+            }
+            GenesisSubcommand::AssemblePq {
+                proposal,
+                signatures,
+                chain_dir,
+            } => cmd_genesis_assemble_pq(&proposal, &signatures, &chain_dir),
         },
         crate::Commands::PublishPublicFeed { output, network } => {
             crate::cmd_publish_public_feed(output, network)

@@ -561,6 +561,12 @@ impl ConsensusSigner {
         self.public_key
     }
 
+    /// The 32-byte Ed25519 seed, for constructing a v5 signer whose ML-DSA
+    /// half uses an independent persisted seed.
+    pub fn seed_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
     /// Signs opaque bytes (gossip envelopes, challenges) with the device key.
     pub fn sign_raw(&self, payload: &[u8]) -> [u8; 64] {
         self.signing_key.sign(payload).to_bytes()

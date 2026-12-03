@@ -99,6 +99,63 @@ impl SovereignLedgerV5 {
         Ok(ledger)
     }
 
+    /// Assembles a v5 genesis from an unsigned proposal header plus collected
+    /// CVSP signatures, mirroring the v4 ceremony path.
+    pub fn assemble_genesis(
+        chain_id: &str,
+        validator_set: ValidatorSetV5,
+        mut header: BlockHeaderV5,
+        signatures: Vec<crate::types::HybridBlockSignature>,
+        storage_path: Option<PathBuf>,
+    ) -> Result<Self, ChainError> {
+        if header.height != 0 {
+            return Err(ChainError::InvalidGenesis(format!(
+                "v5 genesis must be height 0, got {}",
+                header.height
+            )));
+        }
+        if header.version != BLOCK_VERSION_V5 {
+            return Err(ChainError::InvalidVersion {
+                found: header.version,
+                min: BLOCK_VERSION_V5,
+                max: BLOCK_VERSION_V5,
+            });
+        }
+        if header.validator_set_hash != validator_set.set_hash() {
+            return Err(ChainError::InvalidSignature(
+                "genesis validator set hash does not match the set".to_string(),
+            ));
+        }
+        header.hybrid_signatures = signatures;
+        header
+            .hybrid_signatures
+            .sort_by_key(|signature| signature.validator);
+        validator_set.verify_header_signatures(&header)?;
+        validator_set.verify_proposer_signature(&header)?;
+
+        let genesis = CipherChainBlockV5 {
+            header,
+            transactions: Vec::new(),
+        };
+        let ledger = Self {
+            chain_id: chain_id.to_string(),
+            validator_set,
+            blocks: vec![genesis.clone()],
+            cumulative_commitments: Vec::new(),
+            commitments_index: HashMap::new(),
+            cid_to_commitment: HashMap::new(),
+            nonces: HashMap::new(),
+            state_merkle_tree: MerkleTree::new(Vec::new()),
+            storage_path,
+        };
+        if let Some(path) = ledger.storage_path.as_ref() {
+            ledger.persist_block(&genesis, path)?;
+            ledger.persist_genesis_validators(path)?;
+            ledger.persist_initial_state(path)?;
+        }
+        Ok(ledger)
+    }
+
     /// Creates the first v5 block on an existing v4 chain.
     ///
     /// The activation block links to the v4 parent by hash and height, reuses
