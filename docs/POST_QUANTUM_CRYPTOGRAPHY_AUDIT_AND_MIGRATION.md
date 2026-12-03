@@ -442,6 +442,7 @@ expiry is implemented and completed.
   (algorithm-tagged), validator identity = SHA-256 of the encoded key.
 - Hybrid validator signatures; consensus rules unchanged.
 - Old blocks remain verifiable; new blocks require hybrid quorum.
+- Design: [ADR-016](adr/016-cipherchain-block-v5.md) (proposed).
 
 ---
 
