@@ -1,7 +1,8 @@
 //! Sovereign v5 ledger lifecycle: genesis, commit, rotation, reload.
 
 use ciphervault_chain::{
-    ChainError, CipherChainBlockV5, HybridConsensusSigner, SovereignLedgerV5, ValidatorSetV5,
+    ChainError, CipherChainBlockV5, HybridConsensusSigner, SovereignLedgerV5,
+    SovereignLightClientV5, ValidatorSetV5,
 };
 
 fn make_signers(start: u8, count: u8) -> Vec<HybridConsensusSigner> {
@@ -110,6 +111,36 @@ fn v5_persistence_reloads_and_reverifies() {
     assert_eq!(loaded.validator_set().set_hash(), set_hash);
     assert_eq!(loaded.latest_block().header.hybrid_signatures.len(), 3);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v5_light_client_verifies_and_advances_rotation() {
+    let old = make_signers(1, 4);
+    let new = make_signers(20, 3);
+    let mut ledger = genesis(&old, None);
+    let mut client = SovereignLightClientV5::new("ciphervault-sovereign-v5-test", set(&old));
+
+    assert_eq!(
+        client
+            .verify_header(&ledger.latest_block().header)
+            .unwrap(),
+        4
+    );
+
+    let mut rotation = ledger
+        .propose_block(
+            &old[0],
+            vec![],
+            1_001,
+            Some(new.iter().map(|s| s.validator_key()).collect()),
+        )
+        .unwrap();
+    sign_at(&mut rotation, &old[1..3], 1_001);
+    client.advance_to_rotation(&rotation.header).unwrap();
+    assert_eq!(client.trusted_set().set_hash(), set(&new).set_hash());
+
+    ledger.commit_block(rotation).unwrap();
+    assert_eq!(ledger.validator_set().set_hash(), set(&new).set_hash());
 }
 
 #[test]

@@ -13,6 +13,7 @@ pub mod error;
 pub mod ledger;
 pub mod ledger_v5;
 pub mod light_client;
+pub mod light_client_v5;
 pub mod merkle;
 pub mod sync;
 pub mod types;
@@ -22,6 +23,7 @@ pub use error::ChainError;
 pub use ledger::{CommitmentRecord, SovereignLedger, GENESIS_VALIDATORS_FILE};
 pub use ledger_v5::{SovereignLedgerV5, V5_GENESIS_VALIDATORS_FILE};
 pub use light_client::{SovereignLightClient, SovereignVerificationResult};
+pub use light_client_v5::SovereignLightClientV5;
 pub use merkle::{hash_leaf, hash_nodes, InclusionProof, MerkleTree, EMPTY_TREE_ROOT};
 pub use sync::{
     ChainSyncEnvelope, ChainSyncHub, ChainSyncMsg, Equivocation, IngestOutcome, ProposalMsg,
