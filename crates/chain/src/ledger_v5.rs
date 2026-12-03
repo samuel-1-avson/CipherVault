@@ -12,7 +12,8 @@ use crate::error::ChainError;
 use crate::ledger::{sync_parent_dir, write_atomic, CommitmentRecord};
 use crate::merkle::{hash_leaf, MerkleTree, EMPTY_TREE_ROOT};
 use crate::types::{
-    BlockHeaderV5, CipherChainBlockV5, CommitmentTx, ValidatorKey, BLOCK_VERSION_V5,
+    AnchorProofResponseV5, BlockHeaderV5, CipherChainBlockV5, CommitmentTx, ValidatorKey,
+    BLOCK_VERSION_V5, PROOF_FORMAT_VERSION,
 };
 
 /// Genesis validator-set file for a v5 chain directory.
@@ -538,6 +539,52 @@ impl SovereignLedgerV5 {
     /// Commitment lookup record.
     pub fn commitment_record(&self, commitment: &[u8; 32]) -> Option<&CommitmentRecord> {
         self.commitments_index.get(commitment)
+    }
+
+    /// Builds a v5 anchor proof for a committed vault commitment.
+    pub fn anchor_proof(
+        &self,
+        commitment: &[u8; 32],
+    ) -> Result<AnchorProofResponseV5, ChainError> {
+        let record = self
+            .commitments_index
+            .get(commitment)
+            .ok_or_else(|| ChainError::CommitmentNotFound(hex::encode(commitment)))?;
+        let block = self
+            .blocks
+            .iter()
+            .find(|block| block.header.height == record.height)
+            .ok_or(ChainError::BlockNotFound(record.height))?;
+        let tx_tree = MerkleTree::new(
+            block
+                .transactions
+                .iter()
+                .map(|tx| tx.tx_leaf_hash())
+                .collect(),
+        );
+        let tx_proof = tx_tree
+            .generate_proof(record.tx_index)
+            .ok_or_else(|| ChainError::InvalidInclusionProof("proof generation failed".into()))?;
+        let tx = block
+            .transactions
+            .get(record.tx_index)
+            .cloned()
+            .ok_or_else(|| ChainError::InvalidInclusionProof("indexed tx missing".into()))?;
+        Ok(AnchorProofResponseV5 {
+            format_version: PROOF_FORMAT_VERSION,
+            chain_id: self.chain_id.clone(),
+            height: record.height,
+            block_hash: record.block_hash,
+            timestamp_ms: record.timestamp_ms,
+            commitment: *commitment,
+            head_cid: record.head_cid,
+            salt: record.salt,
+            tx_index: record.tx_index,
+            tx: Some(tx),
+            tx_proof,
+            header: block.header.clone(),
+            validator_signatures_count: block.header.hybrid_signatures.len(),
+        })
     }
 
     /// Commitment for a legacy (v0/v1) head CID.

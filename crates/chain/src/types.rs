@@ -637,7 +637,7 @@ pub struct CipherChainBlock {
 /// [`ChainError::UnsupportedProofFormat`] instead of failing to deserialize.
 pub const PROOF_FORMAT_VERSION: u16 = 1;
 
-/// Light client proof response verifying commitment inclusion in CipherChain.
+/// Light-client proof response verifying commitment inclusion in CipherChain.
 ///
 /// `tx` is the committed transaction itself: the light client recomputes its
 /// Merkle leaf, so the audit path is bound to the commitment being verified
@@ -661,5 +661,27 @@ pub struct AnchorProofResponse {
     pub tx: Option<CommitmentTx>,
     pub tx_proof: InclusionProof,
     pub header: BlockHeader,
+    pub validator_signatures_count: usize,
+}
+
+/// Version-5 anchor proof: the committed transaction and a CVSP-signed v5
+/// header. Kept separate from [`AnchorProofResponse`] so v4 proof verifiers
+/// never parse a v5 header as the wrong type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorProofResponseV5 {
+    #[serde(default)]
+    pub format_version: u16,
+    pub chain_id: String,
+    pub height: u64,
+    pub block_hash: [u8; 32],
+    pub timestamp_ms: u64,
+    pub commitment: [u8; 32],
+    pub head_cid: [u8; 32],
+    pub salt: [u8; 32],
+    pub tx_index: usize,
+    #[serde(default)]
+    pub tx: Option<CommitmentTx>,
+    pub tx_proof: InclusionProof,
+    pub header: BlockHeaderV5,
     pub validator_signatures_count: usize,
 }

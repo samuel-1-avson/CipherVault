@@ -1,8 +1,8 @@
 //! Sovereign v5 ledger lifecycle: genesis, commit, rotation, reload.
 
 use ciphervault_chain::{
-    ChainError, CipherChainBlockV5, ConsensusSigner, HybridConsensusSigner, SovereignLedger,
-    SovereignLedgerV5, SovereignLightClientV5, ValidatorSet, ValidatorSetV5,
+    ChainError, CipherChainBlockV5, CommitmentTx, ConsensusSigner, HybridConsensusSigner,
+    SovereignLedger, SovereignLedgerV5, SovereignLightClientV5, ValidatorSet, ValidatorSetV5,
 };
 
 fn make_signers(start: u8, count: u8) -> Vec<HybridConsensusSigner> {
@@ -160,6 +160,45 @@ fn v4_to_v5_activation_links_parent_and_reloads() {
     assert_eq!(loaded.height(), 2);
     assert_eq!(loaded.latest_block().header.block_hash(), hash);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v5_anchor_proof_verifies_with_cvsp_header() {
+    let signers = make_signers(1, 4);
+    let mut ledger = genesis(&signers, None);
+    let client = ConsensusSigner::generate();
+    let salt = [0xaa; 32];
+    let head = [0x55; 32];
+    let commitment = CommitmentTx::calculate_commitment(&salt, &head);
+    let mut tx = CommitmentTx {
+        version: 0,
+        vault_id: [0x11; 32],
+        salt,
+        head_cid: head,
+        commitment,
+        client_pubkey: [0u8; 32],
+        signature: [0u8; 64],
+        nonce: 1,
+        timestamp_ms: 1_001,
+    };
+    client.sign_tx(&mut tx, "ciphervault-sovereign-v5-test");
+
+    let mut block = ledger
+        .propose_block(&signers[0], vec![tx], 1_001, None)
+        .unwrap();
+    sign_at(&mut block, &signers[1..3], 1_001);
+    ledger.commit_block(block).unwrap();
+
+    let proof = ledger.anchor_proof(&commitment).unwrap();
+    let light = SovereignLightClientV5::new(
+        "ciphervault-sovereign-v5-test",
+        set(&signers),
+    );
+    let result = light.verify_anchor(&head, &salt, &proof).unwrap();
+    assert!(result.verified);
+    assert_eq!(result.height, 1);
+    assert_eq!(result.signatures_verified, 3);
+    assert!(result.timestamp_signed);
 }
 
 #[test]
