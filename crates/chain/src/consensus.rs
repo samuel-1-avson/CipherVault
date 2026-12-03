@@ -196,12 +196,19 @@ pub struct ValidatorSetV5 {
 impl ValidatorSetV5 {
     /// Creates a v5 validator set. Only CVSP keys are accepted for now; a
     /// mixed Ed25519/CVSP set needs an explicit transition rule.
-    pub fn new(keys: Vec<ValidatorKey>) -> Result<Self, ChainError> {
+    pub fn new(mut keys: Vec<ValidatorKey>) -> Result<Self, ChainError> {
         if keys.is_empty() {
             return Err(ChainError::InvalidGenesis(
                 "Validator set cannot be empty".to_string(),
             ));
         }
+        // Canonical order makes the set hash independent of the caller's
+        // iteration order.
+        keys.sort_by(|a, b| {
+            a.algorithm
+                .cmp(&b.algorithm)
+                .then_with(|| a.key.cmp(&b.key))
+        });
         let mut ids = Vec::with_capacity(keys.len());
         for key in &keys {
             if key.algorithm != VALIDATOR_KEY_CVSP {

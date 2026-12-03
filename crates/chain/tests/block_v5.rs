@@ -147,7 +147,7 @@ fn tampered_signature_and_foreign_signer_are_rejected() {
 #[test]
 fn validator_keys_are_deduplicated_and_set_hash_is_stable() {
     let set = validator_set(&[signer(1), signer(2)]);
-    let same = validator_set(&[signer(1), signer(2)]);
+    let same = validator_set(&[signer(2), signer(1)]);
     assert_eq!(set.set_hash(), same.set_hash());
     assert_ne!(
         set.set_hash(),
