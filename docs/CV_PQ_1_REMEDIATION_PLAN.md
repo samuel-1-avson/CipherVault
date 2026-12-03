@@ -329,7 +329,8 @@ the v4/v5 explorer/backfill boundary remain rollout work.**
 
 ## 9. WP-8 — rollout
 
-Runbook: [POST_QUANTUM_ROLLOUT.md](POST_QUANTUM_ROLLOUT.md).
+Runbook: [POST_QUANTUM_ROLLOUT.md](POST_QUANTUM_ROLLOUT.md). Release notes:
+[RELEASE_NOTES_PQ.md](RELEASE_NOTES_PQ.md).
 
 1. `init --suite legacy|pq` (default `pq`) with a clear warning for legacy; `status` shows the
    suite, device seed provenance and envelope versions.
