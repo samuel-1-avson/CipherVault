@@ -213,6 +213,12 @@ struct Args {
     witness_trusted_logs: Vec<String>,
 
     #[arg(
+        long = "witness-trusted-log-pq",
+        help = "ML-DSA-65 verifier key for a trusted log that must present a hybrid checkpoint. Repeatable; adds to CIPHERVAULT_WITNESS_TRUSTED_LOGS_PQ. Requires the matching Ed25519 key."
+    )]
+    witness_trusted_logs_pq: Vec<String>,
+
+    #[arg(
         long,
         default_value_t = false,
         help = "Print the witness name and ML-DSA-44 verifier key, then exit"
@@ -424,6 +430,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     witness_config
         .trusted_logs
         .extend(args.witness_trusted_logs.iter().cloned());
+    witness_config
+        .trusted_logs_pq
+        .extend(args.witness_trusted_logs_pq.iter().cloned());
     let state = Arc::new(OperatorState::new_with_options(
         args.operator_id.clone(),
         args.data_dir.clone(),
@@ -448,6 +457,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let info = store.info();
                 println!("origin={}", info.origin);
                 println!("verifier_key={}", info.verifier_key);
+                println!("pq_verifier_key={}", info.pq_verifier_key);
                 println!("tree_size={}", info.tree_size);
                 return Ok(());
             }

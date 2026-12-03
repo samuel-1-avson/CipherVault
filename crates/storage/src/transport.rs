@@ -104,6 +104,13 @@ pub trait OperatorTransport: Send + Sync {
         &'a self,
         locator: &'a [u8; 32],
     ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, StorageError>>;
+    /// Applies a recovery-key-signed expiry commitment and returns the
+    /// operator's signed receipt (canonical CBOR).
+    fn expire_recovery<'a>(
+        &'a self,
+        locator: &'a [u8; 32],
+        commitment_bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>>;
     fn announce_peer<'a>(
         &'a self,
         descriptor: &'a PeerDescriptor,
@@ -852,6 +859,26 @@ impl OperatorTransport for HttpTransport {
         })
     }
 
+    fn expire_recovery<'a>(
+        &'a self,
+        locator: &'a [u8; 32],
+        commitment_bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+        Box::pin(async move {
+            let locator_hex = hex::encode(locator);
+            let url = format!("{}/v1/recovery/{}/expire", self.endpoint, locator_hex);
+            let resp = Self::check_ok(
+                self.with_vault_scope(self.http.post(&url))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(commitment_bytes)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            Self::read_bounded_response(resp, 64 * 1024, "Expiry receipt").await
+        })
+    }
+
     fn get_recovery_records<'a>(
         &'a self,
         locator: &'a [u8; 32],
@@ -1351,6 +1378,8 @@ impl OperatorTransport for MemoryTransport {
                 build_sha: option_env!("CIPHERVAULT_BUILD_SHA")
                     .unwrap_or("unknown")
                     .to_string(),
+                operator_hybrid_signing_pk_hex: String::new(),
+                operator_hybrid_key_signature_hex: String::new(),
             };
             let sig = sign_with_domain(
                 &state.signing_key,
@@ -1600,6 +1629,19 @@ impl OperatorTransport for MemoryTransport {
             let state = self.lock();
             Self::check_online(&state)?;
             Ok(state.recovery.get(locator).cloned().unwrap_or_default())
+        })
+    }
+
+    fn expire_recovery<'a>(
+        &'a self,
+        _locator: &'a [u8; 32],
+        _commitment_bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+        Box::pin(async move {
+            Err(StorageError::ServerError {
+                status: 501,
+                message: "expiry is applied by an HTTP operator".into(),
+            })
         })
     }
 

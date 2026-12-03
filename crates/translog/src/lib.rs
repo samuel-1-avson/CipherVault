@@ -20,6 +20,9 @@
 //!   [`WitnessVerifier`], a trusted witness key of either type.
 //! * [`mldsa`]: ML-DSA-44 checkpoint and subtree cosignatures over the
 //!   `subtree/v1` structure (`c2sp.org/tlog-cosignature`, type `0x06`).
+//! * [`mldsa65`]: ML-DSA-65 checkpoint note signatures under the C2SP
+//!   unassigned-type extension (`0xff` + `ciphervault/mldsa65-note-v1`),
+//!   so a log checkpoint carries Ed25519 **and** ML-DSA-65 signatures.
 //! * [`witness`]: the `c2sp.org/tlog-witness` protocol: parsing an
 //!   `add-checkpoint` request and checking it against a witness's state.
 //! * [`tiles`]: tile and entry-bundle paths (`c2sp.org/tlog-tiles@v1.0.0`).
@@ -40,13 +43,15 @@ mod encoding;
 pub mod entry;
 pub mod hash;
 pub mod mldsa;
+pub mod mldsa65;
 pub mod note;
 pub mod proof;
 pub mod tiles;
 pub mod witness;
 
 pub use checkpoint::{
-    open_checkpoint, Checkpoint, CheckpointError, Cosignature, VerifiedCheckpoint,
+    open_checkpoint, open_checkpoint_hybrid, Checkpoint, CheckpointError, Cosignature,
+    VerifiedCheckpoint,
 };
 pub use compact::{CompactRange, CompactRangeError, NodeId};
 pub use cosignature::{
@@ -56,6 +61,7 @@ pub use cosignature::{
 pub use entry::{EntryError, LogEntry};
 pub use hash::{empty_root, leaf_hash, node_hash, root_from_leaf_hashes, Hash, HASH_SIZE};
 pub use mldsa::{MlDsa44CosignatureSigner, MlDsa44CosignatureVerifier, SIG_TYPE_MLDSA44};
+pub use mldsa65::{MlDsa65NoteSigner, MlDsa65NoteVerifier, SIG_TYPE_MLDSA65};
 pub use note::{
     key_id, Ed25519NoteSigner, Ed25519NoteVerifier, KeyError, Note, NoteError, NoteSignature,
     NoteSigner, NoteVerifier, VerifiedNote, VerifierKey, SIG_TYPE_ED25519,

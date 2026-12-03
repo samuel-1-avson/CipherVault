@@ -106,6 +106,7 @@ async fn three_operators_cross_witness_to_quorum() {
                 enabled: true,
                 name: Some(witness_name(i)),
                 trusted_logs: Vec::new(),
+                trusted_logs_pq: Vec::new(),
             },
         );
         log_vkeys.push(st.transparency_log().unwrap().info().verifier_key);
@@ -135,6 +136,7 @@ async fn three_operators_cross_witness_to_quorum() {
                 enabled: true,
                 name: Some(witness_name(i)),
                 trusted_logs: others.iter().map(|j| log_vkeys[*j].clone()).collect(),
+                trusted_logs_pq: Vec::new(),
             },
         );
         assert_eq!(st.witness().unwrap().verifier_key(), witness_vkeys[i]);
@@ -319,6 +321,7 @@ async fn witness_status_codes_and_fork_evidence() {
             enabled: true,
             name: Some("example.com/w/witness".into()),
             trusted_logs: vec![log.vkey()],
+            trusted_logs_pq: Vec::new(),
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

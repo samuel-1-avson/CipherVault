@@ -267,6 +267,8 @@ pub(crate) fn build_operator_info(state: &OperatorState) -> OperatorInfo {
         build_sha: option_env!("CIPHERVAULT_BUILD_SHA")
             .unwrap_or("unknown")
             .to_string(),
+        operator_hybrid_signing_pk_hex: state.operator_hybrid_pk_hex(),
+        operator_hybrid_key_signature_hex: String::new(),
     };
     let signature = ciphervault_crypto::signatures::sign_with_domain(
         &state.signing_key,
@@ -274,6 +276,12 @@ pub(crate) fn build_operator_info(state: &OperatorState) -> OperatorInfo {
         &info.identity_signing_bytes(),
     );
     info.identity_signature_hex = hex::encode(signature);
+    let hybrid_key_signature = ciphervault_crypto::signatures::sign_with_domain(
+        &state.signing_key,
+        b"operator_hybrid_key",
+        &info.hybrid_key_signing_bytes(),
+    );
+    info.operator_hybrid_key_signature_hex = hex::encode(hybrid_key_signature);
     info
 }
 
@@ -673,6 +681,20 @@ pub async fn post_recovery_compact(
         "retained": retained,
         "bytes": bytes,
     })))
+}
+
+/// Apply a recovery-key-signed expiry commitment. Returns the operator's
+/// signed receipt as canonical CBOR.
+pub async fn post_recovery_expire(
+    State(state): State<Arc<OperatorState>>,
+    Path(locator): Path<String>,
+    body: Bytes,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    let receipt = bounded_io(move || state.expire_recovery_records(&locator, &body))
+        .await?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    ciphervault_format::to_canonical_cbor(&receipt)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// Intentionally anonymous: the 32-byte locator is a KDF-derived capability

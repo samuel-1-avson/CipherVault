@@ -50,6 +50,12 @@ struct Args {
     trusted_logs: Vec<String>,
 
     #[arg(
+        long = "trusted-log-pq",
+        help = "ML-DSA-65 verifier key for a trusted log that must present a hybrid checkpoint. Repeatable; adds to CIPHERVAULT_WITNESS_TRUSTED_LOGS_PQ."
+    )]
+    trusted_logs_pq: Vec<String>,
+
+    #[arg(
         long,
         default_value_t = false,
         help = "Print the witness name and verifier key, then exit"
@@ -66,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.name = Some(name);
     }
     config.trusted_logs.extend(args.trusted_logs);
+    config.trusted_logs_pq.extend(args.trusted_logs_pq);
     if config.name.is_none() {
         return Err("a standalone witness needs --name (or CIPHERVAULT_WITNESS_NAME)".into());
     }

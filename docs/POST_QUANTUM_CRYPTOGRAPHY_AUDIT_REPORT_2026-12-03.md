@@ -24,8 +24,9 @@ therefore about **2,500 pushes per locator**, not the 10,000 snapshots stated in
 (section 8 of the migration document). The capacity table in that document is wrong by
 roughly 4x in both records and bytes.
 
-Status in one line: **Phases 1-3 shipped in the working tree; Phase 3b, 4 and 5 not started;
-F-01 and F-02 block a truthful "PQ-safe" claim.**
+Status in one line: **Phases 1-3, WP-1..4 and the Phase 3b operator-expiry core are implemented
+and tested; Phases 4-5 remain. F-01/F-02 are fixed. A "PQ-safe" claim still needs the external
+cryptographer review and the three-operator drill.**
 
 ---
 
@@ -43,9 +44,11 @@ F-01 and F-02 block a truthful "PQ-safe" claim.**
 | 2 | Snapshot v2 / head v3 hybrid signing on every capture path | `crates/snapshot/src/engine.rs`, `push.rs`, `vault_secret.rs`, `apps/agent/src/watcher.rs` | tests pass |
 | 3 | `migrate pq` re-root + all locally retained snapshots re-encrypted | `apps/cli/src/commands/pq_migrate.rs` | migration test passes |
 | 3 | v2 kit written at `kit.pq.txt`, legacy DB backup, optional purge | same, lines 328-370 | migration test passes |
-| 3b | Operator-side expiry proof | **not implemented** | no code, no API |
+| 3b | Operator-side expiry core (commitment, tombstones, receipts, CLI) | `crates/format/src/schema.rs` (`ExpiryCommitment`, `ExpiryReceipt`), `services/operator/src/state/methods_recovery.rs`, `apps/cli/src/commands/recovery_expire.rs` | format 9, operator 100, CLI 312 tests; three-operator drill pending |
+| 4a | Algorithm-tagged voucher/lease/PoS signatures (hybrid verify + signing APIs) | `crates/storage/src/signature_blob.rs`, `vouchers.rs`, `types.rs` | 54 storage tests |
 | 4a | DPoP hybrid binding (`bind_pubkey_hybrid_hex`, `cnf_suite`) | `services/account/src/dpop.rs`, `scope_tokens.rs`, `secret_routes/scope_tokens.rs` | 12 DPoP + 173 account tests |
-| 4b | Vouchers/leases/PoS, translog checkpoints, WebAuthn, Noise | **not implemented** | still classical |
+| 4b | Operator hybrid producer cutover and ML-DSA-65 transparency checkpoints | operator state, translog | implemented (see #91/#92) |
+| 4c | WebAuthn, Noise | **not implemented** | hardware/session risk documented |
 | 5 | CipherChain block v5 | **not implemented** | still Ed25519 `[u8;64]` |
 
 ### Test evidence from this audit
@@ -450,7 +453,7 @@ regression tests for the transition and for a different-root rejection.
 
 ## 5. Remaining implementation plan
 
-### Phase 3b — Operator expiry (not started; the missing half of HNDL closure)
+### Phase 3b — Operator expiry (core implemented 3 December 2026; drill pending)
 
 Goal: prove that old snapshot IDs, envelopes **and object ciphertext** were dropped by every
 operator, not just locally, then gate `--purge-legacy` on that proof.
@@ -472,6 +475,18 @@ Work packages:
    per-operator expiry report.
 6. **Tests**: an operator that did not delete is detected; a replayed expired snapshot is
    rejected; a partial quorum fails closed.
+
+**Implemented (3 December 2026):** `ExpiryCommitment` and `ExpiryReceipt` are in
+`ciphervault-format`; `POST /v1/recovery/{locator}/expire` verifies the recovery signature,
+removes the named envelopes, tombstones named objects before deleting their bytes, refuses the
+active head and any authority record, and returns an operator-signed receipt.
+`ciphervault recovery expire --kit <file> --keep N` retains the newest N snapshots plus the
+active head, subtracts chunks shared with retained snapshots, signs the commitment, and requires
+a verified receipt from every configured operator. Tests: 9 format, 97 operator, 312 CLI.
+
+**Still open:** the three-operator end-to-end drill, `ciphervault recovery audit`, gating
+`migrate pq --purge-legacy` on receipts, and the libp2p route (the P2P transport returns 501
+today).
 
 Estimated effort: 1-2 weeks.
 

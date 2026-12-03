@@ -380,6 +380,19 @@ impl OperatorTransport for Libp2pTransport {
         })
     }
 
+    fn expire_recovery<'a>(
+        &'a self,
+        _locator: &'a [u8; 32],
+        _commitment_bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+        Box::pin(async move {
+            Err(StorageError::ServerError {
+                status: 501,
+                message: "expiry is HTTP-only until the P2P RPC gains the route".into(),
+            })
+        })
+    }
+
     fn get_recovery_records<'a>(
         &'a self,
         locator: &'a [u8; 32],

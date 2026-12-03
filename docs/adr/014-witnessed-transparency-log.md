@@ -60,7 +60,31 @@ Certificate Transparency, Sigstore Rekor and the Go checksum database.
 6. **CipherChain consensus is retired.** Existing CipherChain evidence
    stays verifiable read-only.
 
-### Amendment (2026-11-19): ML-DSA-44 witness cosignatures
+### Amendment (2026-12-03): ML-DSA-65 log checkpoint signatures
+
+The log's own checkpoint signature is no longer Ed25519-only. Each published
+checkpoint now carries two note signature lines: the existing Ed25519 type
+`0x01`, and an independent ML-DSA-65 signature from a separate log key.
+
+- **Encoding.** C2SP assigns `0x06` to timestamped ML-DSA-44 *cosignatures*,
+  not to plain ML-DSA-65 note signatures. The ML-DSA-65 line therefore uses
+  the spec's unassigned-type extension: type `0xff`, with public-key material
+  prefixed by `ciphervault/mldsa65-note-v1`, a 1,952-byte public key and a
+  3,309-byte signature over the checkpoint text with an empty context.
+- **Keys.** `log.mldsa.key` is a separate 32-byte seed; it is never derived
+  from the Ed25519 `log.key`. `/v1/log/info` advertises both
+  `verifier_key` and `pq_verifier_key`.
+- **Verification.** `open_checkpoint_hybrid` requires both lines and rejects
+  an Ed25519-only checkpoint with `MissingPqLogSignature`. A witness can pin
+  the log's `pq_verifier_key` (`CIPHERVAULT_WITNESS_TRUSTED_LOGS_PQ` /
+  `--witness-trusted-log-pq`); it then requires both lines and preserves both
+  when serving the cosigned note. `open_checkpoint` keeps its pre-cutover
+  behavior: it verifies the Ed25519 line and ignores the unknown PQ line, so
+  old verifiers keep working.
+- **What does not change.** Witness cosignatures, the evidence format, the
+  tile/entry formats and the `tlog-witness` protocol are unchanged.
+
+### Earlier amendment (2026-11-19): ML-DSA-44 witness cosignatures
 
 The owner chose ML-DSA-44 for witness cosignatures when Phase 3 started.
 `c2sp.org/tlog-cosignature` now says ML-DSA-44 SHOULD be used for new

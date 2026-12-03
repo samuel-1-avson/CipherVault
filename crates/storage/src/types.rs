@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::signature_blob;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct OperatorInfo {
     pub operator_id: String,
@@ -19,6 +21,15 @@ pub struct OperatorInfo {
     /// `"unknown"` for ad-hoc builds). Same verifiability rule as above.
     #[serde(default)]
     pub build_sha: String,
+    /// CVSP Ed25519+ML-DSA-65 public key used for hybrid receipts. Empty on
+    /// operators that predate the cutover.
+    #[serde(default)]
+    pub operator_hybrid_signing_pk_hex: String,
+    /// Ed25519 signature over the hybrid-key advertisement, made by
+    /// `operator_signing_pk_hex`. Kept out of `identity_signing_bytes` so
+    /// pre-cutover identity signatures still verify.
+    #[serde(default)]
+    pub operator_hybrid_key_signature_hex: String,
 }
 
 impl OperatorInfo {
@@ -51,6 +62,50 @@ impl OperatorInfo {
             &pk,
             b"operator_identity",
             &self.identity_signing_bytes(),
+            &sig,
+        )
+        .is_ok()
+    }
+
+    /// Bytes the operator's Ed25519 identity key signs to bind its CVSP key.
+    pub fn hybrid_key_signing_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            &self.operator_id,
+            &self.operator_signing_pk_hex,
+            &self.operator_hybrid_signing_pk_hex,
+        ))
+        .expect("serializable hybrid key advertisement")
+    }
+
+    /// Verifies that the CVSP key was advertised by the operator identity.
+    pub fn verify_hybrid_key_signature(&self) -> bool {
+        if self.operator_hybrid_signing_pk_hex.is_empty() {
+            return false;
+        }
+        let Ok(pk_bytes) = hex::decode(&self.operator_signing_pk_hex) else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(&self.operator_hybrid_key_signature_hex) else {
+            return false;
+        };
+        let Ok(hybrid_bytes) = hex::decode(&self.operator_hybrid_signing_pk_hex) else {
+            return false;
+        };
+        if pk_bytes.len() != 32
+            || sig_bytes.len() != 64
+            || ciphervault_crypto::pq::HybridVerificationKey::from_bytes(&hybrid_bytes).is_err()
+            || hybrid_bytes[5..37] != pk_bytes[..]
+        {
+            return false;
+        }
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&pk_bytes);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&sig_bytes);
+        ciphervault_crypto::signatures::verify_with_domain(
+            &pk,
+            b"operator_hybrid_key",
+            &self.hybrid_key_signing_bytes(),
             &sig,
         )
         .is_ok()
@@ -147,32 +202,36 @@ impl LeaseReceipt {
 
     /// Cryptographically verifies that this lease receipt was signed by the specified operator public key.
     pub fn verify(&self, operator_pk: &[u8; 32]) -> Result<(), crate::error::StorageError> {
-        let sig_bytes = hex::decode(&self.signature_hex).map_err(|e| {
-            crate::error::StorageError::ServerError {
-                status: 400,
-                message: format!("Invalid hex in lease signature: {}", e),
-            }
-        })?;
-        if sig_bytes.len() != 64 {
-            return Err(crate::error::StorageError::ServerError {
-                status: 400,
-                message: "Invalid lease signature length (expected 64 bytes)".into(),
-            });
-        }
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&sig_bytes);
+        self.verify_with_key_hex(&hex::encode(operator_pk))
+    }
 
-        let msg = self.signing_bytes();
-        ciphervault_crypto::signatures::verify_with_domain(
-            operator_pk,
+    /// Verifies with a hex operator key: 32-byte Ed25519 or a CVSP hybrid key,
+    /// selected by the signature blob tag. A key/suite mismatch fails closed.
+    pub fn verify_with_key_hex(
+        &self,
+        operator_pk_hex: &str,
+    ) -> Result<(), crate::error::StorageError> {
+        signature_blob::verify_with_key_hex(
+            &self.signature_hex,
+            operator_pk_hex,
             b"operator_lease",
-            &msg,
-            &sig,
+            &self.signing_bytes(),
         )
-        .map_err(|e| crate::error::StorageError::ServerError {
-            status: 400,
-            message: format!("Cryptographic lease signature invalid: {}", e),
-        })
+    }
+
+    /// Re-signs this receipt with a CVSP Ed25519+ML-DSA-65 operator key.
+    pub fn sign_hybrid(
+        &mut self,
+        operator_key: &ciphervault_crypto::pq::HybridSigningKey,
+    ) -> Result<(), crate::error::StorageError> {
+        let signature = operator_key
+            .sign(b"operator_lease", &self.signing_bytes())
+            .map_err(|_| crate::error::StorageError::ServerError {
+                status: 400,
+                message: "lease hybrid signing failed".into(),
+            })?;
+        self.signature_hex = signature_blob::encode_hybrid(&signature);
+        Ok(())
     }
 }
 
@@ -243,6 +302,16 @@ impl ProofOfStorageReceipt {
         operator_pk: &[u8; 32],
         expected_proof: &[u8; 32],
     ) -> Result<(), crate::error::StorageError> {
+        self.verify_with_key_hex(&hex::encode(operator_pk), expected_proof)
+    }
+
+    /// Verifies with a hex operator key: 32-byte Ed25519 or a CVSP hybrid key,
+    /// selected by the signature blob tag. A key/suite mismatch fails closed.
+    pub fn verify_with_key_hex(
+        &self,
+        operator_pk_hex: &str,
+        expected_proof: &[u8; 32],
+    ) -> Result<(), crate::error::StorageError> {
         let expected_proof_hex = hex::encode(expected_proof);
         if self.proof_hex.to_lowercase() != expected_proof_hex.to_lowercase() {
             return Err(crate::error::StorageError::ServerError {
@@ -253,28 +322,27 @@ impl ProofOfStorageReceipt {
                 ),
             });
         }
+        signature_blob::verify_with_key_hex(
+            &self.signature_hex,
+            operator_pk_hex,
+            b"operator_pos",
+            &self.signing_bytes(),
+        )
+    }
 
-        let sig_bytes = hex::decode(&self.signature_hex).map_err(|e| {
-            crate::error::StorageError::ServerError {
+    /// Re-signs this receipt with a CVSP Ed25519+ML-DSA-65 operator key.
+    pub fn sign_hybrid(
+        &mut self,
+        operator_key: &ciphervault_crypto::pq::HybridSigningKey,
+    ) -> Result<(), crate::error::StorageError> {
+        let signature = operator_key
+            .sign(b"operator_pos", &self.signing_bytes())
+            .map_err(|_| crate::error::StorageError::ServerError {
                 status: 400,
-                message: format!("Invalid hex in PoS signature: {}", e),
-            }
-        })?;
-        if sig_bytes.len() != 64 {
-            return Err(crate::error::StorageError::ServerError {
-                status: 400,
-                message: "Invalid PoS signature length (expected 64 bytes)".into(),
-            });
-        }
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&sig_bytes);
-
-        let msg = self.signing_bytes();
-        ciphervault_crypto::signatures::verify_with_domain(operator_pk, b"operator_pos", &msg, &sig)
-            .map_err(|e| crate::error::StorageError::ServerError {
-                status: 400,
-                message: format!("Cryptographic Proof-of-Storage signature invalid: {}", e),
-            })
+                message: "PoS hybrid signing failed".into(),
+            })?;
+        self.signature_hex = signature_blob::encode_hybrid(&signature);
+        Ok(())
     }
 }
 
@@ -470,6 +538,8 @@ mod tests {
             identity_expires_at_utc: 1_800_000_000,
             binary_version: String::new(),
             build_sha: String::new(),
+            operator_hybrid_signing_pk_hex: String::new(),
+            operator_hybrid_key_signature_hex: String::new(),
         };
         let sig = ciphervault_crypto::signatures::sign_with_domain(
             &key,
@@ -480,5 +550,52 @@ mod tests {
         assert!(info.verify_identity_signature());
         info.retention_terms = "tampered".into();
         assert!(!info.verify_identity_signature());
+    }
+
+    #[test]
+    fn hybrid_lease_and_pos_receipts_verify_with_cvsp_key() {
+        let key = ciphervault_crypto::pq::HybridSigningKey::from_seeds([0x61; 32], [0x62; 32]);
+        let pk_hex = hex::encode(key.to_verifying_bytes());
+
+        let mut lease = LeaseReceipt {
+            lease_id: "lease-1".into(),
+            operator_id: "op-alpha".into(),
+            closure_digest_hex: "aa".repeat(32),
+            term_days: 30,
+            bytes: 1024,
+            issued_at_utc: 1,
+            expires_at_utc: 2,
+            signature_hex: String::new(),
+        };
+        lease.sign_hybrid(&key).unwrap();
+        assert!(lease
+            .signature_hex
+            .starts_with(crate::signature_blob::HYBRID_PREFIX));
+        assert!(lease.verify_with_key_hex(&pk_hex).is_ok());
+        let mut tampered = lease.clone();
+        tampered.bytes += 1;
+        assert!(tampered.verify_with_key_hex(&pk_hex).is_err());
+        let ed = generate_signing_key();
+        assert!(lease
+            .verify_with_key_hex(&hex::encode(ed.verifying_key().to_bytes()))
+            .is_err());
+
+        let cid = [0x42u8; 32];
+        let nonce = [0x77u8; 32];
+        let data = b"pos";
+        let proof = crate::compute_pos_proof(&cid, &nonce, data);
+        let mut receipt = ProofOfStorageReceipt {
+            operator_id: "op-alpha".into(),
+            cid_hex: hex::encode(cid),
+            nonce_hex: hex::encode(nonce),
+            proof_hex: hex::encode(proof),
+            signature_hex: String::new(),
+            size_bytes: data.len() as u64,
+        };
+        receipt.sign_hybrid(&key).unwrap();
+        assert!(receipt.verify_with_key_hex(&pk_hex, &proof).is_ok());
+        let mut tampered = receipt.clone();
+        tampered.size_bytes += 1;
+        assert!(tampered.verify_with_key_hex(&pk_hex, &proof).is_err());
     }
 }

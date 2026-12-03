@@ -180,6 +180,16 @@ impl OperatorClient {
                 message: "Operator identity signature verification failed".into(),
             });
         }
+        let hybrid_advertised = !info.operator_hybrid_signing_pk_hex.is_empty();
+        let hybrid_signed = !info.operator_hybrid_key_signature_hex.is_empty();
+        if hybrid_advertised != hybrid_signed
+            || (hybrid_advertised && !info.verify_hybrid_key_signature())
+        {
+            return Err(StorageError::ServerError {
+                status: 502,
+                message: "Operator hybrid key advertisement failed verification".into(),
+            });
+        }
         if let Some(key) = self.pinned_key.lock().ok().and_then(|key| *key) {
             if !info
                 .operator_signing_pk_hex
@@ -356,6 +366,18 @@ impl OperatorClient {
         locator: &[u8; 32],
     ) -> Result<Vec<Vec<u8>>, StorageError> {
         self.transport.get_recovery_records(locator).await
+    }
+
+    /// Applies a recovery-key-signed expiry commitment. Returns the
+    /// operator's signed receipt as canonical CBOR bytes.
+    pub async fn expire_recovery(
+        &self,
+        locator: &[u8; 32],
+        commitment_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.transport
+            .expire_recovery(locator, commitment_bytes)
+            .await
     }
 
     pub async fn announce_peer(

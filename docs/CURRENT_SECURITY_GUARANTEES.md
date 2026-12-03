@@ -1,6 +1,6 @@
 # Current security and operational guarantees
 
-Updated 3 December 2026 (v1.0.38 + CV-PQ-1 Phases 1-3). Sections added or revised since v1.0.31 cover chunk v2 as the default writer, agent-safety surfaces, non-Windows key custody, HeadRecord v2 and the post-quantum hybrid suite. This describes the working implementation, not independent cryptographic certification or a claim that unpromoted changes run in production. Run current checks and review their actual results before release.
+Updated 3 December 2026 (v1.0.38 + CV-PQ-1 Phases 1-3, the Phase 4 operator cutover, and ML-DSA-65 log checkpoints). Sections added or revised since v1.0.31 cover chunk v2 as the default writer, agent-safety surfaces, non-Windows key custody, HeadRecord v2 and the post-quantum hybrid suite. This describes the working implementation, not independent cryptographic certification or a claim that unpromoted changes run in production. Run current checks and review their actual results before release.
 
 ## Post-quantum suite CV-PQ-1 (Phases 1-3)
 
@@ -29,13 +29,21 @@ and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
 - Historical v1 snapshots and v2 heads remain Ed25519-signed and keep verifying
   under their original rules. `ciphervault migrate pq --kit <file>` re-roots a
   legacy vault and re-encrypts every **locally retained** snapshot under fresh
-  epochs; it writes a v2 kit next to the v1 kit for recovery. It does not delete
-  operator-held X25519 envelopes for the old snapshots; those remain exposed
-  until an operator-side expiry proves they were dropped everywhere (Phase 3b).
+  epochs; it writes a v2 kit next to the v1 kit for recovery.
+  `ciphervault recovery expire --kit <file> --keep N` then signs an
+  `ExpiryCommitment` and asks every configured operator to remove the named
+  envelopes and tombstone the named objects before deleting them. The command
+  requires a verified signed receipt from each operator and aborts on a partial
+  set; a tombstone stops mesh repair from resurrecting deleted ciphertext on an
+  operator that has applied the commitment. A receipt is an operator
+  attestation, not cryptographic proof of deletion: a malicious or compromised
+  operator can lie, and one operator that withholds its receipt leaves the
+  exposure alive.
 - Phase 1 protects envelopes created after the upgrade. X25519 envelopes
   already recorded by operators for older snapshots remain harvest-now-
-  decrypt-later exposed; only re-encrypting that content under fresh epochs
-  (Phase 3) removes that exposure.
+  decrypt-later exposed until both steps happen: re-encrypting the content
+  under fresh epochs (Phase 3) removes the local copy, and operator-side expiry
+  removes the replicated old envelopes and chunks.
 - PIV hardware tokens cannot produce ML-DSA, so `init --hardware-token` keeps
   the legacy v1 suite and prints a warning. Hybrid recovery-set creation fails
   closed for a PQ vault on the hardware path.
@@ -47,7 +55,7 @@ and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
 - **Agent-bridge scrubbing is exact:** `ciphervault run --json` scrubs captured output against the injected values themselves (raw, percent-encoded, base64) before returning it; every vault-sourced value is treated as secret. `ciphervault redact` exposes the same exact+shape redaction as a stdin filter, and `ciphervault export-env` (machine consumers only) refuses to write to a terminal.
 - **Private commitment transactions (opt-in):** `CIPHERVAULT_ANCHOR_TX_VERSION=2` anchors with only the commitment + a per-anchor vault pseudonym on-chain; salt/head stay in local checkpoint evidence. Default remains v1 (plaintext salt/head) until v1.0.31+ validators are deployed; both forms validate.
 - **Anchor quorum honesty:** with a multi-validator set the CLI publishes the proposal first and reports `PROPOSED — awaiting fleet quorum` instead of committing a local fork; solo mode is labeled as such.
-- **Transparency log (ADR-014, server-side):** each operator now also runs an append-only transparency log (`POST /v1/log/add`, session-authenticated and rate-limited per device; signed C2SP checkpoints, tiles and inclusion/consistency proofs served publicly). Devices submit commitments and are never validators, closing the submission side of review CC-04. Operators can now also run a C2SP `tlog-witness` witness (Phase 3) that cosigns other operators' checkpoints with ML-DSA-44 only after checking consistency with what it cosigned before, refuses forks and keeps the evidence pair; logs publish a checkpoint once a witness quorum cosigned it (`GET /v1/log/checkpoint/witnessed`). The ML-DSA implementation (RustCrypto `ml-dsa` 0.1.2) is not independently audited, and the log's own checkpoint signature stays Ed25519. The CLI does not anchor to the log until Phase 4 - CLI anchors remain solo CipherChain until then.
+- **Transparency log (ADR-014, server-side):** each operator now also runs an append-only transparency log (`POST /v1/log/add`, session-authenticated and rate-limited per device; signed C2SP checkpoints, tiles and inclusion/consistency proofs served publicly). Devices submit commitments and are never validators, closing the submission side of review CC-04. Operators can now also run a C2SP `tlog-witness` witness (Phase 3) that cosigns other operators' checkpoints with ML-DSA-44 only after checking consistency with what it cosigned before, refuses forks and keeps the evidence pair; logs publish a checkpoint once a witness quorum cosigned it (`GET /v1/log/checkpoint/witnessed`). The ML-DSA implementation (RustCrypto `ml-dsa` 0.1.2) is not independently audited. The log's own checkpoint now carries an Ed25519 signature plus an independent ML-DSA-65 signature (`log.mldsa.key`, advertised as `pq_verifier_key`); `open_checkpoint_hybrid` requires both, and a witness can pin `pq_verifier_key` to require both before cosigning. Pre-cutover verifiers ignore the unknown PQ line. The CLI does not anchor to the log until Phase 4 - CLI anchors remain solo CipherChain until then.
 - **Signed dedup proofs:** the pre-upload dedup challenge now verifies the operator's signed PoS receipt, not just a proof hash.
 - **Threshold-aware recovery:** `combine_shares_with_threshold` rejects below-threshold share sets in the guardian path; new recovery kits add a SHA-256 checksum alongside the legacy CRC32 (old kits still load).
 - **Operator defaults tightened:** HTTP API binds loopback unless `0.0.0.0` is explicit; service tokens under 32 chars refuse startup (temporary override `CIPHERVAULT_OPERATOR_ALLOW_SHORT_TOKEN=1`).
@@ -153,6 +161,21 @@ Scope tokens support two confirmation-key suites. `bind_pubkey_ed25519_hex` keep
 hybrid-bound token rejects an Ed25519-only proof and an Ed25519-bound token rejects a hybrid
 proof; unknown suites fail closed. The hybrid proof header carries the full CVSG signature
 (about 4.5 KB base64url), so deployments with small HTTP header limits must account for it.
+
+## Operator-issued receipts
+
+Voucher, lease and Proof-of-Storage receipts carry algorithm-tagged signatures. Legacy records
+with bare 64-byte Ed25519 hex (or a `cv1:` prefix) keep verifying with the 32-byte operator key.
+`cvpq1:` records carry a CVSG Ed25519+ML-DSA-65 signature and verify only against a CVSP key;
+mixing a tag with the wrong key suite fails closed.
+
+**Operator cutover (Phase 4, implemented):** the operator now issues hybrid receipts by
+default. `/v1/info` advertises `operator_hybrid_signing_pk_hex` with an Ed25519 signature
+under domain `operator_hybrid_key`, and the voucher ledger accepts either the legacy
+Ed25519 issuer or the CVSP issuer so outstanding Ed25519 vouchers drain without a flag day.
+The ML-DSA seed is independent (`operator_mldsa.seed`), never derived from the Ed25519 key.
+Bare-Ed25519 producers (`WriteVoucher::issue`, `LeaseReceipt::sign`, `ProofOfStorageReceipt::sign`)
+remain for older clients and tests.
 
 ## Scoped execution
 
