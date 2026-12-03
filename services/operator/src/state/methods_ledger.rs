@@ -37,11 +37,21 @@ impl OperatorState {
         quota_bytes: u64,
         ttl_secs: u64,
     ) -> Result<WriteVoucher, StorageError> {
-        WriteVoucher::issue(&self.signing_key, holder_pk_hex, quota_bytes, ttl_secs)
+        WriteVoucher::issue_hybrid(
+            &self.hybrid_signing_key,
+            holder_pk_hex,
+            quota_bytes,
+            ttl_secs,
+        )
     }
 
     fn issuer_pk_hex(&self) -> String {
         hex::encode(self.signing_key.verifying_key().to_bytes())
+    }
+
+    /// CVSP Ed25519+ML-DSA-65 operator key advertised in `/v1/info`.
+    pub fn operator_hybrid_pk_hex(&self) -> String {
+        hex::encode(self.hybrid_signing_key.to_verifying_bytes())
     }
 
     /// Pre-persistence write gate shared by all transports: verifies the
@@ -63,7 +73,9 @@ impl OperatorState {
             Some(voucher) => {
                 let mut ledger = lock_or_recover(&self.voucher_ledger, "voucher_ledger");
                 let now = chrono::Utc::now().timestamp() as u64;
-                ledger.try_consume(voucher, &self.issuer_pk_hex(), now, bytes)?;
+                let issuers = [self.issuer_pk_hex(), self.operator_hybrid_pk_hex()];
+                let allowed: Vec<&str> = issuers.iter().map(String::as_str).collect();
+                ledger.try_consume_with_issuers(voucher, &allowed, now, bytes)?;
                 // Durable before bytes hit disk: the lock is held across
                 // the file persist (same convention as the relay/peer/
                 // approval stores) so concurrent charges cannot interleave
@@ -375,15 +387,9 @@ impl OperatorState {
             signature_hex: String::new(),
             size_bytes: bytes.len() as u64,
         };
-
-        let msg = receipt.signing_bytes();
-        let sig = ciphervault_crypto::signatures::sign_with_domain(
-            &self.signing_key,
-            b"operator_pos",
-            &msg,
-        );
-        receipt.signature_hex = hex::encode(sig);
-
+        receipt
+            .sign_hybrid(&self.hybrid_signing_key)
+            .map_err(|e| e.to_string())?;
         Ok(receipt)
     }
 

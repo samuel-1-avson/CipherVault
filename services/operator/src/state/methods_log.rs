@@ -16,8 +16,8 @@ impl OperatorState {
             Ok(store) => {
                 let info = store.info();
                 println!(
-                    "  Transparency log: {} (tree size {}, key {})",
-                    info.origin, info.tree_size, info.verifier_key
+                    "  Transparency log: {} (tree size {}, key {}, PQ key {})",
+                    info.origin, info.tree_size, info.verifier_key, info.pq_verifier_key
                 );
                 self.transparency_log = Some(store);
                 self.transparency_log_error = None;

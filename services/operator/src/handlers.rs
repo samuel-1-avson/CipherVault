@@ -267,6 +267,8 @@ pub(crate) fn build_operator_info(state: &OperatorState) -> OperatorInfo {
         build_sha: option_env!("CIPHERVAULT_BUILD_SHA")
             .unwrap_or("unknown")
             .to_string(),
+        operator_hybrid_signing_pk_hex: state.operator_hybrid_pk_hex(),
+        operator_hybrid_key_signature_hex: String::new(),
     };
     let signature = ciphervault_crypto::signatures::sign_with_domain(
         &state.signing_key,
@@ -274,6 +276,12 @@ pub(crate) fn build_operator_info(state: &OperatorState) -> OperatorInfo {
         &info.identity_signing_bytes(),
     );
     info.identity_signature_hex = hex::encode(signature);
+    let hybrid_key_signature = ciphervault_crypto::signatures::sign_with_domain(
+        &state.signing_key,
+        b"operator_hybrid_key",
+        &info.hybrid_key_signing_bytes(),
+    );
+    info.operator_hybrid_key_signature_hex = hex::encode(hybrid_key_signature);
     info
 }
 

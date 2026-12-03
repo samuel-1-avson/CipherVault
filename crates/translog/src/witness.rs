@@ -18,10 +18,11 @@
 //! the caller must hold its per-log lock across `verify`, cosigning and
 //! persisting.
 
-use crate::checkpoint::{open_checkpoint, Checkpoint, CheckpointError};
+use crate::checkpoint::{open_checkpoint, open_checkpoint_hybrid, Checkpoint, CheckpointError};
 use crate::cosignature::WitnessVerifier;
 use crate::encoding::{b64_decode, b64_encode, parse_decimal_u64};
 use crate::hash::{empty_root, Hash};
+use crate::mldsa65::MlDsa65NoteVerifier;
 use crate::note::{Ed25519NoteVerifier, Note, NoteError, NoteSignature, NoteVerifier as _};
 use crate::proof::verify_consistency;
 
@@ -192,10 +193,38 @@ impl AddCheckpointRequest {
         log_key: &Ed25519NoteVerifier,
         latest: Option<&WitnessedTree>,
     ) -> Result<AcceptedCheckpoint, WitnessError> {
-        let checkpoint = match open_checkpoint(&self.note, &self.origin, log_key, &[]) {
+        self.verify_inner(log_key, None, latest)
+    }
+
+    /// Verifies a request from a log whose checkpoint must carry both the
+    /// Ed25519 and ML-DSA-65 log signatures. A missing or invalid PQ line is
+    /// forbidden, matching [`open_checkpoint_hybrid`].
+    pub fn verify_hybrid(
+        &self,
+        log_key: &Ed25519NoteVerifier,
+        pq_log_key: &MlDsa65NoteVerifier,
+        latest: Option<&WitnessedTree>,
+    ) -> Result<AcceptedCheckpoint, WitnessError> {
+        self.verify_inner(log_key, Some(pq_log_key), latest)
+    }
+
+    fn verify_inner(
+        &self,
+        log_key: &Ed25519NoteVerifier,
+        pq_log_key: Option<&MlDsa65NoteVerifier>,
+        latest: Option<&WitnessedTree>,
+    ) -> Result<AcceptedCheckpoint, WitnessError> {
+        let verified = match pq_log_key {
+            Some(pq_log_key) => {
+                open_checkpoint_hybrid(&self.note, &self.origin, log_key, pq_log_key, &[])
+            }
+            None => open_checkpoint(&self.note, &self.origin, log_key, &[]),
+        };
+        let checkpoint = match verified {
             Ok(verified) => verified.checkpoint().clone(),
             Err(
                 CheckpointError::MissingLogSignature
+                | CheckpointError::MissingPqLogSignature
                 | CheckpointError::Note(NoteError::InvalidSignature { .. }),
             ) => return Err(WitnessError::Forbidden),
             Err(_) => return Err(WitnessError::BadRequest("invalid checkpoint")),
@@ -205,7 +234,12 @@ impl AddCheckpointRequest {
             .map_err(|_| WitnessError::BadRequest("malformed note"))?
             .signatures()
             .iter()
-            .filter(|s| s.name() == log_key.name() && s.key_id() == log_key.key_id())
+            .filter(|s| {
+                (s.name() == log_key.name() && s.key_id() == log_key.key_id())
+                    || pq_log_key.is_some_and(|pq| {
+                        s.name() == pq.name() && s.key_id() == pq.key_id()
+                    })
+            })
             .cloned()
             .collect();
         Ok(AcceptedCheckpoint {

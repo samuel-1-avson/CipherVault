@@ -113,6 +113,22 @@ impl OperatorState {
             }
         })?;
         if already_present {
+            // An idempotent append still repairs a torn tail left by an
+            // interrupted write; otherwise the caller would get an "ok" while
+            // the log stayed unreadable.
+            if std::fs::metadata(&log_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+                != committed_offset
+            {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&log_path)
+                    .map_err(|e| e.to_string())?;
+                file.set_len(committed_offset)
+                    .and_then(|_| file.sync_all())
+                    .map_err(|e| e.to_string())?;
+            }
             return Ok(record_count as u64);
         }
         let next_bytes = committed_offset.saturating_add(4 + record.len() as u64);

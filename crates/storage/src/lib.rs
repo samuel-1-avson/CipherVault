@@ -12,6 +12,8 @@ pub mod transport;
 pub mod types;
 pub mod vouchers;
 
+pub(crate) mod signature_blob;
+
 use sha2::{Digest, Sha256};
 
 pub use chain::{SovereignAnchorClient, SovereignAnchorReport};

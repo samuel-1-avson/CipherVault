@@ -180,6 +180,16 @@ impl OperatorClient {
                 message: "Operator identity signature verification failed".into(),
             });
         }
+        let hybrid_advertised = !info.operator_hybrid_signing_pk_hex.is_empty();
+        let hybrid_signed = !info.operator_hybrid_key_signature_hex.is_empty();
+        if hybrid_advertised != hybrid_signed
+            || (hybrid_advertised && !info.verify_hybrid_key_signature())
+        {
+            return Err(StorageError::ServerError {
+                status: 502,
+                message: "Operator hybrid key advertisement failed verification".into(),
+            });
+        }
         if let Some(key) = self.pinned_key.lock().ok().and_then(|key| *key) {
             if !info
                 .operator_signing_pk_hex

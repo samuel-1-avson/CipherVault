@@ -1378,6 +1378,8 @@ impl OperatorTransport for MemoryTransport {
                 build_sha: option_env!("CIPHERVAULT_BUILD_SHA")
                     .unwrap_or("unknown")
                     .to_string(),
+                operator_hybrid_signing_pk_hex: String::new(),
+                operator_hybrid_key_signature_hex: String::new(),
             };
             let sig = sign_with_domain(
                 &state.signing_key,
