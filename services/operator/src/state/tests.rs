@@ -1668,6 +1668,12 @@ fn compact_recovery_log_drops_superseded_records_and_keeps_appends_working() {
         .is_ok());
     assert_eq!(state.get_recovery_records(&locator_hex).len(), 5);
 
+    // Replaying the old (valid) commitment after a newer head must fail: it
+    // would drop head5 and roll the log back.
+    assert!(state
+        .compact_recovery_log(&locator_hex, &to_canonical_cbor(&commitment).unwrap())
+        .is_err());
+
     // A commitment that drops the genesis is rejected.
     let mut no_genesis = commitment.clone();
     no_genesis.retained_record_cids =

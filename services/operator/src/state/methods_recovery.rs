@@ -363,7 +363,8 @@ impl OperatorState {
         record: &[u8],
     ) -> Result<(u64, u64), String> {
         use ciphervault_format::{
-            compute_digest, from_canonical_cbor, CompactedRecoveryLog, GenesisRecord, Suite,
+            compute_digest, from_canonical_cbor, CompactedRecoveryLog, GenesisRecord, HeadRecord,
+            Suite,
         };
         use std::collections::HashSet;
 
@@ -410,6 +411,21 @@ impl OperatorState {
         for cid in &commitment.retained_record_cids {
             if !retained_cids.insert(cid.as_slice()) {
                 return Err("Compaction commitment repeats a retained CID".into());
+            }
+        }
+
+        // Replay guard: the commitment must retain the most recently appended
+        // head. Otherwise an old (but validly signed) commitment could be
+        // replayed to drop newer heads and roll the log back.
+        let mut latest_head_cid: Option<[u8; 32]> = None;
+        for r in &records {
+            if from_canonical_cbor::<HeadRecord>(r).is_ok() {
+                latest_head_cid = Some(compute_digest(r));
+            }
+        }
+        if let Some(head_cid) = latest_head_cid {
+            if !retained_cids.contains(head_cid.as_slice()) {
+                return Err("Compaction commitment must retain the latest head".into());
             }
         }
 
