@@ -16,7 +16,10 @@ use crate::metrics::OperatorMetrics;
 use crate::swarm::repair::{TokenBucket, DEFAULT_REPAIR_BUDGET_PER_SEC};
 use crate::swarm::SwarmHandle;
 use ciphervault_chain::sync::ChainSyncHub;
-use ciphervault_chain::{ChainSyncEnvelope, SovereignLedger, ValidatorSet, SOVEREIGN_CHAIN_ID_STR};
+use ciphervault_chain::{
+    ChainSyncEnvelope, ChainSyncHubV5, SovereignLedger, ValidatorSet, ValidatorSetV5,
+    SOVEREIGN_CHAIN_ID_STR,
+};
 use ciphervault_format::{
     compute_digest, from_canonical_cbor, DeviceCertificate, EpochEnvelope, GenesisRecord,
     HeadRecord, SnapshotRecord,
@@ -165,6 +168,7 @@ pub struct OperatorState {
     // ledger opens from data_dir/chain when present and adopts certified
     // tips otherwise (unready until backfilled to genesis).
     chain_sync: Mutex<ChainSyncSlot>,
+    chain_sync_v5: Mutex<ChainSyncSlotV5>,
     // Out-of-band authorization challenges: challenge_id -> (ApprovalChallenge, Vec<SignedApprovalReceipt>)
     pub approval_challenges: Mutex<
         HashMap<
@@ -198,6 +202,18 @@ pub enum ChainAdmission {
     Admitted {
         sender: [u8; 32],
         msg: ciphervault_chain::sync::ChainSyncMsg,
+    },
+    Reject(String),
+    Ignore,
+}
+
+/// v5 admission outcome; kept separate so v4 callers do not have to handle
+/// a message type they cannot verify.
+#[derive(Debug)]
+pub enum ChainAdmissionV5 {
+    Admitted {
+        sender: [u8; 32],
+        msg: ciphervault_chain::ChainSyncMsgV5,
     },
     Reject(String),
     Ignore,

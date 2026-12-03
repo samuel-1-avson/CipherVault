@@ -96,6 +96,7 @@ impl OperatorState {
             repair_budget: Mutex::new(TokenBucket::new(DEFAULT_REPAIR_BUDGET_PER_SEC)),
             swarm_handle: Mutex::new(None),
             chain_sync: Mutex::new(ChainSyncSlot::default()),
+            chain_sync_v5: Mutex::new(ChainSyncSlotV5::default()),
             transparency_log: None,
             transparency_log_error: None,
             witness: std::sync::Arc::new(crate::witness_api::WitnessService::disabled()),
@@ -114,6 +115,7 @@ impl OperatorState {
         state.load_join_requests();
         state.load_approval_challenges();
         state.load_voucher_ledger();
+        state.load_v5_chain_on_start();
         state
     }
 
@@ -308,6 +310,99 @@ impl OperatorState {
                     .map(|hub| hub.ledger().validator_set().clone())
             }
         }
+    }
+
+    /// Installs the CVSP v5 validator set. When a v5 chain directory is
+    /// present it is opened as the operator's replica; otherwise the set is
+    /// remembered for future v5 genesis/load.
+    pub fn set_chain_validators_v5(&self, validators: ValidatorSetV5) {
+        let mut slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        let dir = self.data_dir.join("chain");
+        if dir.join("blocks").exists() {
+            if let Ok(ledger) =
+                ciphervault_chain::SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, dir.clone())
+            {
+                let hub = ChainSyncHubV5::new(ledger);
+                slot.validators = Some(hub.ledger().validator_set().clone());
+                slot.hub = Some(hub);
+                return;
+            }
+        }
+        slot.validators = Some(validators);
+    }
+
+    /// Verifies a v5 gossip envelope against the installed v5 set.
+    pub fn admit_chain_envelope_v5(
+        &self,
+        envelope: &ciphervault_chain::ChainSyncEnvelopeV5,
+    ) -> ChainAdmissionV5 {
+        let slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        let Some(set) = slot.validators.as_ref() else {
+            return ChainAdmissionV5::Ignore;
+        };
+        let msg = match envelope.open(set) {
+            Ok(msg) => msg.clone(),
+            Err(e) => return ChainAdmissionV5::Reject(e.to_string()),
+        };
+        if msg.chain_id() != SOVEREIGN_CHAIN_ID_STR {
+            return ChainAdmissionV5::Ignore;
+        }
+        ChainAdmissionV5::Admitted {
+            sender: envelope.validator,
+            msg,
+        }
+    }
+
+    /// Feeds an admitted v5 message to the v5 hub.
+    pub fn ingest_chain_msg_v5(
+        &self,
+        sender: [u8; 32],
+        msg: ciphervault_chain::ChainSyncMsgV5,
+    ) -> ciphervault_chain::sync::IngestOutcome {
+        use ciphervault_chain::sync::IngestOutcome;
+        let mut slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        let Some(hub) = slot.hub.as_mut() else {
+            return IngestOutcome::Rejected(
+                "no v5 chain replica: initialize the v5 chain first".to_string(),
+            );
+        };
+        let outcome = hub.ingest_msg(sender, &msg);
+        if matches!(outcome, IngestOutcome::Committed { .. }) {
+            slot.validators = Some(hub.ledger().validator_set().clone());
+        }
+        outcome
+    }
+
+    /// Loads a v5 chain directory on operator start when its genesis file is
+    /// present. The v5 suite is opt-in; a v4 chain continues to load through
+    /// the legacy path.
+    pub fn load_v5_chain_on_start(&self) {
+        let dir = self.data_dir.join("chain");
+        let path = dir.join("genesis_validators_v5.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(keys) = serde_json::from_str::<Vec<ciphervault_chain::ValidatorKey>>(&raw) else {
+            return;
+        };
+        if let Ok(set) = ValidatorSetV5::new(keys) {
+            self.set_chain_validators_v5(set);
+        }
+    }
+
+    /// v5 hub height, if a v5 replica exists.
+    pub fn chain_hub_height_v5(&self) -> Option<u64> {
+        let slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        slot.hub.as_ref().map(|hub| hub.ledger().height())
+    }
+
+    /// Whether the v5 hub holds a complete replica.
+    pub fn chain_hub_complete_v5(&self) -> bool {
+        let slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        slot.hub
+            .as_ref()
+            .map(|hub| hub.is_complete())
+            .unwrap_or(false)
     }
 }
 

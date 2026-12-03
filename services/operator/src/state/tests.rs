@@ -1924,3 +1924,50 @@ fn operator_advertises_signed_hybrid_key_and_issues_hybrid_vouchers() {
     drop(restarted);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn v5_operator_slot_loads_and_accepts_a_cvsp_proposal() {
+    use ciphervault_chain::{
+        ChainSyncEnvelopeV5, ChainSyncMsgV5, HybridConsensusSigner, ProposalMsgV5,
+        SovereignLedgerV5, ValidatorSetV5,
+    };
+
+    let root = std::env::temp_dir().join(format!("cv-chain-v5-{}", rand::random::<u128>()));
+    let chain_dir = root.join("chain");
+    let signer = HybridConsensusSigner::from_seeds([7u8; 32], [0x77; 32]);
+    let set = ValidatorSetV5::new(vec![signer.validator_key()]).unwrap();
+    let ledger = SovereignLedgerV5::create_genesis(
+        SOVEREIGN_CHAIN_ID_STR,
+        set.clone(),
+        &[&signer],
+        1_000,
+        Some(chain_dir),
+    )
+    .unwrap();
+    let block = ledger
+        .propose_block(&signer, vec![], 1_001, None)
+        .unwrap();
+
+    let key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), key);
+    state.set_chain_validators_v5(set);
+    assert_eq!(state.chain_hub_height_v5(), Some(0));
+    assert!(state.chain_hub_complete_v5());
+
+    let envelope = ChainSyncEnvelopeV5::seal(
+        &signer,
+        ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }),
+    )
+    .unwrap();
+    let admission = state.admit_chain_envelope_v5(&envelope);
+    let (sender, msg) = match admission {
+        ChainAdmissionV5::Admitted { sender, msg } => (sender, msg),
+        other => panic!("expected v5 admission, got {other:?}"),
+    };
+    assert!(matches!(
+        state.ingest_chain_msg_v5(sender, msg),
+        ciphervault_chain::sync::IngestOutcome::ProposalAccepted { .. }
+    ));
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}

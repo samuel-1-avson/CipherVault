@@ -19,7 +19,7 @@ use libp2p::{
 use serde::{Deserialize, Serialize};
 
 use ciphervault_chain::sync::CHAIN_SYNC_TOPIC;
-use ciphervault_chain::CipherChainBlock;
+use ciphervault_chain::{CipherChainBlock, CHAIN_SYNC_V5_TOPIC};
 use ciphervault_storage::types::{
     ChallengeRequest, ChallengeResponse, LeaseReceipt, OperatorInfo, PeerDescriptor,
     PendingApprovalChallenge, ProofOfStorageReceipt, SessionRequest, SessionResponse,
@@ -307,6 +307,9 @@ pub fn new_behaviour_parts(
     gossipsub
         .subscribe(&gossipsub::IdentTopic::new(CHAIN_SYNC_TOPIC))
         .map_err(|e| SwarmError::Config(format!("chain topic: {e}")))?;
+    gossipsub
+        .subscribe(&gossipsub::IdentTopic::new(CHAIN_SYNC_V5_TOPIC))
+        .map_err(|e| SwarmError::Config(format!("chain v5 topic: {e}")))?;
 
     let mdns = if enable_mdns {
         Toggle::from(Some(

@@ -24,6 +24,7 @@ pub const V5_GENESIS_VALIDATORS_FILE: &str = "genesis_validators_v5.json";
 pub const V5_INITIAL_STATE_FILE: &str = "initial_state_v5.json";
 
 /// In-memory and optionally disk-backed v5 chain.
+#[derive(Clone, Debug)]
 pub struct SovereignLedgerV5 {
     chain_id: String,
     validator_set: ValidatorSetV5,

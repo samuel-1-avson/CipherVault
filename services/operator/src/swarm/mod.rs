@@ -228,8 +228,15 @@ enum Command {
         data: Vec<u8>,
         respond_to: oneshot::Sender<Result<String, String>>,
     },
+    PublishChainV5 {
+        data: Vec<u8>,
+        respond_to: oneshot::Sender<Result<String, String>>,
+    },
     SetChainValidators {
         validators: ciphervault_chain::ValidatorSet,
+    },
+    SetChainValidatorsV5 {
+        validators: ciphervault_chain::ValidatorSetV5,
     },
     ChainStats {
         respond_to: oneshot::Sender<ChainStats>,
@@ -631,12 +638,34 @@ impl SwarmHandle {
             .map_err(SwarmError::Publish)
     }
 
+    /// Publishes a CVSP v5 chain-sync envelope on the v5 topic.
+    pub async fn publish_chain_v5(&self, data: Vec<u8>) -> Result<String, SwarmError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Command::PublishChainV5 {
+            data,
+            respond_to: tx,
+        })
+        .await?;
+        rx.await
+            .map_err(|_| SwarmError::Shutdown)?
+            .map_err(SwarmError::Publish)
+    }
+
     /// Installs the fleet validator set authorizing chain-sync gossip.
     pub async fn set_chain_validators(
         &self,
         validators: ciphervault_chain::ValidatorSet,
     ) -> Result<(), SwarmError> {
         self.send(Command::SetChainValidators { validators }).await
+    }
+
+    /// Installs the CVSP v5 validator set authorizing v5 chain-sync gossip.
+    pub async fn set_chain_validators_v5(
+        &self,
+        validators: ciphervault_chain::ValidatorSetV5,
+    ) -> Result<(), SwarmError> {
+        self.send(Command::SetChainValidatorsV5 { validators })
+            .await
     }
 
     /// Admission counters for the chain-sync topic.
@@ -972,6 +1001,57 @@ fn accept_chain_message(
         IngestOutcome::ForkRejected { .. } | IngestOutcome::Rejected(_) => {
             stats.rejected += 1;
             (MessageAcceptance::Reject, None)
+        }
+    }
+}
+
+/// Classifies one inbound v5 chain-sync payload and feeds the v5 hub.
+fn accept_chain_message_v5(
+    state: &OperatorState,
+    loop_state: &mut LoopState,
+    data: &[u8],
+) -> libp2p::gossipsub::MessageAcceptance {
+    use crate::state::ChainAdmissionV5;
+    use ciphervault_chain::sync::IngestOutcome;
+    use libp2p::gossipsub::MessageAcceptance;
+    let stats = &mut loop_state.chain_stats;
+    let envelope: ciphervault_chain::ChainSyncEnvelopeV5 = match serde_json::from_slice(data) {
+        Ok(envelope) => envelope,
+        Err(_) => {
+            stats.rejected += 1;
+            return MessageAcceptance::Reject;
+        }
+    };
+    let (sender, msg) = match state.admit_chain_envelope_v5(&envelope) {
+        ChainAdmissionV5::Admitted { sender, msg } => (sender, msg),
+        ChainAdmissionV5::Reject(_) => {
+            stats.rejected += 1;
+            return MessageAcceptance::Reject;
+        }
+        ChainAdmissionV5::Ignore => {
+            stats.ignored += 1;
+            return MessageAcceptance::Ignore;
+        }
+    };
+    // No replica yet: relay well-formed v5 traffic without consensus effect.
+    if state.chain_hub_height_v5().is_none() {
+        stats.accepted += 1;
+        return MessageAcceptance::Accept;
+    }
+    match state.ingest_chain_msg_v5(sender, msg) {
+        IngestOutcome::Committed { .. }
+        | IngestOutcome::ProposalAccepted { .. }
+        | IngestOutcome::VoteCollected { .. }
+        | IngestOutcome::Duplicate
+        | IngestOutcome::EquivocationDetected(_)
+        | IngestOutcome::Stale
+        | IngestOutcome::NeedCatchup { .. } => {
+            stats.accepted += 1;
+            MessageAcceptance::Accept
+        }
+        IngestOutcome::ForkRejected { .. } | IngestOutcome::Rejected(_) => {
+            stats.rejected += 1;
+            MessageAcceptance::Reject
         }
     }
 }
@@ -1537,9 +1617,25 @@ async fn run_loop(
                             .map_err(|e| e.to_string());
                         let _ = respond_to.send(result);
                     }
+                    Command::PublishChainV5 { data, respond_to } => {
+                        let topic = libp2p::gossipsub::IdentTopic::new(
+                            ciphervault_chain::CHAIN_SYNC_V5_TOPIC,
+                        );
+                        let result = swarm
+                            .behaviour_mut()
+                            .gossipsub
+                            .publish(topic, data)
+                            .map(|id| hex::encode(id.0))
+                            .map_err(|e| e.to_string());
+                        let _ = respond_to.send(result);
+                    }
                     Command::SetChainValidators { validators } => {
                         loop_state.chain_stats = ChainStats::default();
                         state.set_chain_validators(validators);
+                    }
+                    Command::SetChainValidatorsV5 { validators } => {
+                        loop_state.chain_stats = ChainStats::default();
+                        state.set_chain_validators_v5(validators);
                     }
                     Command::ChainStats { respond_to } => {
                         let _ = respond_to.send(loop_state.chain_stats.clone());
@@ -1691,8 +1787,14 @@ async fn handle_swarm_event(
                 let chain_hash =
                     libp2p::gossipsub::IdentTopic::new(ciphervault_chain::sync::CHAIN_SYNC_TOPIC)
                         .hash();
+                let chain_v5_hash = libp2p::gossipsub::IdentTopic::new(
+                    ciphervault_chain::CHAIN_SYNC_V5_TOPIC,
+                )
+                .hash();
                 let (acceptance, backfill_target) = if message.topic == chain_hash {
                     accept_chain_message(state, loop_state, &message.data)
+                } else if message.topic == chain_v5_hash {
+                    (accept_chain_message_v5(state, loop_state, &message.data), None)
                 } else {
                     (
                         accept_control_message(state, loop_state, &message.data),

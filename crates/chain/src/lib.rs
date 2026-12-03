@@ -31,8 +31,8 @@ pub use sync::{
     VoteCollector, VoteMsg, VoteOutcome, CHAIN_SYNC_TOPIC, SYNC_ENVELOPE_DOMAIN,
 };
 pub use sync_v5::{
-    ChainSyncEnvelopeV5, ChainSyncMsgV5, ProposalMsgV5, VoteMsgV5, CHAIN_SYNC_V5_TOPIC,
-    SYNC_V5_CONTEXT,
+    ChainSyncEnvelopeV5, ChainSyncHubV5, ChainSyncMsgV5, ProposalMsgV5, VoteCollectorV5,
+    VoteMsgV5, CHAIN_SYNC_V5_TOPIC, SYNC_V5_CONTEXT,
 };
 pub use types::{
     median_timestamp_ms, proposal_time_acceptable, verify_signed_median, vote_observed_ms,

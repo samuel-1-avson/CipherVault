@@ -1,10 +1,14 @@
 //! Version-5 chain gossip envelope: proposal, vote and certified-block
 //! messages carrying CVSP validator identities and signatures.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::consensus::ValidatorSetV5;
 use crate::error::ChainError;
+use crate::ledger_v5::SovereignLedgerV5;
+use crate::sync::{Equivocation, IngestOutcome, VoteOutcome};
 use crate::types::{BlockHeaderV5, CipherChainBlockV5, HybridBlockSignature};
 use ciphervault_crypto::pq::HybridVerificationKey;
 
@@ -92,5 +96,571 @@ impl ChainSyncEnvelopeV5 {
             .verify(SYNC_V5_CONTEXT, &Self::body_bytes(&self.msg), &self.signature)
             .map_err(|e| ChainError::InvalidSignature(e.to_string()))?;
         Ok(&self.msg)
+    }
+}
+
+type VoteKeyV5 = (u64, [u8; 32]);
+
+/// Quorum vote accumulator for v5 headers. Votes bind to the proposal hash
+/// and each carries the voter's CVSP endorsement plus observed time.
+#[derive(Debug)]
+pub struct VoteCollectorV5 {
+    validator_set: ValidatorSetV5,
+    votes: HashMap<VoteKeyV5, HashMap<[u8; 32], HybridBlockSignature>>,
+    equivocations: Vec<Equivocation>,
+    certified: HashSet<VoteKeyV5>,
+}
+
+impl VoteCollectorV5 {
+    pub fn new(validator_set: ValidatorSetV5) -> Self {
+        Self {
+            validator_set,
+            votes: HashMap::new(),
+            equivocations: Vec::new(),
+            certified: HashSet::new(),
+        }
+    }
+
+    pub fn mark_certified(&mut self, height: u64, hash: [u8; 32]) {
+        self.certified.insert((height, hash));
+        self.votes.remove(&(height, hash));
+    }
+
+    pub fn votes_for(
+        &self,
+        height: u64,
+        hash: &[u8; 32],
+    ) -> Option<&HashMap<[u8; 32], HybridBlockSignature>> {
+        self.votes.get(&(height, *hash))
+    }
+
+    pub fn set_validator_set(&mut self, validator_set: ValidatorSetV5) {
+        self.validator_set = validator_set;
+    }
+
+    pub fn equivocations(&self) -> &[Equivocation] {
+        &self.equivocations
+    }
+
+    pub fn record_equivocation(&mut self, evidence: Equivocation) {
+        const MAX_EQUIVOCATIONS: usize = 256;
+        if self.equivocations.len() >= MAX_EQUIVOCATIONS {
+            self.equivocations.remove(0);
+        }
+        self.equivocations.push(evidence);
+    }
+
+    pub fn add_vote(&mut self, vote: &VoteMsgV5, latest_height: u64) -> VoteOutcome {
+        if vote.header.height <= latest_height
+            || self.certified.iter().any(|(h, _)| *h == vote.header.height)
+        {
+            return VoteOutcome::Stale;
+        }
+        if vote.header.height > latest_height + 1 {
+            return VoteOutcome::Rejected(format!(
+                "vote for future height {} (latest {})",
+                vote.header.height, latest_height
+            ));
+        }
+        if vote.header.version != crate::types::BLOCK_VERSION_V5 {
+            return VoteOutcome::Rejected("vote is not a v5 header".to_string());
+        }
+        if vote.header.validator_set_hash != self.validator_set.set_hash() {
+            return VoteOutcome::Rejected(
+                "vote validator set hash does not match the active set".to_string(),
+            );
+        }
+        if !self.validator_set.contains_id(&vote.endorsement.validator) {
+            return VoteOutcome::Rejected("endorser not in validator set".to_string());
+        }
+        if vote.endorsement.observed_ms != Some(vote.observed_ms) {
+            return VoteOutcome::Rejected(
+                "vote observed time does not match the signed endorsement".to_string(),
+            );
+        }
+        let Some(key) = self.validator_set.key_for_id(&vote.endorsement.validator) else {
+            return VoteOutcome::Rejected("endorser key missing".to_string());
+        };
+        let Ok(verifying_key) = HybridVerificationKey::from_bytes(&key.key) else {
+            return VoteOutcome::Rejected("invalid endorser CVSP key".to_string());
+        };
+        let Ok(payload) = vote.header.payload_for_signature(&vote.endorsement) else {
+            return VoteOutcome::Rejected("endorsement has no observed time".to_string());
+        };
+        if verifying_key
+            .verify(
+                crate::types::BLOCK_V5_SIGNING_CONTEXT,
+                &payload,
+                &vote.endorsement.signature,
+            )
+            .is_err()
+        {
+            return VoteOutcome::Rejected("CVSP endorsement verification failed".to_string());
+        }
+
+        let key = (vote.header.height, vote.header.block_hash());
+        for ((h, hash), voters) in &self.votes {
+            if *h == vote.header.height
+                && *hash != key.1
+                && voters.contains_key(&vote.endorsement.validator)
+            {
+                let evidence = Equivocation {
+                    validator: vote.endorsement.validator,
+                    height: vote.header.height,
+                    first_hash: *hash,
+                    second_hash: key.1,
+                };
+                self.record_equivocation(evidence.clone());
+                return VoteOutcome::Equivocation(evidence);
+            }
+        }
+        let voters = self.votes.entry(key).or_default();
+        if voters.contains_key(&vote.endorsement.validator) {
+            return VoteOutcome::Duplicate;
+        }
+        voters.insert(vote.endorsement.validator, vote.endorsement.clone());
+        VoteOutcome::Accepted {
+            count: voters.len(),
+            required: self.validator_set.quorum_threshold(),
+        }
+    }
+}
+
+/// Node-side v5 consensus engine: owns a v5 replica, collects CVSP votes,
+/// assembles certificates, and commits.
+#[derive(Debug)]
+pub struct ChainSyncHubV5 {
+    ledger: SovereignLedgerV5,
+    collector: VoteCollectorV5,
+    proposals: HashMap<(u64, [u8; 32]), CipherChainBlockV5>,
+    equivocating_proposers: HashSet<(u64, [u8; 32])>,
+    complete: bool,
+}
+
+impl ChainSyncHubV5 {
+    pub fn new(ledger: SovereignLedgerV5) -> Self {
+        let collector = VoteCollectorV5::new(ledger.validator_set().clone());
+        Self {
+            ledger,
+            collector,
+            proposals: HashMap::new(),
+            equivocating_proposers: HashSet::new(),
+            complete: true,
+        }
+    }
+
+    pub fn mark_syncing(&mut self) {
+        self.complete = false;
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub fn ledger(&self) -> &SovereignLedgerV5 {
+        &self.ledger
+    }
+
+    pub fn collector(&self) -> &VoteCollectorV5 {
+        &self.collector
+    }
+
+    /// Validates and applies one JSON `ChainSyncEnvelopeV5`.
+    pub fn ingest(&mut self, raw: &[u8]) -> IngestOutcome {
+        let envelope: ChainSyncEnvelopeV5 = match serde_json::from_slice(raw) {
+            Ok(envelope) => envelope,
+            Err(e) => return IngestOutcome::Rejected(format!("unparsable v5 envelope: {e}")),
+        };
+        let msg = match envelope.open(self.ledger.validator_set()) {
+            Ok(msg) => msg.clone(),
+            Err(e) => return IngestOutcome::Rejected(e.to_string()),
+        };
+        if msg.chain_id() != self.ledger.chain_id() {
+            return IngestOutcome::Rejected(format!("wrong chain: {}", msg.chain_id()));
+        }
+        self.ingest_msg(envelope.validator, &msg)
+    }
+
+    /// Validates and applies an already-admitted message.
+    pub fn ingest_msg(&mut self, sender: [u8; 32], msg: &ChainSyncMsgV5) -> IngestOutcome {
+        match msg {
+            ChainSyncMsgV5::Proposal(proposal) => {
+                self.ingest_proposal(sender, proposal.block.clone())
+            }
+            ChainSyncMsgV5::Vote(vote) => {
+                if vote.endorsement.validator != sender {
+                    return IngestOutcome::Rejected(
+                        "vote relay not accepted: endorser must seal own vote".to_string(),
+                    );
+                }
+                self.ingest_vote(vote)
+            }
+            ChainSyncMsgV5::CertifiedBlock(block) => self.ingest_certified(block.clone()),
+        }
+    }
+
+    fn ingest_proposal(&mut self, sender: [u8; 32], block: CipherChainBlockV5) -> IngestOutcome {
+        let height = block.header.height;
+        let hash = block.header.block_hash();
+        let latest = self.ledger.height();
+        if height <= latest {
+            return match self.ledger.block_at_height(height) {
+                Some(existing) if existing.header.block_hash() == hash => IngestOutcome::Duplicate,
+                _ => IngestOutcome::Rejected(format!("stale proposal for decided height {height}")),
+            };
+        }
+        if height > latest + 1 {
+            return IngestOutcome::NeedCatchup { height, latest };
+        }
+        if !self.complete {
+            return IngestOutcome::Rejected(
+                "replica syncing: backfill required to validate proposals".to_string(),
+            );
+        }
+        if block.header.proposer != sender {
+            return IngestOutcome::Rejected("proposal sender is not the proposer".to_string());
+        }
+        if let Err(e) = self.ledger.check_block(&block) {
+            return IngestOutcome::Rejected(format!("proposal failed validation: {e}"));
+        }
+        if let Err(e) = self
+            .ledger
+            .validator_set()
+            .verify_proposer_signature(&block.header)
+        {
+            return IngestOutcome::Rejected(format!("bad proposer endorsement: {e}"));
+        }
+        let key = (height, hash);
+        if self.proposals.contains_key(&key) {
+            return IngestOutcome::Duplicate;
+        }
+        let proposer = block.header.proposer;
+        let earlier = self
+            .proposals
+            .iter()
+            .find(|((h, _), b)| *h == height && b.header.proposer == proposer)
+            .map(|((_, first_hash), _)| *first_hash);
+        if let Some(first_hash) = earlier {
+            if !self.equivocating_proposers.insert((height, proposer)) {
+                return IngestOutcome::Rejected(format!(
+                    "proposer {} already equivocated at height {height}",
+                    hex::encode(proposer)
+                ));
+            }
+            let evidence = Equivocation {
+                validator: proposer,
+                height,
+                first_hash,
+                second_hash: hash,
+            };
+            self.collector.record_equivocation(evidence.clone());
+            return IngestOutcome::EquivocationDetected(evidence);
+        }
+        const MAX_PROPOSALS_TOTAL: usize = 256;
+        if self.proposals.len() >= MAX_PROPOSALS_TOTAL {
+            return IngestOutcome::Rejected(format!(
+                "proposal capacity reached at height {height}; try again after commit"
+            ));
+        }
+        self.proposals.insert(key, block);
+        if let Some(outcome) = self.attempt_commit(height, hash) {
+            return outcome;
+        }
+        IngestOutcome::ProposalAccepted {
+            height,
+            hash: hex::encode(hash),
+        }
+    }
+
+    fn ingest_vote(&mut self, vote: &VoteMsgV5) -> IngestOutcome {
+        let latest = self.ledger.height();
+        if vote.header.height == latest + 1 {
+            let tip = self.ledger.latest_block().header.block_hash();
+            if vote.header.prev_block_hash != tip || vote.header.chain_id != *self.ledger.chain_id()
+            {
+                return IngestOutcome::Rejected(
+                    "vote header does not extend the local tip".to_string(),
+                );
+            }
+        }
+        match self.collector.add_vote(vote, latest) {
+            VoteOutcome::Accepted { count, required } => {
+                let height = vote.header.height;
+                let hash = vote.header.block_hash();
+                if let Some(outcome) = self.attempt_commit(height, hash) {
+                    return outcome;
+                }
+                IngestOutcome::VoteCollected {
+                    height,
+                    count,
+                    required,
+                }
+            }
+            VoteOutcome::Duplicate => IngestOutcome::Duplicate,
+            VoteOutcome::Stale => IngestOutcome::Stale,
+            VoteOutcome::Rejected(reason) => IngestOutcome::Rejected(reason),
+            VoteOutcome::Equivocation(evidence) => IngestOutcome::EquivocationDetected(evidence),
+        }
+    }
+
+    fn attempt_commit(&mut self, height: u64, proposal_hash: [u8; 32]) -> Option<IngestOutcome> {
+        if !self.complete {
+            return None;
+        }
+        let key = (height, proposal_hash);
+        let proposal = self.proposals.get(&key)?.clone();
+        let collected = self.collector.votes_for(height, &proposal_hash)?;
+        let quorum = self.ledger.validator_set().quorum_threshold();
+        let mut block = proposal;
+        let mut seen: HashSet<[u8; 32]> = block
+            .header
+            .hybrid_signatures
+            .iter()
+            .map(|sig| sig.validator)
+            .collect();
+        let mut fresh: Vec<HybridBlockSignature> = collected
+            .values()
+            .filter(|sig| !seen.contains(&sig.validator))
+            .cloned()
+            .collect();
+        fresh.sort_by_key(|sig| sig.validator);
+        for sig in fresh {
+            seen.insert(sig.validator);
+            block.header.hybrid_signatures.push(sig);
+        }
+        if block.header.hybrid_signatures.len() < quorum {
+            return None;
+        }
+        block.header.hybrid_signatures.sort_by_key(|sig| sig.validator);
+        let mut samples: Vec<u64> = block
+            .header
+            .hybrid_signatures
+            .iter()
+            .filter_map(|sig| sig.observed_ms)
+            .collect();
+        if samples.len() != block.header.hybrid_signatures.len() {
+            return Some(IngestOutcome::Rejected(
+                "v5 certificate has a signature without observed time".to_string(),
+            ));
+        }
+        block.header.timestamp_ms = crate::median_timestamp_ms(&mut samples);
+        match self.ledger.commit_block(block) {
+            Ok(()) => {
+                let set = self.ledger.validator_set().clone();
+                self.collector.set_validator_set(set);
+                let committed = self.ledger.latest_block().header.block_hash();
+                self.collector.mark_certified(height, proposal_hash);
+                self.proposals.remove(&key);
+                self.proposals.retain(|(h, _), _| *h > height);
+                self.equivocating_proposers.retain(|(h, _)| *h > height);
+                Some(IngestOutcome::Committed {
+                    height,
+                    hash: hex::encode(committed),
+                })
+            }
+            Err(e) => Some(IngestOutcome::Rejected(format!(
+                "assembly commit failed: {e}"
+            ))),
+        }
+    }
+
+    fn ingest_certified(&mut self, block: CipherChainBlockV5) -> IngestOutcome {
+        let height = block.header.height;
+        let hash = block.header.block_hash();
+        let latest = self.ledger.height();
+        if height <= latest {
+            return match self.ledger.block_at_height(height) {
+                Some(existing) if existing.header.block_hash() == hash => IngestOutcome::Duplicate,
+                Some(existing) => IngestOutcome::ForkRejected {
+                    height,
+                    existing: hex::encode(existing.header.block_hash()),
+                    incoming: hex::encode(hash),
+                },
+                None => {
+                    IngestOutcome::Rejected(format!("no local block at decided height {height}"))
+                }
+            };
+        }
+        if height > latest + 1 {
+            return IngestOutcome::NeedCatchup { height, latest };
+        }
+        if let Err(e) = self.ledger.check_block(&block) {
+            return IngestOutcome::Rejected(format!("certified block invalid: {e}"));
+        }
+        if let Err(e) = self
+            .ledger
+            .validator_set()
+            .verify_header_signatures(&block.header)
+        {
+            return IngestOutcome::Rejected(format!("quorum verification failed: {e}"));
+        }
+        match self.ledger.commit_block(block) {
+            Ok(()) => {
+                let set = self.ledger.validator_set().clone();
+                self.collector.set_validator_set(set);
+                self.collector.mark_certified(height, hash);
+                self.proposals.retain(|(h, _), _| *h > height);
+                self.equivocating_proposers.retain(|(h, _)| *h > height);
+                IngestOutcome::Committed {
+                    height,
+                    hash: hex::encode(hash),
+                }
+            }
+            Err(e) => IngestOutcome::Rejected(format!("certified commit failed: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::HybridConsensusSigner;
+
+    const CHAIN_ID: &str = "ciphervault-v5-sync-test";
+
+    fn setup(n: usize) -> (Vec<HybridConsensusSigner>, ValidatorSetV5, Vec<ChainSyncHubV5>) {
+        let signers: Vec<HybridConsensusSigner> = (1..=n)
+            .map(|i| HybridConsensusSigner::from_seeds([i as u8; 32], [0x80 + i as u8; 32]))
+            .collect();
+        let set = ValidatorSetV5::new(
+            signers
+                .iter()
+                .map(HybridConsensusSigner::validator_key)
+                .collect(),
+        )
+        .unwrap();
+        let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
+        let genesis =
+            SovereignLedgerV5::create_genesis(CHAIN_ID, set.clone(), &refs, 1_000, None).unwrap();
+        let hubs = (0..n).map(|_| ChainSyncHubV5::new(genesis.clone())).collect();
+        (signers, set, hubs)
+    }
+
+    #[test]
+    fn four_validators_commit_a_v5_block() {
+        let (signers, _set, mut hubs) = setup(4);
+        let block = hubs[0]
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        let proposal = ChainSyncEnvelopeV5::seal(
+            &signers[0],
+            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+                block: block.clone(),
+            }),
+        )
+        .unwrap();
+        let raw = serde_json::to_vec(&proposal).unwrap();
+        for hub in hubs.iter_mut() {
+            assert!(matches!(
+                hub.ingest(&raw),
+                IngestOutcome::ProposalAccepted { .. }
+            ));
+        }
+        for signer in &signers[1..] {
+            let vote = VoteMsgV5 {
+                chain_id: CHAIN_ID.to_string(),
+                header: block.header.clone(),
+                observed_ms: 1_001,
+                endorsement: signer.sign_header_at(&block.header, 1_001).unwrap(),
+            };
+            let envelope =
+                ChainSyncEnvelopeV5::seal(signer, ChainSyncMsgV5::Vote(vote)).unwrap();
+            let raw = serde_json::to_vec(&envelope).unwrap();
+            for hub in hubs.iter_mut() {
+                hub.ingest(&raw);
+            }
+        }
+        for hub in &hubs {
+            assert_eq!(hub.ledger().height(), 1);
+            assert_eq!(hub.ledger().latest_block().header.timestamp_ms, 1_001);
+        }
+    }
+
+    #[test]
+    fn proposals_and_votes_must_be_admitted() {
+        let (signers, _set, mut hubs) = setup(4);
+        let block = hubs[0]
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        let outsider = HybridConsensusSigner::from_seeds([9u8; 32], [0x99; 32]);
+        let envelope = ChainSyncEnvelopeV5::seal(
+            &outsider,
+            ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }),
+        )
+        .unwrap();
+        assert!(matches!(
+            hubs[0].ingest(&serde_json::to_vec(&envelope).unwrap()),
+            IngestOutcome::Rejected(_)
+        ));
+    }
+
+    #[test]
+    fn certified_block_is_accepted_by_a_late_hub() {
+        let (signers, set, mut hubs) = setup(4);
+        let block = hubs[0]
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        let envelope = ChainSyncEnvelopeV5::seal(
+            &signers[0],
+            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+                block: block.clone(),
+            }),
+        )
+        .unwrap();
+        for hub in hubs.iter_mut() {
+            hub.ingest(&serde_json::to_vec(&envelope).unwrap());
+        }
+        for signer in &signers[1..] {
+            let vote = VoteMsgV5 {
+                chain_id: CHAIN_ID.to_string(),
+                header: block.header.clone(),
+                observed_ms: 1_001,
+                endorsement: signer.sign_header_at(&block.header, 1_001).unwrap(),
+            };
+            let envelope = ChainSyncEnvelopeV5::seal(signer, ChainSyncMsgV5::Vote(vote)).unwrap();
+            for hub in hubs.iter_mut() {
+                hub.ingest(&serde_json::to_vec(&envelope).unwrap());
+            }
+        }
+        let committed = hubs[0].ledger().latest_block().clone();
+        assert_eq!(committed.header.hybrid_signatures.len(), 3);
+        let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
+        let fresh_ledger =
+            SovereignLedgerV5::create_genesis(CHAIN_ID, set, &refs, 1_000, None).unwrap();
+        let mut fresh = ChainSyncHubV5::new(fresh_ledger);
+        let cert = ChainSyncEnvelopeV5::seal(
+            &signers[0],
+            ChainSyncMsgV5::CertifiedBlock(committed),
+        )
+        .unwrap();
+        assert!(matches!(
+            fresh.ingest(&serde_json::to_vec(&cert).unwrap()),
+            IngestOutcome::Committed { .. }
+        ));
+    }
+
+    #[test]
+    fn votes_must_extend_the_local_tip() {
+        let (signers, _set, mut hubs) = setup(4);
+        let block = hubs[0]
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        let mut header = block.header;
+        header.prev_block_hash = [0xbb; 32];
+        let vote = VoteMsgV5 {
+            chain_id: CHAIN_ID.to_string(),
+            observed_ms: 1_001,
+            endorsement: signers[1].sign_header_at(&header, 1_001).unwrap(),
+            header,
+        };
+        let envelope = ChainSyncEnvelopeV5::seal(&signers[1], ChainSyncMsgV5::Vote(vote)).unwrap();
+        assert!(matches!(
+            hubs[0].ingest(&serde_json::to_vec(&envelope).unwrap()),
+            IngestOutcome::Rejected(_)
+        ));
     }
 }
