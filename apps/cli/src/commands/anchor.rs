@@ -307,6 +307,98 @@ pub(crate) async fn publish_proposal_to_operators(
     accepted
 }
 
+pub(crate) async fn cmd_anchor_pq(head_hex_opt: Option<String>) -> Result<()> {
+    let store = get_vault_store()?;
+    let active_head = match head_hex_opt {
+        Some(h) => {
+            let bytes = hex::decode(h.trim().trim_start_matches("0x"))?;
+            anyhow::ensure!(bytes.len() == 32, "Head CID must be 32 bytes (64 hex characters)");
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            arr
+        }
+        None => {
+            let head = store
+                .get_active_head()?
+                .context("No active head snapshot found to anchor")?;
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&head.snapshot_id);
+            arr
+        }
+    };
+    let (salt, commitment) = if let Ok(Some(existing)) = store.get_checkpoint_evidence(&active_head)
+    {
+        let mut s = [0u8; 32];
+        let mut c = [0u8; 32];
+        if existing.salt.len() == 32 && existing.commitment.len() == 32 {
+            s.copy_from_slice(&existing.salt);
+            c.copy_from_slice(&existing.commitment);
+            (s, c)
+        } else {
+            let s = fresh_anchor_salt(&store, &active_head);
+            let c = ciphervault_format::CheckpointEvidence::compute_commitment(&s, &active_head);
+            (s, c)
+        }
+    } else {
+        let s = fresh_anchor_salt(&store, &active_head);
+        let c = ciphervault_format::CheckpointEvidence::compute_commitment(&s, &active_head);
+        (s, c)
+    };
+
+    let chain_dir = crate::util::get_vault_directory().join("chain");
+    std::fs::create_dir_all(&chain_dir)?;
+    let tx_signer = ciphervault_chain::ConsensusSigner::load_or_create(&chain_dir.join("device.key"))?;
+    let v5_signer = super::genesis_v5::local_v5_signer(&chain_dir)?;
+    let mut ledger = if chain_dir.join("blocks").exists() {
+        ciphervault_chain::SovereignLedgerV5::load(
+            ciphervault_chain::SOVEREIGN_CHAIN_ID_STR,
+            chain_dir.clone(),
+        )?
+    } else {
+        let set = ciphervault_chain::ValidatorSetV5::new(vec![v5_signer.validator_key()])?;
+        ciphervault_chain::SovereignLedgerV5::create_genesis(
+            ciphervault_chain::SOVEREIGN_CHAIN_ID_STR,
+            set,
+            &[&v5_signer],
+            Utc::now().timestamp_millis() as u64,
+            Some(chain_dir.clone()),
+        )?
+    };
+    anyhow::ensure!(
+        ledger.validator_set().len() == 1,
+        "anchor-pq only supports a solo v5 chain; multi-validator anchoring needs the v5 hub"
+    );
+    let vault_id = store.get_vault_id().unwrap_or([0u8; 32]);
+    let now_ms = Utc::now().timestamp_millis() as u64;
+    let mut tx = ciphervault_chain::CommitmentTx {
+        version: 0,
+        vault_id,
+        salt,
+        head_cid: active_head,
+        commitment,
+        client_pubkey: tx_signer.public_key(),
+        signature: [0u8; 64],
+        nonce: ledger.next_nonce(&tx_signer.public_key()),
+        timestamp_ms: now_ms,
+    };
+    tx_signer.sign_tx(&mut tx, ciphervault_chain::SOVEREIGN_CHAIN_ID_STR);
+    let block = ledger.propose_block(
+        &v5_signer,
+        vec![tx],
+        now_ms.saturating_add(10),
+        None,
+    )?;
+    let height = block.header.height;
+    ledger.commit_block(block)?;
+    println!("Anchored v5 CipherChain block {height}");
+    println!("  Commitment: {}", hex::encode(commitment));
+    println!(
+        "  Block hash: {}",
+        hex::encode(ledger.latest_block().header.block_hash())
+    );
+    Ok(())
+}
+
 pub(crate) async fn cmd_verify_anchor(head_hex_opt: Option<String>) -> Result<()> {
     let store = get_vault_store()?;
     let head_cid = match head_hex_opt {

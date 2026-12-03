@@ -71,6 +71,7 @@ Developer: run & automate:
   export-env           Print decrypted env vars as JSON for secret-manager integrations (PRINTS SECRET VALUES; refuses a terminal without --force-tty)
   watch                Watch tracked confidential files and automatically create snapshots on save
   anchor               Anchor a snapshot head commitment to CipherChain (sovereign PoA ledger)
+  anchor-pq            Anchor a snapshot head commitment to the CVSP v5 CipherChain (local solo chain)
   verify-anchor        Verify a CipherChain sovereign commitment and Merkle inclusion proof
   chain-explorer       Read verified local CipherChain blocks as JSON without opening private keys
   chain                Initialize a local chain or export this node's validator key
@@ -756,6 +757,15 @@ enum Commands {
             help = "Interval in seconds between periodic anchor checks in daemon mode (default: 3600)"
         )]
         interval: u64,
+    },
+
+    /// Anchor a snapshot head commitment to the CVSP v5 CipherChain (local solo chain)
+    AnchorPq {
+        #[arg(
+            long,
+            help = "Snapshot head CID (hex) to anchor (defaults to active head)"
+        )]
+        head: Option<String>,
     },
 
     /// Verify a CipherChain sovereign commitment and Merkle inclusion proof

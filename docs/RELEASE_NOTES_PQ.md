@@ -22,8 +22,8 @@ CipherVault now has two chain suites:
 
 - Multi-party v5 **activation** ceremony; `chain activate-pq` is the local
   single-validator path.
-- A v5 anchor producer for multi-validator fleets. V5 blocks can be verified and
-  explored; anchoring through the operator is still v4.
+- A v5 anchor producer for multi-validator fleets. `anchor-pq` is local
+  solo-chain only; multi-validator anchoring still uses the v4 anchor path.
 - v4→v5 historical backfill / catch-up in the v5 hub.
 - WebAuthn cannot be made post-quantum; it remains a hardware-bound factor.
   libp2p Noise remains classical and is documented as a session boundary.

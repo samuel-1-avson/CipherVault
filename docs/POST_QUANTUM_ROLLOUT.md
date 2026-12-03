@@ -63,6 +63,7 @@ ciphervault chain init --suite pq --chain-dir <dir> --chain-id <id> --timestamp 
 ciphervault chain key-export --suite pq --out validator.v5.vkey
 ciphervault chain activate-pq --v4-chain-dir <v4> --v5-chain-dir <v5> --timestamp <ms>
 ciphervault chain-explorer --suite pq --query <height|hash|commitment>
+ciphervault anchor-pq
 ```
 
 Multi-party v5 ceremony:

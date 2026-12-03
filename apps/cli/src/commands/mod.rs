@@ -373,6 +373,7 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 cmd_anchor(head, rotate_to).await
             }
         }
+        crate::Commands::AnchorPq { head } => cmd_anchor_pq(head).await,
         crate::Commands::VerifyAnchor { head } => cmd_verify_anchor(head).await,
         crate::Commands::ChainExplorer { query, suite } => {
             if matches!(suite.to_ascii_lowercase().as_str(), "pq" | "v5" | "hybrid") {
