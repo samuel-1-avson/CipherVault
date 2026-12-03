@@ -13,6 +13,7 @@ pub mod keys;
 pub mod passphrase_backup;
 pub mod password;
 pub mod piv;
+pub mod pq;
 pub mod sealed_box;
 pub mod shamir;
 pub mod signatures;

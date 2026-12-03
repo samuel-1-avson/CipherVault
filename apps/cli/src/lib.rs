@@ -1747,6 +1747,21 @@ enum MigrateSubcommand {
         #[arg(long, help = "Scope token (or CIPHERVAULT_SCOPE_TOKEN)")]
         token: Option<String>,
     },
+
+    /// Re-root a legacy vault to CV-PQ-1 and re-encrypt all locally retained snapshots
+    Pq {
+        #[arg(long, default_value = ".", help = "Vault workspace directory")]
+        vault: String,
+
+        #[arg(long, help = "Offline recovery kit that holds the root material")]
+        kit: PathBuf,
+
+        #[arg(
+            long,
+            help = "Delete the pre-migration database backup after a successful re-root"
+        )]
+        purge_legacy: bool,
+    },
 }
 
 #[derive(Subcommand)]

@@ -74,51 +74,79 @@ impl OperatorState {
             .join(format!("{}.log", locator_hex));
         // Cryptographic Authorization Check
         // Inspect existing records to find registered recovery_signing_pk and authorized device public keys.
-        let mut registered_recovery_pk: Option<[u8; 32]> = None;
+        let mut registered_recovery_pk: Option<Vec<u8>> = None;
+        let mut registered_suite: Option<ciphervault_format::Suite> = None;
         let mut authorized_device_pks: Vec<[u8; 32]> = Vec::new();
+        let mut authorized_certificate_pks: Vec<Vec<u8>> = Vec::new();
+        let mut already_present = false;
         let (record_count, committed_offset) = Self::scan_recovery_log(&log_path, |r| {
+            // Idempotent append: an exact duplicate is already authorized and
+            // already durable. Skip it so repeated genesis/certificate records
+            // do not consume the locator's record budget.
+            if r == record {
+                already_present = true;
+                return;
+            }
             if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
-                if genesis.verify().is_ok() && genesis.recovery_signing_pk.len() == 32 {
-                    let mut pk = [0u8; 32];
-                    pk.copy_from_slice(&genesis.recovery_signing_pk);
-                    registered_recovery_pk = Some(pk);
+                if genesis.verify().is_ok() && !genesis.recovery_signing_pk.is_empty() {
+                    if let Ok(suite) = ciphervault_format::Suite::from_genesis(&genesis) {
+                        registered_recovery_pk = Some(genesis.recovery_signing_pk.clone());
+                        registered_suite = Some(suite);
+                    }
                 }
             }
             if let Ok(cert) = from_canonical_cbor::<DeviceCertificate>(r) {
-                if let Some(r_pk) = registered_recovery_pk {
-                    if cert.verify(&r_pk).is_ok() && cert.device_signing_pk.len() == 32 {
-                        let mut pk = [0u8; 32];
-                        pk.copy_from_slice(&cert.device_signing_pk);
-                        if !authorized_device_pks.contains(&pk) {
-                            authorized_device_pks.push(pk);
+                if let Some(r_pk) = registered_recovery_pk.as_ref() {
+                    if cert.verify(r_pk).is_ok() && !cert.device_signing_pk.is_empty() {
+                        if let Ok(ed_key) = ciphervault_crypto::pq::verification_ed25519_half(
+                            &cert.device_signing_pk,
+                        ) {
+                            if !authorized_device_pks.contains(&ed_key) {
+                                authorized_device_pks.push(ed_key);
+                            }
+                        }
+                        if !authorized_certificate_pks.contains(&cert.device_signing_pk) {
+                            authorized_certificate_pks.push(cert.device_signing_pk.clone());
                         }
                     }
                 }
             }
         })?;
-        if record_count >= MAX_RECORDS_PER_LOCATOR
-            || committed_offset.saturating_add(4 + record.len() as u64) > MAX_RECOVERY_LOG_BYTES
-        {
-            return Err("Locator recovery log capacity exceeded".into());
+        if already_present {
+            return Ok(record_count as u64);
+        }
+        let next_bytes = committed_offset.saturating_add(4 + record.len() as u64);
+        if record_count >= MAX_RECORDS_PER_LOCATOR || next_bytes > MAX_RECOVERY_LOG_BYTES {
+            return Err(format!(
+                "Locator recovery log capacity exceeded: {record_count}/{MAX_RECORDS_PER_LOCATOR} records, {next_bytes}/{MAX_RECOVERY_LOG_BYTES} bytes; compact or retire old snapshots before pushing again"
+            ));
         }
 
         // Verify incoming record against authority
         let mut is_authorized = false;
 
-        // 1. GenesisRecord: Must be signed by recovery authority. If one already registered, must match it.
+        // 1. GenesisRecord: must be signed by the recovery authority. A v2
+        // genesis may transition an existing v1 locator when its CVSP Ed25519
+        // half is the registered v1 recovery key (same offline root R).
         if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(record) {
-            if genesis.version == PROTOCOL_VERSION
-                && genesis.verify().is_ok()
-                && genesis.recovery_signing_pk.len() == 32
-            {
-                let mut pk = [0u8; 32];
-                pk.copy_from_slice(&genesis.recovery_signing_pk);
-                if let Some(existing_pk) = registered_recovery_pk {
-                    if existing_pk == pk {
+            if genesis.verify().is_ok() && !genesis.recovery_signing_pk.is_empty() {
+                match registered_recovery_pk.as_ref() {
+                    Some(existing_pk) if existing_pk == &genesis.recovery_signing_pk => {
                         is_authorized = true;
                     }
-                } else {
-                    is_authorized = true;
+                    Some(existing_pk) => {
+                        let pq_suite = ciphervault_format::Suite::from_genesis(&genesis)
+                            .is_ok_and(|suite| suite.is_pq());
+                        let same_root = ciphervault_crypto::pq::verification_ed25519_half(
+                            &genesis.recovery_signing_pk,
+                        )
+                        .map(|ed| ed.as_slice() == existing_pk.as_slice())
+                        .unwrap_or(false);
+                        if pq_suite && existing_pk.len() == 32 && same_root {
+                            is_authorized = true;
+                        }
+                    }
+                    None => is_authorized = true,
                 }
             }
         }
@@ -126,9 +154,12 @@ impl OperatorState {
         // 2. DeviceCertificate: Must be signed by registered recovery authority (r_pk)
         if !is_authorized {
             if let Ok(cert) = from_canonical_cbor::<DeviceCertificate>(record) {
-                if cert.version == PROTOCOL_VERSION && cert.device_signing_pk.len() == 32 {
-                    if let Some(r_pk) = registered_recovery_pk {
-                        if cert.verify(&r_pk).is_ok() {
+                if registered_suite
+                    .is_some_and(|suite| suite.accepts_certificate(cert.version))
+                    && !cert.device_signing_pk.is_empty()
+                {
+                    if let Some(r_pk) = registered_recovery_pk.as_ref() {
+                        if cert.verify(r_pk).is_ok() {
                             is_authorized = true;
                         }
                     }
@@ -139,17 +170,34 @@ impl OperatorState {
         // 3. HeadRecord: Must be signed by an authorized device key or recovery authority
         if !is_authorized {
             if let Ok(head) = from_canonical_cbor::<HeadRecord>(record) {
-                if head.validate_version_and_generation().is_ok() && head.snapshot_id.len() == 32 {
-                    for d_pk in &authorized_device_pks {
-                        if head.verify(d_pk).is_ok() {
-                            is_authorized = true;
-                            break;
+                if head.validate_version_and_generation().is_ok()
+                    && head.snapshot_id.len() == 32
+                    && registered_suite.is_some_and(|suite| suite.accepts_head(head.version))
+                {
+                    let pq_suite = registered_suite.is_some_and(|suite| suite.is_pq());
+                    let head_key = |authority: &[u8]| -> Option<Vec<u8>> {
+                        if pq_suite {
+                            Some(authority.to_vec())
+                        } else {
+                            ciphervault_crypto::pq::verification_ed25519_half(authority)
+                                .ok()
+                                .map(|key| key.to_vec())
+                        }
+                    };
+                    for cert_pk in &authorized_certificate_pks {
+                        if let Some(key) = head_key(cert_pk) {
+                            if head.verify(&key).is_ok() {
+                                is_authorized = true;
+                                break;
+                            }
                         }
                     }
                     if !is_authorized {
-                        if let Some(r_pk) = registered_recovery_pk {
-                            if head.verify(&r_pk).is_ok() {
-                                is_authorized = true;
+                        if let Some(r_pk) = registered_recovery_pk.as_ref() {
+                            if let Some(key) = head_key(r_pk) {
+                                if head.verify(&key).is_ok() {
+                                    is_authorized = true;
+                                }
                             }
                         }
                     }
@@ -160,19 +208,33 @@ impl OperatorState {
         // 4. EpochEnvelope: Must be signed by an authorized device key or recovery authority
         if !is_authorized {
             if let Ok(envelope) = from_canonical_cbor::<EpochEnvelope>(record) {
-                if envelope.version == PROTOCOL_VERSION
+                if registered_suite.is_some_and(|suite| suite.accepts_envelope(envelope.version))
                     && envelope.recipient_fingerprint.len() == 32
                 {
-                    for d_pk in &authorized_device_pks {
-                        if envelope.verify(d_pk).is_ok() {
-                            is_authorized = true;
-                            break;
+                    let pq_suite = registered_suite.is_some_and(|suite| suite.is_pq());
+                    let envelope_key = |authority: &[u8]| -> Option<Vec<u8>> {
+                        if pq_suite {
+                            Some(authority.to_vec())
+                        } else {
+                            ciphervault_crypto::pq::verification_ed25519_half(authority)
+                                .ok()
+                                .map(|key| key.to_vec())
+                        }
+                    };
+                    for cert_pk in &authorized_certificate_pks {
+                        if let Some(key) = envelope_key(cert_pk) {
+                            if envelope.verify(&key).is_ok() {
+                                is_authorized = true;
+                                break;
+                            }
                         }
                     }
                     if !is_authorized {
-                        if let Some(r_pk) = registered_recovery_pk {
-                            if envelope.verify(&r_pk).is_ok() {
-                                is_authorized = true;
+                        if let Some(r_pk) = registered_recovery_pk.as_ref() {
+                            if let Some(key) = envelope_key(r_pk) {
+                                if envelope.verify(&key).is_ok() {
+                                    is_authorized = true;
+                                }
                             }
                         }
                     }
@@ -183,17 +245,31 @@ impl OperatorState {
         // 5. SnapshotRecord: Must be signed by an authorized device key or recovery authority
         if !is_authorized {
             if let Ok(snap) = from_canonical_cbor::<SnapshotRecord>(record) {
-                if snap.version == PROTOCOL_VERSION {
-                    for d_pk in &authorized_device_pks {
-                        if snap.verify(d_pk).is_ok() {
-                            is_authorized = true;
-                            break;
+                if registered_suite.is_some_and(|suite| suite.accepts_snapshot(snap.version)) {
+                    let pq_suite = registered_suite.is_some_and(|suite| suite.is_pq());
+                    let snapshot_key = |authority: &[u8]| -> Option<Vec<u8>> {
+                        if pq_suite {
+                            Some(authority.to_vec())
+                        } else {
+                            ciphervault_crypto::pq::verification_ed25519_half(authority)
+                                .ok()
+                                .map(|key| key.to_vec())
+                        }
+                    };
+                    for cert_pk in &authorized_certificate_pks {
+                        if let Some(key) = snapshot_key(cert_pk) {
+                            if snap.verify(&key).is_ok() {
+                                is_authorized = true;
+                                break;
+                            }
                         }
                     }
                     if !is_authorized {
-                        if let Some(r_pk) = registered_recovery_pk {
-                            if snap.verify(&r_pk).is_ok() {
-                                is_authorized = true;
+                        if let Some(r_pk) = registered_recovery_pk.as_ref() {
+                            if let Some(key) = snapshot_key(r_pk) {
+                                if snap.verify(&key).is_ok() {
+                                    is_authorized = true;
+                                }
                             }
                         }
                     }
@@ -209,21 +285,22 @@ impl OperatorState {
         // Once recovery authority is registered, any caller modifying the log MUST be either
         // the recovery authority or one of the certified device public keys.
         if let Some(c_pk) = caller_pk {
-            if let Some(r_pk) = registered_recovery_pk {
-                let newly_certified_pk =
-                    if let Ok(cert) = from_canonical_cbor::<DeviceCertificate>(record) {
-                        if cert.verify(&r_pk).is_ok() && cert.device_signing_pk.len() == 32 {
-                            let mut pk = [0u8; 32];
-                            pk.copy_from_slice(&cert.device_signing_pk);
-                            Some(pk)
-                        } else {
-                            None
-                        }
+            if let Some(r_pk) = registered_recovery_pk.as_ref() {
+                let recovery_ed_key = ciphervault_crypto::pq::verification_ed25519_half(r_pk).ok();
+                let newly_certified_pk = if let Ok(cert) =
+                    from_canonical_cbor::<DeviceCertificate>(record)
+                {
+                    if cert.verify(r_pk).is_ok() {
+                        ciphervault_crypto::pq::verification_ed25519_half(&cert.device_signing_pk)
+                            .ok()
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
 
-                let is_trusted_caller = c_pk == &r_pk
+                let is_trusted_caller = recovery_ed_key.as_ref() == Some(c_pk)
                     || authorized_device_pks.contains(c_pk)
                     || newly_certified_pk.as_ref() == Some(c_pk);
                 if !is_trusted_caller {

@@ -255,11 +255,22 @@ pub(crate) async fn cmd_recover(request: RecoveryRequest) -> Result<()> {
     locator.copy_from_slice(&hex::decode(&kit.recovery_locator_hex)?);
 
     let secret = kit.validate_and_extract_secret()?;
-    let recovery_signing_pk = secret
-        .derive_recovery_signing_key()?
-        .verifying_key()
-        .to_bytes();
-    let (_, recipient_pk) = secret.derive_recovery_encryption_keys()?;
+    let recovery_signing_pk = if kit.version == 2 {
+        secret
+            .derive_recovery_pq_signing_key()?
+            .to_verifying_bytes()
+    } else {
+        secret
+            .derive_recovery_signing_key()?
+            .verifying_key()
+            .as_bytes()
+            .to_vec()
+    };
+    let recipient_pk = if kit.version == 2 {
+        secret.derive_recovery_pq_encryption_keys()?.1.fingerprint()
+    } else {
+        *secret.derive_recovery_encryption_keys()?.1.as_bytes()
+    };
     anyhow::ensure!(
         locator == secret.derive_recovery_locator()?,
         "Recovery locator does not match offline secret"
@@ -465,7 +476,7 @@ pub(crate) async fn cmd_recover(request: RecoveryRequest) -> Result<()> {
         &raw_records,
         &record,
         &certificate,
-        recipient_pk.as_bytes(),
+        &recipient_pk,
     )?;
     let epoch_key = kit.open_envelope(&envelope)?;
     let manifest_key = epoch_key.derive_manifest_key(record.epoch)?;
@@ -561,13 +572,13 @@ pub(crate) async fn cmd_recover(request: RecoveryRequest) -> Result<()> {
 fn find_genesis_record(
     records: &[Vec<u8>],
     vault_id: &[u8; 32],
-    recovery_pk: &[u8; 32],
+    recovery_pk: &[u8],
 ) -> Option<GenesisRecord> {
     records
         .iter()
         .filter_map(|bytes| from_canonical_cbor::<GenesisRecord>(bytes).ok())
         .find(|genesis| {
-            genesis.version == PROTOCOL_VERSION
+            ciphervault_format::protocol_version_supported(genesis.version)
                 && genesis.vault_id.as_slice() == vault_id
                 && genesis.recovery_signing_pk.as_slice() == recovery_pk
                 && genesis.verify().is_ok()
@@ -595,8 +606,12 @@ fn rebuild_store_after_recovery(
     force: bool,
 ) -> Result<()> {
     let recovery_sk = secret.derive_recovery_signing_key()?;
-    let recovery_pk = recovery_sk.verifying_key().to_bytes();
-    let Some(genesis) = find_genesis_record(raw_records, vault_id, &recovery_pk) else {
+    let recovery_pq_sk = secret.derive_recovery_pq_signing_key()?;
+    let recovery_ed_pk = recovery_sk.verifying_key().to_bytes();
+    let recovery_pq_pk = recovery_pq_sk.to_verifying_bytes();
+    let Some(genesis) = find_genesis_record(raw_records, vault_id, &recovery_pq_pk)
+        .or_else(|| find_genesis_record(raw_records, vault_id, &recovery_ed_pk))
+    else {
         bail!(
             "No genesis record found under this locator: the vault was never pushed with \
              recovery records, so no store can be rebuilt. Restore `.ciphervault` from a \
@@ -624,7 +639,7 @@ fn rebuild_store_after_recovery(
     rand::thread_rng().fill_bytes(&mut certificate_id);
     let device_sk = generate_signing_key();
     let store = LocalVaultStore::open(&db_path)?;
-    store.init_vault_at_epoch(
+    let device_pq = store.init_vault_pq_at_epoch(
         vault_id,
         &genesis,
         &device_sk,
@@ -632,19 +647,32 @@ fn rebuild_store_after_recovery(
         epoch_key,
         locator,
         record.epoch,
+        None,
     )?;
 
+    let pq_vault = genesis.version == ciphervault_format::PROTOCOL_VERSION_PQ;
     let mut cert = DeviceCertificate {
-        version: PROTOCOL_VERSION,
+        version: if pq_vault {
+            ciphervault_format::PROTOCOL_VERSION_PQ
+        } else {
+            PROTOCOL_VERSION
+        },
         vault_id: vault_id.to_vec(),
         certificate_id,
-        device_signing_pk: device_sk.verifying_key().as_bytes().to_vec(),
+        device_signing_pk: device_pq
+            .as_ref()
+            .map(|key| key.to_verifying_bytes())
+            .unwrap_or_else(|| device_sk.verifying_key().as_bytes().to_vec()),
         permissions: 0xFFFFFFFF,
         authority_generation: record.authority_generation,
         issued_at_utc: Utc::now().timestamp() as u64,
         signature: Vec::new(),
     };
-    cert.sign(&recovery_sk)?;
+    if pq_vault {
+        cert.sign_pq(&recovery_pq_sk)?;
+    } else {
+        cert.sign(&recovery_sk)?;
+    }
     store.save_device_certificate(&cert)?;
     store.set_head(chosen_head)?;
 

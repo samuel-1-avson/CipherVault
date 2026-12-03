@@ -426,13 +426,14 @@ async fn test_threshold_guardian_recovery_flow() {
     let vault_id = [0x42u8; 32];
     let secret = RecoverySecret::generate();
     let (_, rec_enc_pk) = secret.derive_recovery_encryption_keys().unwrap();
-    let kit = OfflineRecoveryKit::create(
+    let kit = OfflineRecoveryKit::create_with_version(
         &vault_id,
         &secret,
         vec![
             "http://127.0.0.1:8787".into(),
             "http://127.0.0.1:8788".into(),
         ],
+        1,
     )
     .unwrap();
 

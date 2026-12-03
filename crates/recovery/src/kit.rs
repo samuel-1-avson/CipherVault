@@ -3,6 +3,7 @@ use crc32fast::Hasher;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+use ciphervault_crypto::pq::{open_hybrid, HybridKemPublicKey, HybridVerificationKey};
 use ciphervault_crypto::{open_sealed_box, RecoverySecret, VaultEpochKey};
 use ciphervault_format::EpochEnvelope;
 
@@ -73,23 +74,57 @@ impl OfflineRecoveryKit {
         secret: &RecoverySecret,
         operator_endpoints: Vec<String>,
     ) -> Result<Self, RecoveryError> {
-        let signing_key = secret.derive_recovery_signing_key()?;
-        let (_, enc_pk) = secret.derive_recovery_encryption_keys()?;
-        let locator = secret.derive_recovery_locator()?;
-
+        Self::create_with_version(vault_id, secret, operator_endpoints, 2)
+    }
+    /// Creates a kit for an explicit suite version.
+    ///
+    /// Version 2 stores `CVSP` / `CVKP` hybrid descriptors; version 1 keeps
+    /// the legacy Ed25519 / X25519 layout for combining old guardian shares.
+    pub fn create_with_version(
+        vault_id: &[u8; 32],
+        root_material: &RecoverySecret,
+        operator_endpoints: Vec<String>,
+        version: u32,
+    ) -> Result<Self, RecoveryError> {
+        let locator = root_material.derive_recovery_locator()?;
+        let root_bytes = root_material.as_bytes();
         let mut hasher = Hasher::new();
-        hasher.update(secret.as_bytes());
+        hasher.update(root_bytes);
         let checksum = hasher.finalize();
-        let checksum_v2 = Some(kit_checksum_v2(secret.as_bytes(), &hex::encode(vault_id)));
+        let checksum_v2 = Some(kit_checksum_v2(root_bytes, &hex::encode(vault_id)));
+
+        let (signing_pk_hex, encryption_pk_hex) = match version {
+            2 => {
+                let signing = root_material.derive_recovery_pq_signing_key()?;
+                let (_, encryption) = root_material.derive_recovery_pq_encryption_keys()?;
+                (
+                    hex::encode(signing.to_verifying_bytes()),
+                    hex::encode(encryption.to_bytes()),
+                )
+            }
+            1 => {
+                let signing = root_material.derive_recovery_signing_key()?;
+                let (_, encryption) = root_material.derive_recovery_encryption_keys()?;
+                (
+                    hex::encode(signing.verifying_key().as_bytes()),
+                    hex::encode(encryption.as_bytes()),
+                )
+            }
+            other => {
+                return Err(RecoveryError::InvalidKitFormat(format!(
+                    "Unsupported recovery kit version {other}"
+                )))
+            }
+        };
 
         Ok(Self {
-            version: 1,
+            version,
             vault_id_hex: hex::encode(vault_id),
-            recovery_secret_hex: hex::encode(secret.as_bytes()),
+            recovery_secret_hex: hex::encode(root_bytes),
             checksum,
             checksum_v2,
-            recovery_signing_pk_hex: hex::encode(signing_key.verifying_key().as_bytes()),
-            recovery_encryption_pk_hex: hex::encode(enc_pk.as_bytes()),
+            recovery_signing_pk_hex: signing_pk_hex,
+            recovery_encryption_pk_hex: encryption_pk_hex,
             recovery_locator_hex: hex::encode(locator),
             operator_endpoints,
             created_at_utc: Utc::now().timestamp() as u64,
@@ -115,6 +150,7 @@ impl OfflineRecoveryKit {
                 calculated,
             });
         }
+
         if let Some(expected_v2) = &self.checksum_v2 {
             let mut arr2 = [0u8; 32];
             arr2.copy_from_slice(&raw_bytes);
@@ -133,16 +169,37 @@ impl OfflineRecoveryKit {
         raw_bytes.zeroize();
         let secret = RecoverySecret::from_bytes(arr);
         arr.zeroize();
-        let signing = secret.derive_recovery_signing_key()?;
-        let (_, encryption) = secret.derive_recovery_encryption_keys()?;
-        if self.version != 1
+        let descriptors_match = match self.version {
+            2 => {
+                let signing = secret.derive_recovery_pq_signing_key()?;
+                let (_, encryption) = secret.derive_recovery_pq_encryption_keys()?;
+                let signing_ok =
+                    HybridVerificationKey::from_bytes(&hex::decode(&self.recovery_signing_pk_hex)?)
+                        .is_ok()
+                        && self
+                            .recovery_signing_pk_hex
+                            .eq_ignore_ascii_case(&hex::encode(signing.to_verifying_bytes()));
+                let encryption_ok =
+                    HybridKemPublicKey::from_bytes(&hex::decode(&self.recovery_encryption_pk_hex)?)
+                        .is_ok()
+                        && self
+                            .recovery_encryption_pk_hex
+                            .eq_ignore_ascii_case(&hex::encode(encryption.to_bytes()));
+                signing_ok && encryption_ok
+            }
+            1 => {
+                let signing = secret.derive_recovery_signing_key()?;
+                let (_, encryption) = secret.derive_recovery_encryption_keys()?;
+                self.recovery_signing_pk_hex
+                    .eq_ignore_ascii_case(&hex::encode(signing.verifying_key().as_bytes()))
+                    && self
+                        .recovery_encryption_pk_hex
+                        .eq_ignore_ascii_case(&hex::encode(encryption.as_bytes()))
+            }
+            _ => false,
+        };
+        if !descriptors_match
             || hex::decode(&self.vault_id_hex)?.len() != 32
-            || !self
-                .recovery_signing_pk_hex
-                .eq_ignore_ascii_case(&hex::encode(signing.verifying_key().as_bytes()))
-            || !self
-                .recovery_encryption_pk_hex
-                .eq_ignore_ascii_case(&hex::encode(encryption.as_bytes()))
             || !self
                 .recovery_locator_hex
                 .eq_ignore_ascii_case(&hex::encode(secret.derive_recovery_locator()?))
@@ -220,6 +277,47 @@ Configured Operators:
     /// Opens an epoch envelope using the master recovery secret.
     pub fn open_envelope(&self, envelope: &EpochEnvelope) -> Result<VaultEpochKey, RecoveryError> {
         let secret = self.validate_and_extract_secret()?;
+        // Pin the envelope suite to the kit suite. A v2 kit must never open a
+        // v1 X25519 envelope (or the reverse): that would be a silent downgrade.
+        let expected_envelope_version = match self.version {
+            1 => 1u32,
+            2 => 2u32,
+            other => {
+                return Err(RecoveryError::InvalidKitFormat(format!(
+                    "Unsupported recovery kit version {other}"
+                )))
+            }
+        };
+        if envelope.version != expected_envelope_version {
+            return Err(RecoveryError::InvalidKitFormat(format!(
+                "Recovery kit v{} cannot open an envelope v{}",
+                self.version, envelope.version
+            )));
+        }
+        if envelope.version == 2 {
+            let (kem_secret, kem_public) = secret.derive_recovery_pq_encryption_keys()?;
+            if envelope.vault_id != hex::decode(&self.vault_id_hex)?
+                || envelope.recipient_fingerprint != kem_public.fingerprint()
+            {
+                return Err(RecoveryError::InvalidKitFormat(
+                    "Epoch envelope vault/recipient mismatch".into(),
+                ));
+            }
+            let raw_key = Zeroizing::new(open_hybrid(&kem_secret, &envelope.sealed_epoch_key)?);
+            if raw_key.len() != 32 {
+                return Err(RecoveryError::InvalidKeyLength(raw_key.len()));
+            }
+            let mut arr = Zeroizing::new([0u8; 32]);
+            arr.copy_from_slice(&raw_key);
+            return Ok(VaultEpochKey::from_bytes(*arr));
+        }
+        if envelope.version != 1 {
+            return Err(RecoveryError::InvalidKitFormat(format!(
+                "Unsupported epoch envelope version {}",
+                envelope.version
+            )));
+        }
+
         let (enc_sk, enc_pk) = secret.derive_recovery_encryption_keys()?;
 
         if envelope.vault_id != hex::decode(&self.vault_id_hex)?
@@ -328,7 +426,11 @@ Configured Operators:
         }
 
         let kit = Self {
-            version: 1,
+            version: if recovery_signing_pk_hex.len() > 64 {
+                2
+            } else {
+                1
+            },
             vault_id_hex,
             recovery_secret_hex,
             checksum,
@@ -407,7 +509,7 @@ impl ThresholdRecoveryKit {
             let checksum = hasher.finalize();
 
             results.push(Self {
-                version: 1,
+                version: kit.version,
                 vault_id_hex: kit.vault_id_hex.clone(),
                 guardian_index: share.index,
                 threshold,
@@ -429,7 +531,7 @@ impl ThresholdRecoveryKit {
     pub fn validate_and_extract_share(
         &self,
     ) -> Result<ciphervault_crypto::ShamirShare, RecoveryError> {
-        if self.version != 1
+        if !(1..=2).contains(&self.version)
             || self.threshold < 2
             || self.total_shares < self.threshold
             || self.guardian_index == 0
@@ -526,8 +628,12 @@ impl ThresholdRecoveryKit {
         let mut vault_id = [0u8; 32];
         vault_id.copy_from_slice(&vault_id_bytes);
 
-        let reconstructed =
-            OfflineRecoveryKit::create(&vault_id, &secret, kits[0].operator_endpoints.clone())?;
+        let reconstructed = OfflineRecoveryKit::create_with_version(
+            &vault_id,
+            &secret,
+            kits[0].operator_endpoints.clone(),
+            kits[0].version,
+        )?;
         if reconstructed.recovery_signing_pk_hex != kits[0].recovery_signing_pk_hex
             || reconstructed.recovery_encryption_pk_hex != kits[0].recovery_encryption_pk_hex
             || reconstructed.recovery_locator_hex != kits[0].recovery_locator_hex
@@ -645,7 +751,11 @@ Configured Operators:
         }
 
         let kit = Self {
-            version: 1,
+            version: if recovery_signing_pk_hex.len() > 64 {
+                2
+            } else {
+                1
+            },
             vault_id_hex,
             guardian_index,
             threshold,
@@ -812,7 +922,7 @@ mod tests {
         let vault_id = [0x55u8; 32];
         let secret = RecoverySecret::generate();
         let (_, enc_pk) = secret.derive_recovery_encryption_keys().unwrap();
-        let kit = OfflineRecoveryKit::create(&vault_id, &secret, vec![]).unwrap();
+        let kit = OfflineRecoveryKit::create_with_version(&vault_id, &secret, vec![], 1).unwrap();
 
         let epoch_key = VaultEpochKey::generate();
         let sealed = seal_box(&enc_pk, epoch_key.as_bytes()).unwrap();

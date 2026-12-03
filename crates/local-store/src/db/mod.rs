@@ -51,6 +51,9 @@ pub struct LocalVaultStore {
 }
 
 pub type RecoveryDescriptors = ([u8; 32], [u8; 32], [u8; 32]);
+/// Algorithm-tagged recovery public material (v1: raw 32-byte Ed25519/X25519;
+/// v2: `CVSP`/`CVKP` hybrid blobs) plus the 32-byte locator.
+pub type RecoveryDescriptorBlobs = (Vec<u8>, Vec<u8>, [u8; 32]);
 
 /// Represents a local snapshot awaiting replication across remote operators.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,6 +436,28 @@ impl LocalVaultStore {
                 "#,
             )?;
         }
+        if version < 6 {
+            // Phase 2: independent device ML-DSA seed. Older vaults keep NULL
+            // and remain legacy; a PQ vault must have this column populated.
+            let has_pq_seed = {
+                let mut stmt = self.conn.prepare("PRAGMA table_info(vault_metadata)")?;
+                let mut rows = stmt.query([])?;
+                let mut found = false;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(1)?;
+                    if name == "device_pq_seed" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_pq_seed {
+                self.conn
+                    .execute_batch("ALTER TABLE vault_metadata ADD COLUMN device_pq_seed BLOB;")?;
+            }
+            self.conn.execute_batch("PRAGMA user_version = 6;")?;
+        }
         Ok(())
     }
 
@@ -474,11 +499,59 @@ impl LocalVaultStore {
         recovery_locator: &[u8; 32],
         epoch: u64,
     ) -> Result<(), LocalStoreError> {
+        self.init_vault_pq_at_epoch(
+            vault_id,
+            genesis,
+            device_sk,
+            device_id,
+            initial_epoch_key,
+            recovery_locator,
+            epoch,
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Initializes vault metadata and returns the device hybrid signer when the
+    /// genesis record selects CV-PQ-1.
+    ///
+    /// `device_pq_seed` is the independent 32-byte ML-DSA-65 seed. Passing
+    /// `None` generates one with the OS CSPRNG. Legacy vaults ignore it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_vault_pq_at_epoch(
+        &self,
+        vault_id: &[u8; 32],
+        genesis: &GenesisRecord,
+        device_sk: &SigningKey,
+        device_id: &[u8; 32],
+        initial_epoch_key: &VaultEpochKey,
+        recovery_locator: &[u8; 32],
+        epoch: u64,
+        device_pq_seed: Option<[u8; 32]>,
+    ) -> Result<Option<ciphervault_crypto::pq::HybridSigningKey>, LocalStoreError> {
         if epoch == 0 {
             return Err(LocalStoreError::CorruptedRecord(
                 "cannot init vault at epoch 0".into(),
             ));
         }
+        let qp_signing = if genesis.version == ciphervault_format::PROTOCOL_VERSION_PQ {
+            let seed = device_pq_seed.unwrap_or_else(|| {
+                let mut seed = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut seed);
+                seed
+            });
+            let protected_seed = Zeroizing::new(crate::keyring::protect_secret(&seed)?);
+            Some((
+                protected_seed,
+                ciphervault_crypto::pq::HybridSigningKey::from_seeds(device_sk.to_bytes(), seed),
+            ))
+        } else {
+            None
+        };
+        let protected_pq_seed = qp_signing
+            .as_ref()
+            .map(|(protected, _)| protected.as_slice());
+
         let genesis_cbor = to_canonical_cbor(genesis)?;
         let device_sk_bytes = device_sk.to_bytes();
         let protected_device_sk = crate::keyring::protect_secret(&device_sk_bytes)?;
@@ -487,15 +560,17 @@ impl LocalVaultStore {
             r#"
             INSERT INTO vault_metadata (
                 id, vault_id, current_epoch, device_id, device_counter,
-                authority_generation, device_signing_key, recovery_signing_pk,
-                recovery_encryption_pk, recovery_locator, genesis_cbor
-            ) VALUES (1, ?1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7, ?8)
+                authority_generation, device_signing_key, device_pq_seed,
+                recovery_signing_pk, recovery_encryption_pk, recovery_locator,
+                genesis_cbor
+            ) VALUES (1, ?1, ?2, ?3, 0, 1, ?4, ?5, ?6, ?7, ?8, ?9)
             "#,
             params![
                 vault_id.as_slice(),
                 epoch,
                 device_id.as_slice(),
                 protected_device_sk.as_slice(),
+                protected_pq_seed,
                 genesis.recovery_signing_pk.as_slice(),
                 genesis.recovery_encryption_pk.as_slice(),
                 recovery_locator.as_slice(),
@@ -504,7 +579,11 @@ impl LocalVaultStore {
         )?;
 
         self.save_epoch_key(epoch, initial_epoch_key)?;
-        Ok(())
+        if genesis.version == ciphervault_format::PROTOCOL_VERSION_PQ {
+            self.get_device_pq_signing_key()
+        } else {
+            Ok(None)
+        }
     }
 
     /// Retrieves the current vault ID.
@@ -530,8 +609,15 @@ impl LocalVaultStore {
         }
     }
 
-    /// Retrieves recovery public descriptors (recovery_signing_pk, recovery_encryption_pk, recovery_locator).
-    pub fn get_recovery_descriptors(&self) -> Result<RecoveryDescriptors, LocalStoreError> {
+    /// Retrieves recovery public descriptors as algorithm-tagged blobs.
+    ///
+    /// v1 vaults store raw 32-byte Ed25519/X25519 keys; v2 vaults store the
+    /// fixed `CVSP` / `CVKP` hybrid encodings. Callers that only understand
+    /// v1 must use [`Self::get_recovery_descriptors`], which fails closed on
+    /// a v2 vault instead of silently zero-filling.
+    pub fn get_recovery_descriptor_blobs(
+        &self,
+    ) -> Result<RecoveryDescriptorBlobs, LocalStoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT recovery_signing_pk, recovery_encryption_pk, recovery_locator FROM vault_metadata WHERE id = 1"
         )?;
@@ -540,25 +626,113 @@ impl LocalVaultStore {
             let sig_pk_blob: Vec<u8> = row.get(0)?;
             let enc_pk_blob: Vec<u8> = row.get(1)?;
             let loc_blob: Vec<u8> = row.get(2)?;
-
-            let mut sig_pk = [0u8; 32];
-            let mut enc_pk = [0u8; 32];
-            let mut loc = [0u8; 32];
-
-            if sig_pk_blob.len() == 32 {
-                sig_pk.copy_from_slice(&sig_pk_blob);
-            }
-            if enc_pk_blob.len() == 32 {
-                enc_pk.copy_from_slice(&enc_pk_blob);
-            }
-            if loc_blob.len() == 32 {
-                loc.copy_from_slice(&loc_blob);
-            }
-
-            Ok((sig_pk, enc_pk, loc))
+            let loc: [u8; 32] = loc_blob.as_slice().try_into().map_err(|_| {
+                LocalStoreError::CorruptedRecord(format!(
+                    "Invalid recovery locator length: expected 32, got {}",
+                    loc_blob.len()
+                ))
+            })?;
+            Ok((sig_pk_blob, enc_pk_blob, loc))
         } else {
             Err(LocalStoreError::VaultNotInitialized)
         }
+    }
+
+    /// Retrieves v1 recovery public descriptors.
+    ///
+    /// Fails closed when the vault is v2: returning zero-filled arrays here
+    /// would turn a suite mismatch into a silently wrong key.
+    pub fn get_recovery_descriptors(&self) -> Result<RecoveryDescriptors, LocalStoreError> {
+        let (sig_pk_blob, enc_pk_blob, loc) = self.get_recovery_descriptor_blobs()?;
+        let sig_pk: [u8; 32] = sig_pk_blob.as_slice().try_into().map_err(|_| {
+            LocalStoreError::CorruptedRecord(
+                "v1 recovery signing key expected 32 bytes; this vault uses a PQ suite".into(),
+            )
+        })?;
+        let enc_pk: [u8; 32] = enc_pk_blob.as_slice().try_into().map_err(|_| {
+            LocalStoreError::CorruptedRecord(
+                "v1 recovery encryption key expected 32 bytes; this vault uses a PQ suite".into(),
+            )
+        })?;
+        Ok((sig_pk, enc_pk, loc))
+    }
+
+    /// Returns the cryptographic suite selected by the vault's genesis record.
+    pub fn suite(&self) -> Result<ciphervault_format::Suite, LocalStoreError> {
+        ciphervault_format::Suite::from_genesis(&self.get_genesis_record()?)
+            .map_err(|e| LocalStoreError::CorruptedRecord(e.to_string()))
+    }
+
+    /// Whether the vault's genesis record selects the CV-PQ-1 suite.
+    pub fn is_pq_vault(&self) -> Result<bool, LocalStoreError> {
+        Ok(self.suite()?.is_pq())
+    }
+
+    /// Public capture authority blob for the local device signing key:
+    /// `CVSP` hybrid on a PQ vault, raw Ed25519 on a legacy vault.
+    pub fn device_capture_public_key(&self) -> Result<Vec<u8>, LocalStoreError> {
+        if self.is_pq_vault()? {
+            let signer = self.get_device_pq_signing_key()?.ok_or_else(|| {
+                LocalStoreError::CorruptedRecord(
+                    "PQ vault is missing its device ML-DSA seed".into(),
+                )
+            })?;
+            Ok(signer.to_verifying_bytes())
+        } else {
+            let (_, device_sk, _, _) = self.get_device_state()?;
+            Ok(device_sk.verifying_key().to_bytes().to_vec())
+        }
+    }
+
+    /// Loads the device hybrid signer for a PQ vault.
+    ///
+    /// Returns `None` for a legacy vault. A PQ vault with a missing or
+    /// malformed seed fails closed rather than falling back to Ed25519.
+    pub fn get_device_pq_signing_key(
+        &self,
+    ) -> Result<Option<ciphervault_crypto::pq::HybridSigningKey>, LocalStoreError> {
+        let (_, device_sk, _, _) = self.get_device_state()?;
+        let protected: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT device_pq_seed FROM vault_metadata WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(protected) = protected.filter(|bytes| !bytes.is_empty()) else {
+            if !self.is_pq_vault()? {
+                return Ok(None);
+            }
+            // Phase-1 vaults committed to a device ML-DSA key derived from the
+            // Ed25519 secret but did not persist its seed. Backfill that seed so
+            // the vault keeps signing with the certificate it already has.
+            let seed = Zeroizing::new(ciphervault_crypto::pq::derive_device_ml_dsa_seed(
+                &device_sk.to_bytes(),
+            ));
+            let protected = crate::keyring::protect_secret(seed.as_ref())?;
+            self.conn.execute(
+                "UPDATE vault_metadata SET device_pq_seed = ?1 WHERE id = 1",
+                params![protected],
+            )?;
+            return Ok(Some(ciphervault_crypto::pq::HybridSigningKey::from_seeds(
+                device_sk.to_bytes(),
+                *seed,
+            )));
+        };
+        let seed_bytes = Zeroizing::new(crate::keyring::unprotect_secret(&protected)?);
+        if seed_bytes.len() != 32 {
+            return Err(LocalStoreError::KeyProtectionError(
+                "Decrypted device ML-DSA seed has invalid length".into(),
+            ));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(&seed_bytes);
+        Ok(Some(ciphervault_crypto::pq::HybridSigningKey::from_seeds(
+            device_sk.to_bytes(),
+            *seed,
+        )))
     }
 
     /// Retrieves the vault's GenesisRecord from vault_metadata.
@@ -735,6 +909,23 @@ impl LocalVaultStore {
         Ok(file_id)
     }
 
+    /// Imports a tracked path with a caller-supplied file ID.
+    ///
+    /// Used by the PQ re-root migration to preserve stable file identities when
+    /// rebuilding a vault database. Normal tracking must use [`Self::track_file`].
+    pub fn import_tracked_file(
+        &self,
+        rel_path: &str,
+        file_id: &[u8; 32],
+    ) -> Result<(), LocalStoreError> {
+        let normalized = rel_path.replace('\\', "/");
+        self.conn.execute(
+            "INSERT OR REPLACE INTO tracked_files (relative_path, file_id) VALUES (?1, ?2)",
+            params![normalized, file_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
     /// Returns list of all tracked files: (relative_path, file_id).
     pub fn list_tracked_files(&self) -> Result<Vec<(PathBuf, [u8; 32])>, LocalStoreError> {
         let mut stmt = self.conn.prepare(
@@ -861,19 +1052,24 @@ impl LocalVaultStore {
     }
 
     /// Select the latest root-certified generation for a signing key.
+    ///
+    /// `public_key` is the algorithm-tagged device signing key from the
+    /// certificate (32 raw bytes for v1, a `CVSP` hybrid blob for v2).
     pub fn latest_capture_authority_for_key(
         &self,
-        public_key: &[u8; 32],
+        public_key: &[u8],
     ) -> anyhow::Result<DeviceCertificate> {
         use anyhow::Context;
         let vault_id = self.get_vault_id()?;
-        let (root, _, _) = self.get_recovery_descriptors()?;
+        let (root, _, _) = self.get_recovery_descriptor_blobs()?;
+        let suite = self.suite()?;
         let generation = self
             .list_device_certificates()?
             .iter()
             .filter(|certificate| {
-                certificate.vault_id == vault_id
-                    && certificate.device_signing_pk == public_key
+                suite.accepts_certificate(certificate.version)
+                    && certificate.vault_id == vault_id
+                    && certificate.device_signing_pk.as_slice() == public_key
                     && certificate.permissions & 1 != 0
                     && certificate.verify(&root).is_ok()
             })
@@ -885,18 +1081,19 @@ impl LocalVaultStore {
 
     pub fn validate_capture_authority_for_key(
         &self,
-        public_key: &[u8; 32],
+        public_key: &[u8],
         authority_generation: u64,
     ) -> anyhow::Result<DeviceCertificate> {
         use anyhow::Context;
         let vault = self.get_vault_id()?;
-        let (recovery_root, _, _) = self.get_recovery_descriptors()?;
+        let (recovery_root, _, _) = self.get_recovery_descriptor_blobs()?;
+        let suite = self.suite()?;
         self.list_device_certificates()?
             .into_iter()
             .find(|certificate| {
-                certificate.version == ciphervault_format::PROTOCOL_VERSION
+                suite.accepts_certificate(certificate.version)
                     && certificate.vault_id == vault
-                    && certificate.device_signing_pk == *public_key
+                    && certificate.device_signing_pk.as_slice() == public_key
                     && certificate.authority_generation == authority_generation
                     && certificate.permissions & 1 != 0
                     && certificate.verify(&recovery_root).is_ok()
@@ -910,13 +1107,31 @@ impl LocalVaultStore {
         record: &SnapshotRecord,
     ) -> anyhow::Result<ciphervault_format::RecoverySet> {
         let (_, device_sk, _, _) = self.get_device_state()?;
-        self.prepare_recovery_set_signed(record, device_sk.verifying_key().as_bytes(), |envelope| {
-            envelope.sign(&device_sk)
-        })
+        if self.is_pq_vault()? {
+            let device_hybrid = self
+                .get_device_pq_signing_key()?
+                .ok_or_else(|| anyhow::anyhow!("PQ vault is missing its device ML-DSA seed"))?;
+            let certificate_pk = device_hybrid.to_verifying_bytes();
+            let record_pk = device_hybrid.ed25519().verifying_key().as_bytes().to_vec();
+            self.prepare_recovery_set_signed(record, &record_pk, &certificate_pk, |envelope| {
+                envelope.sign_pq(&device_hybrid)
+            })
+        } else {
+            let public_key = device_sk.verifying_key();
+            self.prepare_recovery_set_signed(
+                record,
+                public_key.as_bytes(),
+                public_key.as_bytes(),
+                |envelope| envelope.sign(&device_sk),
+            )
+        }
     }
 
     /// Build an inventory using the hardware authority that signed the snapshot.
     /// Existing inventories are immutable: retries return their exact original bytes.
+    ///
+    /// PIV tokens cannot produce the ML-DSA half of a hybrid signature, so a
+    /// PQ vault fails closed here instead of silently creating a v1 envelope.
     pub fn prepare_recovery_set_with_hsm(
         &self,
         record: &SnapshotRecord,
@@ -924,12 +1139,17 @@ impl LocalVaultStore {
         slot: ciphervault_crypto::HsmSlot,
     ) -> anyhow::Result<ciphervault_format::RecoverySet> {
         use anyhow::Context;
+        if self.is_pq_vault()? {
+            anyhow::bail!(
+                "hardware token signing cannot produce a CV-PQ-1 envelope; initialize a software-key vault for PQ"
+            );
+        }
         let public_key: [u8; 32] = hsm
             .get_public_key(slot)?
             .as_slice()
             .try_into()
             .context("Hardware signing key must be a 32-byte Ed25519 key")?;
-        self.prepare_recovery_set_signed(record, &public_key, |envelope| {
+        self.prepare_recovery_set_signed(record, &public_key, &public_key, |envelope| {
             envelope.sign_with_hsm(hsm, slot)
         })
     }
@@ -937,7 +1157,8 @@ impl LocalVaultStore {
     fn prepare_recovery_set_signed(
         &self,
         record: &SnapshotRecord,
-        public_key: &[u8; 32],
+        record_public_key: &[u8],
+        certificate_public_key: &[u8],
         sign_envelope: impl FnOnce(
             &mut ciphervault_format::EpochEnvelope,
         ) -> Result<(), ciphervault_format::FormatError>,
@@ -945,7 +1166,6 @@ impl LocalVaultStore {
         use ciphervault_format::{
             compute_digest, EpochEnvelope, RecoveryClosure, RecoverySet, SnapshotManifest,
         };
-        use x25519_dalek::PublicKey as X25519PublicKey;
 
         let record_cid = record.compute_record_cid()?;
         let existing: Option<Vec<u8>> = self
@@ -967,16 +1187,24 @@ impl LocalVaultStore {
             return Ok(set);
         }
         anyhow::ensure!(
-            record.version == ciphervault_format::PROTOCOL_VERSION
+            self.suite()?.accepts_snapshot(record.version)
                 && record.vault_id == self.get_vault_id()?,
-            "Snapshot version/vault mismatch"
+            "Snapshot version/vault suite mismatch"
         );
-        record.verify(public_key)?;
-        let (_, encryption_pk_bytes, locator) = self.get_recovery_descriptors()?;
-        let encryption_pk = X25519PublicKey::from(encryption_pk_bytes);
+        let suite = self.suite()?;
+        let record_key = if suite.is_pq() {
+            certificate_public_key
+        } else {
+            record_public_key
+        };
+        record.verify(record_key)?;
+        let (_, encryption_pk_bytes, locator) = self.get_recovery_descriptor_blobs()?;
+        let pq_vault = suite.is_pq();
 
-        let cert =
-            self.validate_capture_authority_for_key(public_key, record.authority_generation)?;
+        let cert = self.validate_capture_authority_for_key(
+            certificate_public_key,
+            record.authority_generation,
+        )?;
         let epoch_key = self.get_epoch_key(record.epoch)?;
         let (_, encrypted_manifest) = self.get_snapshot(&record.compute_record_cid()?)?;
         let key = Zeroizing::new(epoch_key.derive_manifest_key(record.epoch)?);
@@ -999,18 +1227,39 @@ impl LocalVaultStore {
                 && manifest.snapshot_id == record.snapshot_id,
             "Snapshot manifest binding mismatch"
         );
+        let (envelope_version, recipient_fingerprint, sealed_epoch_key) = if pq_vault {
+            use ciphervault_crypto::pq::{seal_hybrid, HybridKemPublicKey};
+            let recipient = HybridKemPublicKey::from_bytes(&encryption_pk_bytes)?;
+            (
+                ciphervault_format::PROTOCOL_VERSION_PQ,
+                recipient.fingerprint().to_vec(),
+                seal_hybrid(&recipient, epoch_key.as_bytes())?,
+            )
+        } else {
+            use x25519_dalek::PublicKey as X25519PublicKey;
+            let encryption_pk: [u8; 32] = encryption_pk_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("v1 recovery encryption key must be 32 bytes"))?;
+            let recipient = X25519PublicKey::from(encryption_pk);
+            (
+                ciphervault_format::PROTOCOL_VERSION,
+                recipient.as_bytes().to_vec(),
+                ciphervault_crypto::seal_box(&recipient, epoch_key.as_bytes())?,
+            )
+        };
         let mut envelope = EpochEnvelope {
-            version: ciphervault_format::PROTOCOL_VERSION,
+            version: envelope_version,
             vault_id: record.vault_id.clone(),
             epoch: record.epoch,
-            recipient_fingerprint: encryption_pk.as_bytes().to_vec(),
-            sealed_epoch_key: ciphervault_crypto::seal_box(&encryption_pk, epoch_key.as_bytes())?,
+            recipient_fingerprint,
+            sealed_epoch_key,
             created_at_utc: record.advisory_timestamp_utc,
             signer_device_id: record.device_id.clone(),
             signature: Vec::new(),
         };
         sign_envelope(&mut envelope)?;
-        envelope.verify(public_key)?;
+        envelope.verify(certificate_public_key)?;
         let genesis = self.get_genesis_record()?;
         let records = vec![
             to_canonical_cbor(&genesis)?,

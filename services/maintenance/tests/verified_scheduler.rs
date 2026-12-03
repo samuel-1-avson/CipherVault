@@ -93,7 +93,7 @@ fn inventory_fixture() -> (MaintenanceInventory, Vec<Vec<u8>>) {
             },
             head: to_canonical_cbor(&head).unwrap(),
             vault_id: vault,
-            recovery_signing_pk: root_key.verifying_key().to_bytes(),
+            recovery_signing_pk: root_key.verifying_key().to_bytes().to_vec(),
             operator_keys: HashMap::new(),
             required_replicas: 1,
             leases: vec![],

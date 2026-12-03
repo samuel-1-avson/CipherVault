@@ -108,24 +108,32 @@ pub(crate) fn verify_local_snapshot_record(
     genesis
         .verify()
         .context("Invalid vault genesis signature")?;
+    let suite = ciphervault_format::Suite::from_genesis(&genesis)?;
     let vault_id = store.get_vault_id()?;
     anyhow::ensure!(
         genesis.vault_id == vault_id
             && record.vault_id == vault_id
-            && record.version == ciphervault_format::PROTOCOL_VERSION,
-        "Snapshot does not belong to the trusted vault"
+            && suite.accepts_snapshot(record.version),
+        "Snapshot does not belong to the trusted vault suite"
     );
-    let root: [u8; 32] = genesis.recovery_signing_pk.as_slice().try_into()?;
+    let root = genesis.recovery_signing_pk.clone();
     let authorized = store.list_device_certificates()?.iter().any(|certificate| {
-        let Ok(key) = <[u8; 32]>::try_from(certificate.device_signing_pk.as_slice()) else {
+        if !suite.accepts_certificate(certificate.version)
+            || certificate.vault_id != vault_id
+            || certificate.permissions & 1 == 0
+            || certificate.authority_generation != record.authority_generation
+            || certificate.verify(&root).is_err()
+        {
             return false;
+        }
+        let key = if suite.is_pq() {
+            Some(certificate.device_signing_pk.clone())
+        } else {
+            ciphervault_crypto::pq::verification_ed25519_half(&certificate.device_signing_pk)
+                .ok()
+                .map(|key| key.to_vec())
         };
-        certificate.version == ciphervault_format::PROTOCOL_VERSION
-            && certificate.vault_id == vault_id
-            && certificate.permissions & 1 != 0
-            && certificate.authority_generation == record.authority_generation
-            && certificate.verify(&root).is_ok()
-            && record.verify(&key).is_ok()
+        key.is_some_and(|key| record.verify(&key).is_ok())
     });
     anyhow::ensure!(
         authorized,

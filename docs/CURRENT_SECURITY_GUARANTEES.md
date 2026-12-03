@@ -1,6 +1,46 @@
 # Current security and operational guarantees
 
-Updated 18 November 2026 (v1.0.35). Sections added or revised since v1.0.31 cover chunk v2 as the default writer, agent-safety surfaces, non-Windows key custody and HeadRecord v2. This describes the working implementation, not independent cryptographic certification or a claim that unpromoted changes run in production. Run current checks and review their actual results before release.
+Updated 3 December 2026 (v1.0.38 + CV-PQ-1 Phases 1-3). Sections added or revised since v1.0.31 cover chunk v2 as the default writer, agent-safety surfaces, non-Windows key custody, HeadRecord v2 and the post-quantum hybrid suite. This describes the working implementation, not independent cryptographic certification or a claim that unpromoted changes run in production. Run current checks and review their actual results before release.
+
+## Post-quantum suite CV-PQ-1 (Phases 1-3)
+
+New software-key vaults select the hybrid suite described in
+[POST_QUANTUM_CRYPTOGRAPHY_AUDIT_AND_MIGRATION.md](POST_QUANTUM_CRYPTOGRAPHY_AUDIT_AND_MIGRATION.md)
+and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
+
+- **Recovery key establishment** is X25519 + ML-KEM-768 (`ml-kem 0.3.4`),
+  combined with HKDF-SHA256 over a transcript that binds both public keys and
+  the ML-KEM ciphertext. The epoch-key envelope is version 2 and its recipient
+  fingerprint is a 32-byte hash of both public keys.
+- **Root and device-certificate signatures** are Ed25519 + ML-DSA-65
+  (`ml-dsa 0.1.2`). Both halves must verify; there is no either-succeeds mode.
+- The recovery ML-DSA-65 and ML-KEM-768 seeds are deterministic,
+  domain-separated children of the existing 32-byte recovery value R. Shamir
+  shares and the v1 `CV_RSIGN` / `CV_RENCR` derivations are unchanged.
+- Recovery kits are version 2. Version 1 kits remain readable, and legacy
+  vaults continue to create and verify v1 records. A vault is PQ only if its
+  genesis record is version 2; it never silently downgrades.
+- **Snapshot and head signatures** are Ed25519 + ML-DSA-65 on every new capture
+  from a PQ vault: snapshot records are v2 and head records are v3. Each PQ
+  vault stores an independent 32-byte ML-DSA seed encrypted under the same local
+  key protection as the Ed25519 device key (schema v6); a missing seed fails
+  closed, except that Phase-1 vaults are backfilled with the derived seed their
+  existing certificate already commits to.
+- Historical v1 snapshots and v2 heads remain Ed25519-signed and keep verifying
+  under their original rules. `ciphervault migrate pq --kit <file>` re-roots a
+  legacy vault and re-encrypts every **locally retained** snapshot under fresh
+  epochs; it writes a v2 kit next to the v1 kit for recovery. It does not delete
+  operator-held X25519 envelopes for the old snapshots; those remain exposed
+  until an operator-side expiry proves they were dropped everywhere (Phase 3b).
+- Phase 1 protects envelopes created after the upgrade. X25519 envelopes
+  already recorded by operators for older snapshots remain harvest-now-
+  decrypt-later exposed; only re-encrypting that content under fresh epochs
+  (Phase 3) removes that exposure.
+- PIV hardware tokens cannot produce ML-DSA, so `init --hardware-token` keeps
+  the legacy v1 suite and prints a warning. Hybrid recovery-set creation fails
+  closed for a PQ vault on the hardware path.
+- The RustCrypto PQ crates are **not independently audited**. This is a
+  migration, not a certification claim.
 
 ## What changed in v1.0.31
 

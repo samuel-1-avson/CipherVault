@@ -20,6 +20,7 @@ pub(crate) mod inspect;
 pub(crate) mod mcp;
 pub(crate) mod migrate;
 pub(crate) mod node;
+pub(crate) mod pq_migrate;
 pub(crate) mod project;
 pub(crate) mod push;
 pub(crate) mod recover;

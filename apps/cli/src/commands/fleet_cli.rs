@@ -60,7 +60,7 @@ pub(super) async fn export_maintenance_inventory(
         .context("Capture a snapshot before exporting inventory")?;
     let cid: [u8; 32] = head.snapshot_id.as_slice().try_into()?;
     let set = store.get_recovery_set(&cid)?;
-    let (recovery_signing_pk, _, _) = store.get_recovery_descriptors()?;
+    let (recovery_signing_pk, _, _) = store.get_recovery_descriptor_blobs()?;
     let mut pins = crate::util::configured_operator_pins()?;
     for entry in &supplied_pins {
         let (endpoint, key) = entry

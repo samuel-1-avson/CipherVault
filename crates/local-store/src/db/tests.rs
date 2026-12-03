@@ -9,7 +9,7 @@ fn test_scoped_schema_v5_on_fresh_open() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let fks_on: bool = store
         .conn
         .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
@@ -50,7 +50,7 @@ fn test_v4_to_v5_migration_recreates_scoped_tables() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     for table in [
         "scoped_context",
         "scoped_secret_cache",
@@ -1249,7 +1249,7 @@ fn epoch_key_migration_backfills_unknown_stamps() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let infos = store.list_epoch_keys().unwrap();
     assert_eq!(infos.len(), 1);
     assert_eq!(infos[0].created_at_utc, 0);
@@ -1275,7 +1275,7 @@ fn test_open_read_only_never_writes() {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert!(store
             .conn
             .execute("CREATE TABLE probe_readonly(x)", [])
@@ -1284,4 +1284,145 @@ fn test_open_read_only_never_writes() {
     let after = std::fs::read(&path).unwrap();
     assert_eq!(before, after);
     std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn pq_vault_prepare_recovery_set_creates_hybrid_envelope() {
+    use ciphervault_crypto::pq::open_hybrid;
+    use ciphervault_format::{
+        compute_digest, EpochEnvelope, HeadRecord, SnapshotManifest, HEAD_RECORD_VERSION_PQ,
+        PROTOCOL_VERSION_PQ,
+    };
+
+    let store = LocalVaultStore::open(":memory:").unwrap();
+    let root_material = RecoverySecret::generate();
+    let recovery_signing = root_material.derive_recovery_pq_signing_key().unwrap();
+    let (_, recovery_encryption) = root_material.derive_recovery_pq_encryption_keys().unwrap();
+    let vault = [61u8; 32];
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault.to_vec(),
+        recovery_signing_pk: recovery_signing.to_verifying_bytes(),
+        recovery_encryption_pk: recovery_encryption.to_bytes(),
+        policy_digest: vec![0; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![0; 32],
+        signature: vec![],
+    };
+    genesis.sign_pq(&recovery_signing).unwrap();
+
+    let device_sk = generate_signing_key();
+    let epoch_material = VaultEpochKey::generate();
+    let device_pq = store
+        .init_vault_pq_at_epoch(
+            &vault,
+            &genesis,
+            &device_sk,
+            &[62; 32],
+            &epoch_material,
+            &root_material.derive_recovery_locator().unwrap(),
+            1,
+            None,
+        )
+        .unwrap()
+        .expect("a PQ vault must return its hybrid device signer");
+
+    let mut certificate = DeviceCertificate {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault.to_vec(),
+        certificate_id: vec![63; 32],
+        device_signing_pk: device_pq.to_verifying_bytes(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1,
+        signature: vec![],
+    };
+    certificate.sign_pq(&recovery_signing).unwrap();
+    store.save_device_certificate(&certificate).unwrap();
+    assert_eq!(
+        store.device_capture_public_key().unwrap(),
+        certificate.device_signing_pk,
+        "the stored device seed must drive the certified capture key"
+    );
+    assert_eq!(
+        store
+            .get_device_pq_signing_key()
+            .unwrap()
+            .expect("stored PQ seed must load")
+            .to_verifying_bytes(),
+        certificate.device_signing_pk
+    );
+
+    let manifest = SnapshotManifest {
+        version: PROTOCOL_VERSION,
+        vault_id: vault.to_vec(),
+        epoch: 1,
+        snapshot_id: vec![64; 32],
+        files: vec![],
+    };
+    let aad = [
+        b"CipherVault-Manifest:".as_slice(),
+        vault.as_slice(),
+        &1u64.to_le_bytes(),
+    ]
+    .concat();
+    let encrypted = ciphervault_crypto::encrypt_chunk(
+        &epoch_material.derive_manifest_key(1).unwrap(),
+        &to_canonical_cbor(&manifest).unwrap(),
+        &aad,
+    )
+    .unwrap();
+    let mut record = SnapshotRecord {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault.to_vec(),
+        snapshot_id: manifest.snapshot_id.clone(),
+        parent_snapshot_ids: vec![],
+        device_id: vec![62; 32],
+        device_counter: 1,
+        authority_generation: 1,
+        epoch: 1,
+        encrypted_manifest_cid: compute_digest(&encrypted).to_vec(),
+        encrypted_manifest_len: encrypted.len() as u64,
+        advisory_timestamp_utc: 1,
+        signature: vec![],
+    };
+    record.sign_pq(&device_pq).unwrap();
+    store.save_snapshot(&record, &encrypted, &[]).unwrap();
+
+    let set = store.prepare_recovery_set(&record).unwrap();
+    let envelope = set
+        .records
+        .iter()
+        .filter_map(|bytes| from_canonical_cbor::<EpochEnvelope>(bytes).ok())
+        .next()
+        .expect("recovery set must contain an epoch envelope");
+    assert_eq!(envelope.version, PROTOCOL_VERSION_PQ);
+    assert_eq!(
+        envelope.recipient_fingerprint,
+        recovery_encryption.fingerprint().to_vec()
+    );
+    assert!(envelope.verify(&certificate.device_signing_pk).is_ok());
+
+    let (kem_holder, _) = root_material.derive_recovery_pq_encryption_keys().unwrap();
+    assert_eq!(
+        open_hybrid(&kem_holder, &envelope.sealed_epoch_key).unwrap(),
+        epoch_material.as_bytes()
+    );
+
+    let mut head = HeadRecord {
+        version: HEAD_RECORD_VERSION_PQ,
+        vault_id: vault.to_vec(),
+        snapshot_id: record.compute_record_cid().unwrap().to_vec(),
+        parent_snapshot_ids: vec![],
+        closure_digest: set.closure.compute_base_closure_digest().unwrap().to_vec(),
+        device_id: vec![62; 32],
+        device_counter: 1,
+        authority_generation: Some(1),
+        signature: vec![],
+    };
+    head.sign_pq(&device_pq).unwrap();
+    store.set_head(&head).unwrap();
+    let stored = store.get_active_head().unwrap().expect("head stored");
+    assert_eq!(stored.version, HEAD_RECORD_VERSION_PQ);
+    assert!(stored.verify(&certificate.device_signing_pk).is_ok());
 }

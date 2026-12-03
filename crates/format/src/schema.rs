@@ -2,15 +2,131 @@ use serde::{Deserialize, Serialize};
 
 use crate::canonical::{compute_digest, to_canonical_cbor};
 use crate::error::FormatError;
+use ciphervault_crypto::pq::{
+    HybridSigningKey, HybridVerificationKey, SIG_PUBLIC_KEY_LEN, SIG_PUBLIC_KEY_MAGIC,
+};
 use ciphervault_crypto::signatures::{sign_with_domain, verify_with_domain};
 use ciphervault_crypto::{HardwareSecurityModule, HsmSlot};
 use ed25519_dalek::SigningKey;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// PQ suite version for genesis, device certificates and epoch envelopes.
+/// Snapshot/Head record PQ signing is staged separately; see ADR-015.
+pub const PROTOCOL_VERSION_PQ: u32 = 2;
 /// Independently versioned chunk-wire encryption/addressing protocol.
 pub const CHUNK_WIRE_VERSION_V2: u32 = 2;
 /// Head record version encoding explicit `authority_generation`.
 pub const HEAD_RECORD_VERSION_V2: u32 = 2;
+/// PQ-signed head record version (hybrid device signature).
+pub const HEAD_RECORD_VERSION_PQ: u32 = 3;
+
+/// Whether a record version belongs to the supported v1 or CV-PQ-1 suite.
+pub fn protocol_version_supported(version: u32) -> bool {
+    version == PROTOCOL_VERSION || version == PROTOCOL_VERSION_PQ
+}
+
+/// Cryptographic suite selected by the vault's genesis record.
+///
+/// A vault is `Pq1` iff its genesis record is version 2. The suite is inferred
+/// from the encoded signing key (32 raw Ed25519 bytes vs a `CVSP` hybrid blob),
+/// never from the record version alone: a record cannot choose its own suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suite {
+    /// Legacy Ed25519 / X25519 records (genesis v1).
+    Legacy,
+    /// CV-PQ-1 hybrid Ed25519+ML-DSA-65 / X25519+ML-KEM-768 (genesis v2).
+    Pq1,
+}
+
+impl Suite {
+    pub fn from_genesis(genesis: &GenesisRecord) -> Result<Self, FormatError> {
+        match genesis.version {
+            PROTOCOL_VERSION => Ok(Self::Legacy),
+            PROTOCOL_VERSION_PQ => Ok(Self::Pq1),
+            other => Err(FormatError::MalformedRecord(format!(
+                "Unsupported genesis version {other}"
+            ))),
+        }
+    }
+
+    /// Infers the suite from an encoded recovery or device signing key.
+    ///
+    /// Legacy keys are exactly 32 raw Ed25519 bytes; CV-PQ-1 keys are the
+    /// fixed `CVSP` hybrid encoding. Anything else fails closed.
+    pub fn from_recovery_key(encoded: &[u8]) -> Result<Self, FormatError> {
+        if encoded.len() == 32 {
+            return Ok(Self::Legacy);
+        }
+        if encoded.len() == SIG_PUBLIC_KEY_LEN && encoded.starts_with(SIG_PUBLIC_KEY_MAGIC) {
+            return Ok(Self::Pq1);
+        }
+        Err(FormatError::MalformedRecord(
+            "signing key is neither 32 raw bytes nor a CVSP hybrid blob".into(),
+        ))
+    }
+
+    pub fn is_pq(self) -> bool {
+        matches!(self, Self::Pq1)
+    }
+
+    /// Version used by genesis, certificate, envelope and snapshot records.
+    pub fn record_version(self) -> u32 {
+        match self {
+            Self::Legacy => PROTOCOL_VERSION,
+            Self::Pq1 => PROTOCOL_VERSION_PQ,
+        }
+    }
+
+    pub fn accepts_genesis(self, version: u32) -> bool {
+        version == self.record_version()
+    }
+
+    pub fn accepts_certificate(self, version: u32) -> bool {
+        version == self.record_version()
+    }
+
+    pub fn accepts_snapshot(self, version: u32) -> bool {
+        version == self.record_version()
+    }
+
+    pub fn accepts_envelope(self, version: u32) -> bool {
+        version == self.record_version()
+    }
+
+    /// Head records are independently versioned: a legacy vault uses v1 or v2,
+    /// a CV-PQ-1 vault uses v3.
+    pub fn accepts_head(self, version: u32) -> bool {
+        match self {
+            Self::Legacy => matches!(version, PROTOCOL_VERSION | HEAD_RECORD_VERSION_V2),
+            Self::Pq1 => version == HEAD_RECORD_VERSION_PQ,
+        }
+    }
+}
+
+fn verify_record_signature(
+    suite: Suite,
+    authority_key: &[u8],
+    context: &[u8],
+    unsigned: &[u8],
+    signature: &[u8],
+) -> Result<(), FormatError> {
+    match suite {
+        Suite::Pq1 => {
+            let key = HybridVerificationKey::from_bytes(authority_key)?;
+            key.verify(context, unsigned, signature)
+                .map_err(FormatError::CryptoError)
+        }
+        Suite::Legacy => {
+            let authority: [u8; 32] = authority_key.try_into().map_err(|_| {
+                FormatError::MalformedRecord("v1 authority key must be 32 bytes".into())
+            })?;
+            let sig: [u8; 64] = signature.try_into().map_err(|_| {
+                FormatError::MalformedRecord("v1 signature must be 64 bytes".into())
+            })?;
+            verify_with_domain(&authority, context, unsigned, &sig).map_err(FormatError::CryptoError)
+        }
+    }
+}
 
 /// Genesis record establishing a new vault.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -39,25 +155,45 @@ impl GenesisRecord {
     }
 
     pub fn sign(&mut self, recovery_sk: &SigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper cannot produce a PQ genesis record".into(),
+            ));
+        }
         let unsigned = self.unsigned_bytes()?;
         let sig = sign_with_domain(recovery_sk, b"genesis_record", &unsigned);
         self.signature = sig.to_vec();
         Ok(())
     }
 
-    pub fn verify(&self) -> Result<(), FormatError> {
-        if self.recovery_signing_pk.len() != 32 || self.signature.len() != 64 {
+    /// Signs a v2 genesis record with the hybrid recovery authority.
+    pub fn sign_pq(&mut self, recovery_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
             return Err(FormatError::MalformedRecord(
-                "Invalid key or signature length in genesis".into(),
+                "hybrid signing helper requires genesis v2".into(),
             ));
         }
         let unsigned = self.unsigned_bytes()?;
-        let mut pk = [0u8; 32];
-        let mut sig = [0u8; 64];
-        pk.copy_from_slice(&self.recovery_signing_pk);
-        sig.copy_from_slice(&self.signature);
-        verify_with_domain(&pk, b"genesis_record", &unsigned, &sig)
-            .map_err(FormatError::CryptoError)
+        self.signature = recovery_key.sign(b"genesis_record", &unsigned)?;
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<(), FormatError> {
+        let suite = Suite::from_recovery_key(&self.recovery_signing_pk)?;
+        if !suite.accepts_genesis(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "genesis version {} does not match the {suite:?} suite",
+                self.version
+            )));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        verify_record_signature(
+            suite,
+            &self.recovery_signing_pk,
+            b"genesis_record",
+            &unsigned,
+            &self.signature,
+        )
     }
 }
 
@@ -86,23 +222,45 @@ impl DeviceCertificate {
     }
 
     pub fn sign(&mut self, recovery_sk: &SigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper cannot produce a PQ device certificate".into(),
+            ));
+        }
         let unsigned = self.unsigned_bytes()?;
         let sig = sign_with_domain(recovery_sk, b"device_certificate", &unsigned);
         self.signature = sig.to_vec();
         Ok(())
     }
 
-    pub fn verify(&self, recovery_pk_bytes: &[u8; 32]) -> Result<(), FormatError> {
-        if self.signature.len() != 64 {
+    /// Signs a v2 device certificate with the hybrid recovery authority.
+    pub fn sign_pq(&mut self, recovery_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
             return Err(FormatError::MalformedRecord(
-                "Invalid signature length in device cert".into(),
+                "hybrid signing helper requires a v2 device certificate".into(),
             ));
         }
         let unsigned = self.unsigned_bytes()?;
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&self.signature);
-        verify_with_domain(recovery_pk_bytes, b"device_certificate", &unsigned, &sig)
-            .map_err(FormatError::CryptoError)
+        self.signature = recovery_key.sign(b"device_certificate", &unsigned)?;
+        Ok(())
+    }
+
+    pub fn verify(&self, recovery_pk_bytes: &[u8]) -> Result<(), FormatError> {
+        let suite = Suite::from_recovery_key(recovery_pk_bytes)?;
+        if !suite.accepts_certificate(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "device certificate version {} does not match the {suite:?} suite",
+                self.version
+            )));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        verify_record_signature(
+            suite,
+            recovery_pk_bytes,
+            b"device_certificate",
+            &unsigned,
+            &self.signature,
+        )
     }
 }
 
@@ -132,9 +290,26 @@ impl EpochEnvelope {
     }
 
     pub fn sign(&mut self, device_sk: &SigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper cannot produce a PQ epoch envelope".into(),
+            ));
+        }
         let unsigned = self.unsigned_bytes()?;
         let sig = sign_with_domain(device_sk, b"epoch_envelope", &unsigned);
         self.signature = sig.to_vec();
+        Ok(())
+    }
+
+    /// Signs a v2 epoch envelope with the hybrid device authority.
+    pub fn sign_pq(&mut self, device_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper requires an envelope v2".into(),
+            ));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = device_key.sign(b"epoch_envelope", &unsigned)?;
         Ok(())
     }
 
@@ -143,6 +318,11 @@ impl EpochEnvelope {
         hsm: &dyn HardwareSecurityModule,
         slot: HsmSlot,
     ) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "hardware signing produces v1 envelopes only".into(),
+            ));
+        }
         self.signature = hsm
             .sign_message(slot, b"epoch_envelope", &self.unsigned_bytes()?)
             .map_err(FormatError::CryptoError)?
@@ -150,17 +330,22 @@ impl EpochEnvelope {
         Ok(())
     }
 
-    pub fn verify(&self, device_pk_bytes: &[u8; 32]) -> Result<(), FormatError> {
-        if self.signature.len() != 64 {
-            return Err(FormatError::MalformedRecord(
-                "Invalid signature length in epoch envelope".into(),
-            ));
+    pub fn verify(&self, device_pk_bytes: &[u8]) -> Result<(), FormatError> {
+        let suite = Suite::from_recovery_key(device_pk_bytes)?;
+        if !suite.accepts_envelope(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "epoch envelope version {} does not match the {suite:?} suite",
+                self.version
+            )));
         }
         let unsigned = self.unsigned_bytes()?;
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&self.signature);
-        verify_with_domain(device_pk_bytes, b"epoch_envelope", &unsigned, &sig)
-            .map_err(FormatError::CryptoError)
+        verify_record_signature(
+            suite,
+            device_pk_bytes,
+            b"epoch_envelope",
+            &unsigned,
+            &self.signature,
+        )
     }
 }
 
@@ -295,9 +480,26 @@ impl SnapshotRecord {
     }
 
     pub fn sign(&mut self, device_sk: &SigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper cannot produce a PQ snapshot record".into(),
+            ));
+        }
         let unsigned = self.unsigned_bytes()?;
         let sig = sign_with_domain(device_sk, b"snapshot_record", &unsigned);
         self.signature = sig.to_vec();
+        Ok(())
+    }
+
+    /// Signs a v2 snapshot record with the hybrid device authority.
+    pub fn sign_pq(&mut self, device_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper requires a v2 snapshot record".into(),
+            ));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = device_key.sign(b"snapshot_record", &unsigned)?;
         Ok(())
     }
 
@@ -306,6 +508,11 @@ impl SnapshotRecord {
         hsm: &dyn HardwareSecurityModule,
         slot: HsmSlot,
     ) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "hardware signing produces v1 snapshot records only".into(),
+            ));
+        }
         let unsigned = self.unsigned_bytes()?;
         let sig = hsm
             .sign_message(slot, b"snapshot_record", &unsigned)
@@ -314,17 +521,22 @@ impl SnapshotRecord {
         Ok(())
     }
 
-    pub fn verify(&self, device_pk_bytes: &[u8; 32]) -> Result<(), FormatError> {
-        if self.signature.len() != 64 {
-            return Err(FormatError::MalformedRecord(
-                "Invalid signature length in snapshot record".into(),
-            ));
+    pub fn verify(&self, device_pk_bytes: &[u8]) -> Result<(), FormatError> {
+        let suite = Suite::from_recovery_key(device_pk_bytes)?;
+        if !suite.accepts_snapshot(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "snapshot record version {} does not match the {suite:?} suite",
+                self.version
+            )));
         }
         let unsigned = self.unsigned_bytes()?;
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&self.signature);
-        verify_with_domain(device_pk_bytes, b"snapshot_record", &unsigned, &sig)
-            .map_err(FormatError::CryptoError)
+        verify_record_signature(
+            suite,
+            device_pk_bytes,
+            b"snapshot_record",
+            &unsigned,
+            &self.signature,
+        )
     }
 
     pub fn compute_record_cid(&self) -> Result<[u8; 32], FormatError> {
@@ -386,12 +598,15 @@ impl HeadRecord {
     pub fn validate_version_and_generation(&self) -> Result<(), FormatError> {
         match (self.version, self.authority_generation) {
             (PROTOCOL_VERSION, None) | (HEAD_RECORD_VERSION_V2, Some(_)) => Ok(()),
+            (HEAD_RECORD_VERSION_PQ, Some(_)) => Ok(()),
             (PROTOCOL_VERSION, Some(_)) => Err(FormatError::MalformedRecord(
                 "HeadRecord v1 cannot encode authority_generation".into(),
             )),
-            (HEAD_RECORD_VERSION_V2, None) => Err(FormatError::MalformedRecord(
-                "HeadRecord v2 requires authority_generation".into(),
-            )),
+            (HEAD_RECORD_VERSION_V2 | HEAD_RECORD_VERSION_PQ, None) => {
+                Err(FormatError::MalformedRecord(
+                    "HeadRecord v2/v3 requires authority_generation".into(),
+                ))
+            }
             (other, _) => Err(FormatError::MalformedRecord(format!(
                 "Unsupported HeadRecord version {other}"
             ))),
@@ -406,9 +621,27 @@ impl HeadRecord {
 
     pub fn sign(&mut self, device_sk: &SigningKey) -> Result<(), FormatError> {
         self.validate_version_and_generation()?;
+        if self.version == HEAD_RECORD_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper cannot produce a PQ head record".into(),
+            ));
+        }
         let unsigned = self.unsigned_bytes()?;
         let sig = sign_with_domain(device_sk, b"head_record", &unsigned);
         self.signature = sig.to_vec();
+        Ok(())
+    }
+
+    /// Signs a PQ head record with the hybrid device authority.
+    pub fn sign_pq(&mut self, device_key: &HybridSigningKey) -> Result<(), FormatError> {
+        self.validate_version_and_generation()?;
+        if self.version != HEAD_RECORD_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper requires a v3 head record".into(),
+            ));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = device_key.sign(b"head_record", &unsigned)?;
         Ok(())
     }
 
@@ -418,6 +651,11 @@ impl HeadRecord {
         slot: HsmSlot,
     ) -> Result<(), FormatError> {
         self.validate_version_and_generation()?;
+        if self.version == HEAD_RECORD_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hardware signing produces v1/v2 head records only".into(),
+            ));
+        }
         let unsigned = self.unsigned_bytes()?;
         let sig = hsm
             .sign_message(slot, b"head_record", &unsigned)
@@ -426,18 +664,23 @@ impl HeadRecord {
         Ok(())
     }
 
-    pub fn verify(&self, device_pk_bytes: &[u8; 32]) -> Result<(), FormatError> {
+    pub fn verify(&self, device_pk_bytes: &[u8]) -> Result<(), FormatError> {
         self.validate_version_and_generation()?;
-        if self.signature.len() != 64 {
-            return Err(FormatError::MalformedRecord(
-                "Invalid signature length in head record".into(),
-            ));
+        let suite = Suite::from_recovery_key(device_pk_bytes)?;
+        if !suite.accepts_head(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "head record version {} does not match the {suite:?} suite",
+                self.version
+            )));
         }
         let unsigned = self.unsigned_bytes()?;
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&self.signature);
-        verify_with_domain(device_pk_bytes, b"head_record", &unsigned, &sig)
-            .map_err(FormatError::CryptoError)
+        verify_record_signature(
+            suite,
+            device_pk_bytes,
+            b"head_record",
+            &unsigned,
+            &self.signature,
+        )
     }
 }
 

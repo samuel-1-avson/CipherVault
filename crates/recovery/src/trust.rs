@@ -1,23 +1,29 @@
 //! Recovery authority is rooted exclusively in the offline secret, never in remote records.
 use anyhow::{bail, ensure, Context, Result};
 use ciphervault_format::{
-    from_canonical_cbor, DeviceCertificate, EpochEnvelope, HeadRecord, SnapshotRecord,
-    PROTOCOL_VERSION,
+    from_canonical_cbor, DeviceCertificate, EpochEnvelope, HeadRecord, SnapshotRecord, Suite,
 };
 use std::collections::{HashMap, HashSet};
+
+/// Key that verifies a non-PQ record even when the certificate carries a
+/// hybrid device key: legacy records are Ed25519-signed.
+fn legacy_record_key(certificate_pk: &[u8]) -> Result<Vec<u8>> {
+    Ok(ciphervault_crypto::pq::verification_ed25519_half(certificate_pk)?.to_vec())
+}
 
 pub fn select_head(
     records: &[Vec<u8>],
     vault: &[u8; 32],
-    root_pk: &[u8; 32],
+    root_pk: &[u8],
 ) -> Result<(HeadRecord, DeviceCertificate)> {
+    // The suite comes from the encoded recovery key, never from the record.
+    let suite = Suite::from_recovery_key(root_pk)?;
     let mut certs: Vec<DeviceCertificate> = records
         .iter()
         .filter_map(|r| from_canonical_cbor(r).ok())
         .filter(|c: &DeviceCertificate| {
-            c.version == PROTOCOL_VERSION
+            suite.accepts_certificate(c.version)
                 && c.vault_id == vault
-                && c.device_signing_pk.len() == 32
                 && c.permissions & 1 != 0
                 && c.verify(root_pk).is_ok()
         })
@@ -31,6 +37,7 @@ pub fn select_head(
     for bytes in records {
         if let Ok(head) = from_canonical_cbor::<HeadRecord>(bytes) {
             if head.validate_version_and_generation().is_err()
+                || !suite.accepts_head(head.version)
                 || head.vault_id != vault
                 || head.snapshot_id.len() != 32
                 || head
@@ -46,8 +53,12 @@ pub fn select_head(
                         continue;
                     }
                 }
-                let pk: [u8; 32] = cert.device_signing_pk.as_slice().try_into()?;
-                if head.device_id.len() == 32 && head.verify(&pk).is_ok() {
+                let record_key = if suite.is_pq() {
+                    cert.device_signing_pk.clone()
+                } else {
+                    legacy_record_key(&cert.device_signing_pk)?
+                };
+                if head.device_id.len() == 32 && head.verify(&record_key).is_ok() {
                     heads.push((head.clone(), cert.clone()));
                     break;
                 }
@@ -144,11 +155,21 @@ pub fn verify_snapshot(
     head: &HeadRecord,
     cert: &DeviceCertificate,
 ) -> Result<()> {
-    let pk: [u8; 32] = cert.device_signing_pk.as_slice().try_into()?;
-    record.verify(&pk)?;
+    let suite = Suite::from_recovery_key(&cert.device_signing_pk)?;
     ensure!(
-        record.version == PROTOCOL_VERSION
-            && record.vault_id == head.vault_id
+        suite.accepts_certificate(cert.version)
+            && suite.accepts_snapshot(record.version)
+            && suite.accepts_head(head.version),
+        "Snapshot suite does not match the certificate"
+    );
+    let record_key = if suite.is_pq() {
+        cert.device_signing_pk.clone()
+    } else {
+        legacy_record_key(&cert.device_signing_pk)?
+    };
+    record.verify(&record_key)?;
+    ensure!(
+        record.vault_id == head.vault_id
             && record.device_id == head.device_id
             && record.device_counter == head.device_counter
             && record.parent_snapshot_ids == head.parent_snapshot_ids
@@ -168,26 +189,40 @@ pub fn select_envelope(
     cert: &DeviceCertificate,
     recipient: &[u8; 32],
 ) -> Result<EpochEnvelope> {
-    let pk: [u8; 32] = cert.device_signing_pk.as_slice().try_into()?;
-    records
-        .iter()
-        .filter_map(|r| from_canonical_cbor::<EpochEnvelope>(r).ok())
-        .find(|e| {
-            e.version == PROTOCOL_VERSION
-                && e.vault_id == record.vault_id
-                && e.epoch == record.epoch
-                && e.signer_device_id == record.device_id
-                && e.recipient_fingerprint == recipient
-                && e.verify(&pk).is_ok()
-        })
-        .context("No authenticated epoch envelope for this snapshot and recovery key")
+    let suite = Suite::from_recovery_key(&cert.device_signing_pk)?;
+    ensure!(
+        suite.accepts_certificate(cert.version) && suite.accepts_snapshot(record.version),
+        "Envelope request suite does not match the certificate"
+    );
+    for bytes in records {
+        let Ok(envelope) = from_canonical_cbor::<EpochEnvelope>(bytes) else {
+            continue;
+        };
+        if !suite.accepts_envelope(envelope.version)
+            || envelope.vault_id != record.vault_id
+            || envelope.epoch != record.epoch
+            || envelope.signer_device_id != record.device_id
+            || envelope.recipient_fingerprint != recipient
+        {
+            continue;
+        }
+        let envelope_key = if suite.is_pq() {
+            cert.device_signing_pk.clone()
+        } else {
+            legacy_record_key(&cert.device_signing_pk)?
+        };
+        if envelope.verify(&envelope_key).is_ok() {
+            return Ok(envelope);
+        }
+    }
+    bail!("No authenticated epoch envelope for this snapshot and recovery key")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ciphervault_crypto::{generate_signing_key, RecoverySecret};
-    use ciphervault_format::to_canonical_cbor;
+    use ciphervault_format::{to_canonical_cbor, PROTOCOL_VERSION};
 
     fn certified_head(
         root: &ed25519_dalek::SigningKey,

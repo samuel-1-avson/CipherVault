@@ -15,7 +15,8 @@ pub struct MaintenanceInventory {
     pub set: RecoverySet,
     pub head: Vec<u8>,
     pub vault_id: [u8; 32],
-    pub recovery_signing_pk: [u8; 32],
+    /// CVSP hybrid signing key on a PQ vault, raw Ed25519 on a legacy vault.
+    pub recovery_signing_pk: Vec<u8>,
     pub operator_keys: HashMap<String, [u8; 32]>,
     pub required_replicas: usize,
     #[serde(default)]

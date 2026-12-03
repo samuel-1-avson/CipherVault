@@ -20,7 +20,7 @@ pub(crate) fn cmd_recovery_export() -> Result<()> {
 
     let store = get_vault_store()?;
     let vault_id = store.get_vault_id()?;
-    let (sig_pk, enc_pk, locator) = store.get_recovery_descriptors()?;
+    let (sig_pk, enc_pk, locator) = store.get_recovery_descriptor_blobs()?;
     let operators = get_configured_operators();
 
     println!("{}", "CipherVault Public Recovery Descriptors".bold());

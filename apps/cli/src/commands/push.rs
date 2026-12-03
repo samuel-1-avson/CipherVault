@@ -7,7 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-use ciphervault_format::{to_canonical_cbor, HeadRecord, HEAD_RECORD_VERSION_V2};
+use ciphervault_format::{
+    to_canonical_cbor, HeadRecord, HEAD_RECORD_VERSION_PQ, HEAD_RECORD_VERSION_V2,
+};
 use ciphervault_snapshot::{create_snapshot, create_snapshot_with_signer, DeviceSigner};
 
 use crate::cmd_anchor;
@@ -56,9 +58,11 @@ pub(crate) async fn cmd_push(
     };
 
     let certs = store.list_device_certificates()?;
-    let is_hardware_bound = !certs
-        .iter()
-        .any(|certificate| certificate.device_signing_pk == device_sk.verifying_key().to_bytes());
+    let is_hardware_bound = !certs.iter().any(|certificate| {
+        ciphervault_crypto::pq::verification_ed25519_half(&certificate.device_signing_pk)
+            .map(|key| key == device_sk.verifying_key().to_bytes())
+            .unwrap_or(false)
+    });
 
     let maybe_token = if touch || is_hardware_bound {
         if touch {
@@ -84,20 +88,29 @@ pub(crate) async fn cmd_push(
         None
     };
 
-    let signing_key: [u8; 32] = match &maybe_token {
-        Some(token) => token
-            .get_public_key(ciphervault_crypto::HsmSlot::DigitalSignature)?
-            .as_slice()
-            .try_into()
-            .context("Hardware signing key must be Ed25519")?,
-        None => device_sk.verifying_key().to_bytes(),
+    let signing_key: Vec<u8> = match &maybe_token {
+        Some(token) => {
+            let token_pk: [u8; 32] = token
+                .get_public_key(ciphervault_crypto::HsmSlot::DigitalSignature)?
+                .as_slice()
+                .try_into()
+                .context("Hardware signing key must be Ed25519")?;
+            token_pk.to_vec()
+        }
+        None => {
+            if let Some(device_pq) = store.get_device_pq_signing_key()? {
+                device_pq.to_verifying_bytes()
+            } else {
+                device_sk.verifying_key().to_bytes().to_vec()
+            }
+        }
     };
-    let (recovery_root, _, _) = store.get_recovery_descriptors()?;
+    let (recovery_root, _, _) = store.get_recovery_descriptor_blobs()?;
     let authority_generation = certs
         .iter()
         .filter(|certificate| {
             certificate.vault_id == vault_id
-                && certificate.device_signing_pk == signing_key
+                && certificate.device_signing_pk.as_slice() == signing_key.as_slice()
                 && certificate.permissions & 1 != 0
                 && certificate.verify(&recovery_root).is_ok()
         })
@@ -178,18 +191,35 @@ pub(crate) async fn cmd_push(
             authority_generation,
             &DeviceSigner::Hardware(token, ciphervault_crypto::HsmSlot::DigitalSignature),
         ),
-        None => create_snapshot(
-            &current_dir,
-            &tracked,
-            &vault_id,
-            epoch,
-            &epoch_key,
-            parent_ids.clone(),
-            &device_id,
-            counter + 1,
-            authority_generation,
-            &device_sk,
-        ),
+        None => {
+            if let Some(device_pq) = store.get_device_pq_signing_key()? {
+                create_snapshot_with_signer(
+                    &current_dir,
+                    &tracked,
+                    &vault_id,
+                    epoch,
+                    &epoch_key,
+                    parent_ids.clone(),
+                    &device_id,
+                    counter + 1,
+                    authority_generation,
+                    &DeviceSigner::SoftwarePq(&device_pq),
+                )
+            } else {
+                create_snapshot(
+                    &current_dir,
+                    &tracked,
+                    &vault_id,
+                    epoch,
+                    &epoch_key,
+                    parent_ids.clone(),
+                    &device_id,
+                    counter + 1,
+                    authority_generation,
+                    &device_sk,
+                )
+            }
+        }
     };
     if !temp_restored.is_empty() {
         let _ = shred_working_tree_files(&current_dir, &temp_restored);
@@ -210,9 +240,15 @@ pub(crate) async fn cmd_push(
     };
     let record_cid = output.record.compute_record_cid()?;
 
-    // Create and sign updated HeadRecord v2 pointing to snapshot-record CID
+    // Create and sign updated HeadRecord: v3 hybrid on a PQ vault, v2 Ed25519
+    // when a hardware token or legacy vault provides the authority.
+    let head_pq = store.get_device_pq_signing_key()?;
     let mut head = HeadRecord {
-        version: HEAD_RECORD_VERSION_V2,
+        version: if maybe_token.is_some() || head_pq.is_none() {
+            HEAD_RECORD_VERSION_V2
+        } else {
+            HEAD_RECORD_VERSION_PQ
+        },
         vault_id: vault_id.to_vec(),
         snapshot_id: record_cid.to_vec(),
         parent_snapshot_ids: output.record.parent_snapshot_ids.clone(),
@@ -238,6 +274,8 @@ pub(crate) async fn cmd_push(
                     .bold()
             );
         }
+    } else if let Some(device_pq) = head_pq.as_ref() {
+        head.sign_pq(device_pq)?;
     } else {
         head.sign(&device_sk)?;
     }
