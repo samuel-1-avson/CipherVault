@@ -18,6 +18,7 @@ use crate::encoding::{
     b64_decode, b64_encode, is_forbidden_control, is_valid_cosigner_name, parse_decimal_u64,
 };
 use crate::hash::Hash;
+use crate::mldsa65::{MlDsa65NoteSigner, MlDsa65NoteVerifier};
 use crate::note::{Ed25519NoteSigner, Ed25519NoteVerifier, Note, NoteError, NoteVerifier};
 
 /// Why a checkpoint could not be built, parsed or opened.
@@ -49,9 +50,12 @@ pub enum CheckpointError {
         /// The repeated key ID.
         key_id: u32,
     },
-    /// The log's own key did not sign the checkpoint.
+    /// The log's own Ed25519 key did not sign the checkpoint.
     #[error("checkpoint is not signed by the log key")]
     MissingLogSignature,
+    /// The log's ML-DSA-65 key did not sign the checkpoint.
+    #[error("checkpoint is not signed by the post-quantum log key")]
+    MissingPqLogSignature,
     /// The note layer rejected the checkpoint.
     #[error(transparent)]
     Note(#[from] NoteError),
@@ -164,6 +168,19 @@ impl Checkpoint {
         note.sign(log)?;
         Ok(note)
     }
+
+    /// Signs the checkpoint with both the Ed25519 log key and the ML-DSA-65
+    /// log key, returning a note with one signature line per suite.
+    pub fn sign_hybrid(
+        &self,
+        log: &Ed25519NoteSigner,
+        pq_log: &MlDsa65NoteSigner,
+    ) -> Result<Note, CheckpointError> {
+        let mut note = Note::new(self.to_text())?;
+        note.sign(log)?;
+        note.sign(pq_log)?;
+        Ok(note)
+    }
 }
 
 /// A verified witness cosignature.
@@ -226,6 +243,31 @@ pub fn open_checkpoint(
     log_key: &Ed25519NoteVerifier,
     witnesses: &[WitnessVerifier],
 ) -> Result<VerifiedCheckpoint, CheckpointError> {
+    open_checkpoint_inner(msg, origin, log_key, None, witnesses)
+}
+
+/// Opens a checkpoint that must carry **both** the log's Ed25519 signature
+/// and its ML-DSA-65 signature. The text, origin, key IDs and every known
+/// witness cosignature are checked exactly as in [`open_checkpoint`];
+/// an Ed25519-only checkpoint is rejected with
+/// [`CheckpointError::MissingPqLogSignature`].
+pub fn open_checkpoint_hybrid(
+    msg: &[u8],
+    origin: &str,
+    log_key: &Ed25519NoteVerifier,
+    pq_log_key: &MlDsa65NoteVerifier,
+    witnesses: &[WitnessVerifier],
+) -> Result<VerifiedCheckpoint, CheckpointError> {
+    open_checkpoint_inner(msg, origin, log_key, Some(pq_log_key), witnesses)
+}
+
+fn open_checkpoint_inner(
+    msg: &[u8],
+    origin: &str,
+    log_key: &Ed25519NoteVerifier,
+    pq_log_key: Option<&MlDsa65NoteVerifier>,
+    witnesses: &[WitnessVerifier],
+) -> Result<VerifiedCheckpoint, CheckpointError> {
     let note = Note::parse(msg)?;
     let signatures = note.signatures();
     for (i, signature) in signatures.iter().enumerate() {
@@ -240,8 +282,12 @@ pub fn open_checkpoint(
         }
     }
 
-    let mut verifiers: Vec<&dyn NoteVerifier> = Vec::with_capacity(1 + witnesses.len());
+    let mut verifiers: Vec<&dyn NoteVerifier> =
+        Vec::with_capacity(2 + witnesses.len());
     verifiers.push(log_key);
+    if let Some(pq_log_key) = pq_log_key {
+        verifiers.push(pq_log_key);
+    }
     verifiers.extend(witnesses.iter().map(|w| w as &dyn NoteVerifier));
     let verified = match note.verify(&verifiers) {
         Ok(verified) => verified,
@@ -256,6 +302,17 @@ pub fn open_checkpoint(
     {
         return Err(CheckpointError::MissingLogSignature);
     }
+    let is_pq_log = |name: &str, key_id: u32| {
+        pq_log_key.is_some_and(|pq| name == pq.name() && key_id == pq.key_id())
+    };
+    if pq_log_key.is_some()
+        && !verified
+            .verified()
+            .iter()
+            .any(|s| is_pq_log(s.name(), s.key_id()))
+    {
+        return Err(CheckpointError::MissingPqLogSignature);
+    }
 
     let checkpoint = Checkpoint::parse_text(verified.text())?;
     if checkpoint.origin() != origin {
@@ -268,7 +325,7 @@ pub fn open_checkpoint(
     let cosignatures = verified
         .verified()
         .iter()
-        .filter(|s| !is_log(s.name(), s.key_id()))
+        .filter(|s| !is_log(s.name(), s.key_id()) && !is_pq_log(s.name(), s.key_id()))
         .filter_map(|s| {
             Some(Cosignature {
                 name: s.name().to_owned(),

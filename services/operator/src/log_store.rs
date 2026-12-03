@@ -40,10 +40,14 @@ use ciphervault_translog::checkpoint::Checkpoint;
 use ciphervault_translog::compact::CompactRange;
 use ciphervault_translog::entry::{LogEntry, ENTRY_V1_LEN};
 use ciphervault_translog::hash::{root_from_leaf_hashes, Hash};
+use ciphervault_translog::mldsa65::{
+    MlDsa65NoteSigner, MlDsa65NoteVerifier, MLDSA65_SEED_LEN,
+};
 use ciphervault_translog::note::Ed25519NoteSigner;
 use ciphervault_translog::proof::{consistency_proof, inclusion_proof, ProofError};
 use ciphervault_translog::tiles::{Tile, TileKind, TILE_WIDTH};
 use ed25519_dalek::SigningKey;
+use zeroize::Zeroizing;
 
 use crate::state::lock_or_recover;
 
@@ -268,6 +272,46 @@ fn load_or_create_signing_key(path: &Path) -> Result<SigningKey, LogError> {
     }
 }
 
+/// The ML-DSA-65 checkpoint key seed, created owner-only on first open.
+/// It is independent of the Ed25519 log key: compromise of the classical
+/// half must not yield the post-quantum half.
+fn load_or_create_mldsa_seed(path: &Path) -> Result<[u8; MLDSA65_SEED_LEN], LogError> {
+    match fs::read(path) {
+        Ok(bytes) => bytes.as_slice().try_into().map_err(|_| {
+            LogError::Corrupt(format!(
+                "log ML-DSA seed {} must contain exactly {} bytes, got {}",
+                path.display(),
+                MLDSA65_SEED_LEN,
+                bytes.len()
+            ))
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let seed: [u8; MLDSA65_SEED_LEN] = rand::random();
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(path) {
+                Ok(mut file) => {
+                    file.write_all(&seed).map_err(|e| io_err(path, e))?;
+                    file.sync_all().map_err(|e| io_err(path, e))?;
+                    sync_parent_dir(path);
+                    Ok(seed)
+                }
+                // Lost a creation race: read the winner's seed.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    load_or_create_mldsa_seed(path)
+                }
+                Err(e) => Err(io_err(path, e)),
+            }
+        }
+        Err(e) => Err(io_err(path, e)),
+    }
+}
+
 /// Per-device rate limiter: sliding 60 s window,
 /// bounded tracker, fail-closed past the tracker cap. Mirrors the HTTP
 /// rate limiter in `lib.rs` so both tiers behave the same way.
@@ -325,6 +369,8 @@ pub struct LogInfo {
     pub origin: String,
     /// C2SP verifier key (`<name>+<id>+<key>`) of the checkpoint signer.
     pub verifier_key: String,
+    /// C2SP verifier key of the ML-DSA-65 checkpoint signer (`0xff` type).
+    pub pq_verifier_key: String,
     /// Current tree size.
     pub tree_size: u64,
     /// Current root hash.
@@ -357,6 +403,8 @@ pub struct LogStore {
     signer_name: String,
     signing_key: SigningKey,
     verifier_key: String,
+    pq_seed: Zeroizing<[u8; MLDSA65_SEED_LEN]>,
+    pq_verifier_key: String,
     add_limit_per_min: u32,
     inner: Mutex<LogInner>,
     rate_hits: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -413,6 +461,13 @@ impl LogStore {
             .verifier_key()
             .to_string();
 
+        let pq_seed = Zeroizing::new(load_or_create_mldsa_seed(&dir.join("log.mldsa.key"))?);
+        let pq_verifier_key = MlDsa65NoteSigner::from_seed(origin.clone(), &pq_seed)
+            .map_err(|e| LogError::Checkpoint(e.to_string()))?
+            .verifier_key()
+            .map_err(|e| LogError::Checkpoint(e.to_string()))?
+            .to_string();
+
         let entries_path = dir.join("entries.bin");
         let raw = match fs::read(&entries_path) {
             Ok(raw) => raw,
@@ -454,6 +509,8 @@ impl LogStore {
             origin,
             signing_key,
             verifier_key,
+            pq_seed,
+            pq_verifier_key,
             add_limit_per_min: config.add_limit_per_min,
             inner: Mutex::new(LogInner {
                 entries,
@@ -508,9 +565,16 @@ impl LogStore {
             .signer()?
             .verifier()
             .map_err(|e| LogError::Checkpoint(e.to_string()))?;
-        let opened =
-            ciphervault_translog::open_checkpoint(note.as_bytes(), &self.origin, &verifier, &[])
-                .map_err(|e| LogError::Checkpoint(e.to_string()))?;
+        let pq_verifier = MlDsa65NoteVerifier::from_vkey(&self.pq_verifier_key)
+            .map_err(|e| LogError::Checkpoint(e.to_string()))?;
+        let opened = ciphervault_translog::open_checkpoint_hybrid(
+            note.as_bytes(),
+            &self.origin,
+            &verifier,
+            &pq_verifier,
+            &[],
+        )
+        .map_err(|e| LogError::Checkpoint(e.to_string()))?;
         let checkpoint = opened.checkpoint().clone();
         let inner = lock_or_recover(&self.inner, "transparency_log");
         let size = usize::try_from(checkpoint.size())
@@ -579,6 +643,11 @@ impl LogStore {
             .map_err(|e| LogError::Checkpoint(e.to_string()))
     }
 
+    fn pq_signer(&self) -> Result<MlDsa65NoteSigner, LogError> {
+        MlDsa65NoteSigner::from_seed(self.signer_name.clone(), &self.pq_seed)
+            .map_err(|e| LogError::Checkpoint(e.to_string()))
+    }
+
     /// Signs the current tree head and returns the encoded checkpoint.
     /// Signing is from live state, so the result always matches the
     /// entries the log holds at call time.
@@ -595,7 +664,7 @@ impl LogStore {
         let checkpoint = Checkpoint::new(self.origin.clone(), inner.range.end(), root)
             .map_err(|e| LogError::Checkpoint(e.to_string()))?;
         let note = checkpoint
-            .sign(&self.signer()?)
+            .sign_hybrid(&self.signer()?, &self.pq_signer()?)
             .map_err(|e| LogError::Checkpoint(e.to_string()))?;
         note.encode()
             .map_err(|e| LogError::Checkpoint(e.to_string()))
@@ -616,6 +685,7 @@ impl LogStore {
         LogInfo {
             origin: self.origin.clone(),
             verifier_key: self.verifier_key.clone(),
+            pq_verifier_key: self.pq_verifier_key.clone(),
             tree_size: inner.range.end(),
             root: inner.range.root().unwrap_or([0u8; 32]),
             witnessed_tree_size,
@@ -842,7 +912,10 @@ fn element_leaf_range(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ciphervault_translog::{open_checkpoint, Ed25519NoteVerifier};
+    use ciphervault_translog::{
+        open_checkpoint, open_checkpoint_hybrid, CheckpointError, Ed25519NoteVerifier,
+        MlDsa65NoteVerifier, Note,
+    };
 
     fn fresh_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("cv-log-{tag}-{}", rand::random::<u128>()))
@@ -861,6 +934,7 @@ mod tests {
         let root = fresh_dir("reopen");
         let store = LogStore::open(&root, &test_config(0), "op-test").unwrap();
         let key_before = store.info().verifier_key;
+        let pq_key_before = store.info().pq_verifier_key;
         for byte in 1..=5u8 {
             store.append("device", entry(byte)).unwrap();
         }
@@ -869,6 +943,10 @@ mod tests {
 
         let store = LogStore::open(&root, &test_config(0), "op-test").unwrap();
         assert_eq!(store.info().verifier_key, key_before, "key persists");
+        assert_eq!(
+            store.info().pq_verifier_key, pq_key_before,
+            "PQ key persists"
+        );
         assert_eq!(store.info().tree_size, 5);
         assert_eq!(store.info().root, info_before.root, "root persists");
         assert_eq!(store.lookup_commitment(&[3u8; 32]), vec![2]);
@@ -947,6 +1025,41 @@ mod tests {
             .unwrap();
             assert_eq!(leaf_hash, entry(byte).leaf_hash());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoints_carry_ed25519_and_mldsa65_signatures() {
+        let root = fresh_dir("hybrid");
+        let store = LogStore::open(&root, &test_config(0), "op-test").unwrap();
+        store.append("device", entry(1)).unwrap();
+
+        let ed = Ed25519NoteVerifier::from_vkey(&store.info().verifier_key).unwrap();
+        let pq = MlDsa65NoteVerifier::from_vkey(&store.info().pq_verifier_key).unwrap();
+        let note = store.signed_checkpoint().unwrap();
+        let parsed = Note::parse(note.as_bytes()).unwrap();
+        assert_eq!(parsed.signatures().len(), 2);
+
+        let opened =
+            open_checkpoint_hybrid(note.as_bytes(), "example.com/log", &ed, &pq, &[]).unwrap();
+        assert_eq!(opened.checkpoint().size(), 1);
+        // A pre-cutover verifier that only knows the Ed25519 key still accepts
+        // the note; it ignores the unknown PQ signature line.
+        open_checkpoint(note.as_bytes(), "example.com/log", &ed, &[]).unwrap();
+
+        // Removing the PQ line makes hybrid verification fail closed.
+        let mut only_ed = Note::new(parsed.text()).unwrap();
+        only_ed.add_signature(parsed.signatures()[0].clone()).unwrap();
+        assert!(matches!(
+            open_checkpoint_hybrid(
+                only_ed.encode().unwrap().as_bytes(),
+                "example.com/log",
+                &ed,
+                &pq,
+                &[]
+            ),
+            Err(CheckpointError::MissingPqLogSignature)
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 

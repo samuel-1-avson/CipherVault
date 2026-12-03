@@ -448,6 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let info = store.info();
                 println!("origin={}", info.origin);
                 println!("verifier_key={}", info.verifier_key);
+                println!("pq_verifier_key={}", info.pq_verifier_key);
                 println!("tree_size={}", info.tree_size);
                 return Ok(());
             }

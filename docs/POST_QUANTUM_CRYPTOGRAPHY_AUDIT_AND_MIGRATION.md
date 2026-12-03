@@ -31,7 +31,7 @@ The **asymmetric** core is not post-quantum safe:
 | Recovery epoch envelopes | X25519 sealed box | **Critical (harvest-now-decrypt-later)** |
 | Root of trust | Ed25519 recovery key | **Critical (forge genesis / device certs)** |
 | Device, snapshot, head records | Ed25519 | **High (forge history)** |
-| Transparency-log checkpoints | Ed25519 log key | **Medium** (witnesses already ML-DSA-44) |
+| Transparency-log checkpoints | Ed25519 + ML-DSA-65 log keys | Low (hybrid required by `open_checkpoint_hybrid`; legacy verifiers ignore the PQ line) |
 | CipherChain validator signatures | Ed25519 | **Medium** (solo-chain evidence) |
 | Account-plane DPoP | Ed25519 | **Medium** (session takeover, not HNDL) |
 | WebAuthn credentials | Ed25519 / ES256 | **Low/Medium** (hardware-bound, user-presence) |
@@ -97,7 +97,7 @@ vault on one young primitive.
 |---|---|---|---|
 | Root / device / snapshot / head | `crates/crypto/src/signatures.rs`, `crates/format/src/schema.rs` | Ed25519, domain prefix | **Broken by Shor** |
 | Hardware token | `crates/crypto/src/piv.rs`, `hsm.rs` | PIV Ed25519 slot 9C | **Broken by Shor** (hardware cannot add PQ) |
-| Transparency log checkpoint | `crates/translog/src/note.rs`, `checkpoint.rs` | Ed25519 note type `0x01` | **Broken by Shor** |
+| Transparency log checkpoint | `crates/translog/src/note.rs`, `checkpoint.rs`, `mldsa65.rs` | Ed25519 note type `0x01` + ML-DSA-65 type `0xff` | **Hybrid** (new verifier requires both; legacy verifier checks Ed25519) |
 | Transparency witnesses | `crates/translog/src/mldsa.rs` | ML-DSA-44, type `0x06` | **Already PQ** |
 | CipherChain blocks | `crates/chain/src/types.rs`, `consensus.rs` | Ed25519, `[u8;64]` signature | **Broken by Shor** |
 | Operator vouchers / leases / PoS | `crates/storage/src/types.rs` | Ed25519, hex fields | **Broken by Shor** (short-lived) |
@@ -213,7 +213,7 @@ short-lived evidence; Low = defense-in-depth or workflow.
 | PQ-06 | Medium | Hardware PIV path cannot produce PQ signatures | `piv.rs`, `hsm.rs`, `init.rs` | Hardware init stays v1 until a PQ token or sealed software PQ half exists |
 | PQ-07 | Medium | Account DPoP / WebAuthn remain classical | `services/account/*` | Phase 4; short-lived, not HNDL |
 | PQ-08 | Medium | CipherChain block format fixes signatures at 64 bytes and validators at 32 bytes | `chain/src/types.rs` | Phase 5; needs block v5 and new validator IDs |
-| PQ-09 | Low | Transparency log checkpoint key Ed25519 while witnesses are already ML-DSA-44 | `translog/note.rs`, `checkpoint.rs` | Phase 4; witness path already PQ |
+| PQ-09 | Low | Transparency log checkpoint key Ed25519 while witnesses are already ML-DSA-44 | `translog/note.rs`, `checkpoint.rs` | **Implemented**: independent ML-DSA-65 log key, hybrid `open_checkpoint_hybrid` |
 | PQ-10 | Low | Operator voucher/lease/PoS signatures Ed25519 | `storage/types.rs` | Phase 4; short-lived, hex fields are already variable-length |
 | PQ-11 | Low | 32-byte root material gives ~128-bit Grover security | `keys.rs` | Acceptable; consider 64-byte R in a future suite |
 | PQ-12 | Low | No explicit hybrid-combiner transcript binding | `sealed_box.rs` | **Fixed in Phase 1** for the new envelope |
@@ -432,8 +432,11 @@ expiry is implemented and completed.
 - DPoP: add `bind_pubkey_hybrid_hex` claim and accept it alongside the existing
   Ed25519 claim during a transition window.
 - Operator vouchers/leases/PoS: algorithm-tagged hex signature blobs.
-- Transparency log: ML-DSA-65 checkpoint signature alongside Ed25519 (C2SP
-  type `0x06` already exists for witnesses).
+- Transparency log: ML-DSA-65 checkpoint signature alongside Ed25519
+  (**implemented**). Type `0xff` plus `ciphervault/mldsa65-note-v1`, because
+  C2SP type `0x06` is specifically ML-DSA-44 cosignatures; the operator
+  advertises `pq_verifier_key` in `/v1/log/info` and `open_checkpoint_hybrid`
+  requires both lines.
 - WebAuthn: cannot force PQ; document as accepted, hardware-bound factor.
 
 ### Phase 5 - CipherChain
