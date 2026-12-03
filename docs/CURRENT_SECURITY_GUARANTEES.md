@@ -1,6 +1,6 @@
 # Current security and operational guarantees
 
-Updated 3 December 2026 (v1.0.38 + CV-PQ-1 Phases 1-3 and ML-DSA-65 log checkpoints). Sections added or revised since v1.0.31 cover chunk v2 as the default writer, agent-safety surfaces, non-Windows key custody, HeadRecord v2 and the post-quantum hybrid suite. This describes the working implementation, not independent cryptographic certification or a claim that unpromoted changes run in production. Run current checks and review their actual results before release.
+Updated 3 December 2026 (v1.0.38 + CV-PQ-1 Phases 1-3, the Phase 4 operator cutover, and ML-DSA-65 log checkpoints). Sections added or revised since v1.0.31 cover chunk v2 as the default writer, agent-safety surfaces, non-Windows key custody, HeadRecord v2 and the post-quantum hybrid suite. This describes the working implementation, not independent cryptographic certification or a claim that unpromoted changes run in production. Run current checks and review their actual results before release.
 
 ## Post-quantum suite CV-PQ-1 (Phases 1-3)
 
@@ -144,6 +144,21 @@ until enrolled and enabled; upgrades do not silently change their policy.
 Handoffs lose factor proof. The recovery-code sheet remains full-account recovery
 authority, not independent multi-party approval. The dated deployment ledger
 describes production before these working changes.
+
+## Operator-issued receipts
+
+Voucher, lease and Proof-of-Storage receipts carry algorithm-tagged signatures. Legacy records
+with bare 64-byte Ed25519 hex (or a `cv1:` prefix) keep verifying with the 32-byte operator key.
+`cvpq1:` records carry a CVSG Ed25519+ML-DSA-65 signature and verify only against a CVSP key;
+mixing a tag with the wrong key suite fails closed.
+
+**Operator cutover (Phase 4, implemented):** the operator now issues hybrid receipts by
+default. `/v1/info` advertises `operator_hybrid_signing_pk_hex` with an Ed25519 signature
+under domain `operator_hybrid_key`, and the voucher ledger accepts either the legacy
+Ed25519 issuer or the CVSP issuer so outstanding Ed25519 vouchers drain without a flag day.
+The ML-DSA seed is independent (`operator_mldsa.seed`), never derived from the Ed25519 key.
+Bare-Ed25519 producers (`WriteVoucher::issue`, `LeaseReceipt::sign`, `ProofOfStorageReceipt::sign`)
+remain for older clients and tests.
 
 ## Scoped execution
 

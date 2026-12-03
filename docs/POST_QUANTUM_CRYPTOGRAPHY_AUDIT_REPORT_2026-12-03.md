@@ -44,7 +44,8 @@ F-01 and F-02 block a truthful "PQ-safe" claim.**
 | 3 | `migrate pq` re-root + all locally retained snapshots re-encrypted | `apps/cli/src/commands/pq_migrate.rs` | migration test passes |
 | 3 | v2 kit written at `kit.pq.txt`, legacy DB backup, optional purge | same, lines 328-370 | migration test passes |
 | 3b | Operator-side expiry proof | **not implemented** | no code, no API |
-| 4 | DPoP, vouchers/leases/PoS, translog checkpoints, WebAuthn | **not implemented** | still classical |
+| 4a | Algorithm-tagged voucher/lease/PoS signatures (hybrid verify + signing APIs) | `crates/storage/src/signature_blob.rs`, `vouchers.rs`, `types.rs` | 54 storage tests |
+| 4b | DPoP, operator hybrid producer cutover, translog checkpoints, WebAuthn, Noise | **not implemented / pending** | still Ed25519 producers |
 | 5 | CipherChain block v5 | **not implemented** | still Ed25519 `[u8;64]` |
 
 ### Test evidence from this audit

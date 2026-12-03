@@ -10,11 +10,12 @@ fn lease_persistence_renewal_and_signed_fields() {
     let key = ciphervault_crypto::generate_signing_key();
     let state = legacy_state("test".into(), root.clone(), key.clone());
     let receipt = state.create_lease(&"a".repeat(64), 100, 90).unwrap();
-    let pk = key.verifying_key().to_bytes();
-    receipt.verify(&pk).unwrap();
+    assert!(receipt.signature_hex.starts_with("cvpq1:"));
+    let hybrid_pk = state.operator_hybrid_pk_hex();
+    receipt.verify_with_key_hex(&hybrid_pk).unwrap();
     let mut tampered = receipt.clone();
     tampered.bytes += 1;
-    assert!(tampered.verify(&pk).is_err());
+    assert!(tampered.verify_with_key_hex(&hybrid_pk).is_err());
     drop(state);
     let restarted = legacy_state("test".into(), root.clone(), key);
     let renewed = restarted.renew_lease(&receipt.lease_id, 30, 100).unwrap();
@@ -258,7 +259,6 @@ fn test_operator_recovery_record_cryptographic_authorization() {
 fn test_operator_pos_challenge_and_proof() {
     let root = std::env::temp_dir().join(format!("cv-pos-{}", rand::random::<u128>()));
     let key = ciphervault_crypto::generate_signing_key();
-    let operator_pk = key.verifying_key().to_bytes();
     let state = legacy_state("test-pos-operator".into(), root.clone(), key);
 
     let data = b"encrypted-blob-for-proof-of-storage-challenge";
@@ -271,13 +271,16 @@ fn test_operator_pos_challenge_and_proof() {
     // 1. Valid challenge generates matching verifiable receipt
     let nonce = [0x55u8; 32];
     let receipt = state.generate_pos_proof(&cid_hex, &nonce).unwrap();
+    assert!(receipt.signature_hex.starts_with("cvpq1:"));
     assert_eq!(receipt.operator_id, "test-pos-operator");
     assert_eq!(receipt.cid_hex, cid_hex);
     assert_eq!(receipt.nonce_hex, hex::encode(nonce));
     assert_eq!(receipt.size_bytes, data.len() as u64);
 
     let expected_proof = ciphervault_storage::compute_pos_proof(&cid, &nonce, data);
-    assert!(receipt.verify(&operator_pk, &expected_proof).is_ok());
+    assert!(receipt
+        .verify_with_key_hex(&state.operator_hybrid_pk_hex(), &expected_proof)
+        .is_ok());
 
     // 2. Nonexistent CID fails with Object not found
     let missing_cid = hex::encode([0x99u8; 32]);
@@ -995,7 +998,11 @@ fn verified_join_rejects_forged_expired_and_mismatched() {
     // Expired invite (re-signed over a past expiry so only TTL fails).
     let mut expired = JoinInvite::issue(&fleet, peer.signing_pk_hex.clone(), 3600).unwrap();
     expired.expires_utc = Utc::now().timestamp() as u64 - 1;
-    let sig = sign_with_domain(&fleet, b"operator_join_invite", &expired.signing_bytes());
+    let sig = ciphervault_crypto::signatures::sign_with_domain(
+        &fleet,
+        b"operator_join_invite",
+        &expired.signing_bytes(),
+    );
     expired.signature_hex = hex::encode(sig);
     let err = state.join_with_invite(peer.clone(), &expired).unwrap_err();
     assert!(err.contains("expired"), "unexpected: {err}");
@@ -1685,5 +1692,73 @@ fn compact_recovery_log_drops_superseded_records_and_keeps_appends_working() {
         .is_err());
 
     drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn operator_advertises_signed_hybrid_key_and_issues_hybrid_vouchers() {
+    use ciphervault_storage::vouchers::WriteVoucher;
+
+    let root = std::env::temp_dir().join(format!("cv-hybrid-op-{}", rand::random::<u128>()));
+    let key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), key.clone());
+
+    let info = crate::handlers::build_operator_info(&state);
+    assert!(info.verify_identity_signature());
+    assert!(info.verify_hybrid_key_signature());
+    assert!(!info.operator_hybrid_signing_pk_hex.is_empty());
+    let first_pk = info.operator_hybrid_signing_pk_hex.clone();
+
+    // A correctly signed advertisement whose CVSP Ed25519 half does not match
+    // the operator identity key is still rejected.
+    let other_hybrid =
+        ciphervault_crypto::pq::HybridSigningKey::from_seeds([0x91; 32], [0x92; 32]);
+    let mut mismatched = info.clone();
+    mismatched.operator_hybrid_signing_pk_hex = hex::encode(other_hybrid.to_verifying_bytes());
+    mismatched.operator_hybrid_key_signature_hex = hex::encode(
+        ciphervault_crypto::signatures::sign_with_domain(
+            &state.signing_key,
+            b"operator_hybrid_key",
+            &mismatched.hybrid_key_signing_bytes(),
+        ),
+    );
+    assert!(!mismatched.verify_hybrid_key_signature());
+
+    let holder = hex::encode([0x11u8; 32]);
+    let voucher = state.issue_voucher(holder.clone(), 1_000, 60).unwrap();
+    assert!(voucher.signature_hex.starts_with("cvpq1:"));
+    let now = chrono::Utc::now().timestamp() as u64;
+    voucher
+        .verify(&info.operator_hybrid_signing_pk_hex, now)
+        .unwrap();
+    state.authorize_write(Some(&voucher), 100).unwrap();
+
+    // A voucher from the legacy Ed25519 key is still honored during cutover.
+    let legacy = WriteVoucher::issue(&state.signing_key, holder, 1_000, 60).unwrap();
+    assert!(!legacy.signature_hex.starts_with("cvpq1:"));
+    let legacy_pk = hex::encode(state.signing_key.verifying_key().to_bytes());
+    legacy
+        .verify_with_issuers(
+            &[
+                legacy_pk.as_str(),
+                info.operator_hybrid_signing_pk_hex.as_str(),
+            ],
+            now,
+        )
+        .unwrap();
+    state.authorize_write(Some(&legacy), 100).unwrap();
+
+    // A voucher from neither issuer is rejected.
+    let foreign_key = ciphervault_crypto::generate_signing_key();
+    let foreign =
+        WriteVoucher::issue(&foreign_key, hex::encode([0x12u8; 32]), 1_000, 60).unwrap();
+    assert!(state.authorize_write(Some(&foreign), 100).is_err());
+
+    // The independent ML-DSA seed survives restart, so the CVSP identity is stable.
+    drop(state);
+    let restarted = legacy_state("test".into(), root.clone(), key);
+    let restarted_info = crate::handlers::build_operator_info(&restarted);
+    assert_eq!(restarted_info.operator_hybrid_signing_pk_hex, first_pk);
+    assert!(restarted_info.verify_hybrid_key_signature());
     fs::remove_dir_all(root).unwrap();
 }
