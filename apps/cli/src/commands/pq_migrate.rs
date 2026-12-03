@@ -39,6 +39,68 @@ fn suite_sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}{suffix}", path.display()))
 }
 
+/// Marker written before the legacy database is moved aside during a migration.
+const PQ_SWAP_MARKER: &str = "vault.db.pq-swap";
+
+fn pq_swap_marker(vault_dir: &Path) -> PathBuf {
+    vault_dir.join(PQ_SWAP_MARKER)
+}
+
+fn restore_legacy_sidecars(db_path: &Path, backup: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let source = suite_sidecar(backup, suffix);
+        if source.exists() {
+            let _ = fs::rename(&source, suite_sidecar(db_path, suffix));
+        }
+    }
+}
+
+/// Recover a migration that crashed between the two database renames.
+///
+/// The marker is written before `vault.db` is moved aside and removed after the
+/// migrated database is activated. On the next run:
+/// - `vault.db` exists: the swap completed; only the marker is stale.
+/// - `vault.db` is missing: restore the backup named in the marker, so the
+///   workspace is never left without a database.
+fn recover_interrupted_swap(vault_dir: &Path) -> Result<()> {
+    let marker = pq_swap_marker(vault_dir);
+    if !marker.is_file() {
+        return Ok(());
+    }
+    let backup_name = fs::read_to_string(&marker).context("reading migration swap marker")?;
+    let backup_name = backup_name.trim();
+    let backup = vault_dir.join(backup_name);
+    let bare_name = backup.file_name().and_then(|name| name.to_str());
+    if bare_name != Some(backup_name) || !backup_name.starts_with("vault.db.pre-pq.") {
+        bail!("migration swap marker is malformed");
+    }
+    let db_path = vault_dir.join(DB_FILE);
+    if db_path.is_file() {
+        let _ = fs::remove_file(&marker);
+        return Ok(());
+    }
+    if !backup.is_file() {
+        bail!(
+            "an interrupted migration left no active database and the backup '{}' is missing; restore it manually",
+            backup.display()
+        );
+    }
+    fs::rename(&backup, &db_path).with_context(|| {
+        format!(
+            "restoring '{}' after an interrupted migration",
+            backup.display()
+        )
+    })?;
+    restore_legacy_sidecars(&db_path, &backup);
+    let _ = fs::remove_file(&marker);
+    println!(
+        "{}",
+        "Recovered an interrupted CV-PQ-1 migration; the legacy database is active again."
+            .yellow()
+    );
+    Ok(())
+}
+
 /// Re-root a legacy vault to CV-PQ-1 and re-encrypt all locally retained snapshots.
 pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: bool) -> Result<()> {
     let root = Path::new(vault);
@@ -48,6 +110,7 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
         root.join(VAULT_DIR)
     };
     let db_path = vault_dir.join(DB_FILE);
+    recover_interrupted_swap(&vault_dir)?;
     if !db_path.is_file() {
         bail!("No vault database found at '{}'", db_path.display());
     }
@@ -343,10 +406,26 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
     )?;
     fs::write(&new_kit_path, new_kit.format_printable())?;
 
+    // The old kit cannot verify the v2 genesis or the v2 certificate. Mark it
+    // retired instead of moving or deleting the user's file.
+    let retired_marker = PathBuf::from(format!("{}.retired", kit_path.display()));
+    fs::write(
+        &retired_marker,
+        format!(
+            "This v1 recovery kit is retired.\nUse '{}' for the migrated vault.\nThe v1 kit cannot verify the v2 genesis or the v2 device certificate.\n",
+            new_kit_path.display()
+        ),
+    )?;
+
     let backup = vault_dir.join(format!(
         "vault.db.pre-pq.{}",
         Utc::now().format("%Y%m%d-%H%M%S")
     ));
+    let backup_name = backup
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("migration backup filename is not valid UTF-8")?;
+    fs::write(pq_swap_marker(&vault_dir), backup_name)?;
     fs::rename(&db_path, &backup)?;
     for suffix in ["-wal", "-shm"] {
         let old = suite_sidecar(&db_path, suffix);
@@ -364,6 +443,7 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
                 let _ = fs::rename(&backup_sidecar, suite_sidecar(&db_path, suffix));
             }
         }
+        let _ = fs::remove_file(pq_swap_marker(&vault_dir));
         return Err(error).with_context(|| {
             format!(
                 "activating the migrated database failed; the legacy database was restored from '{}'",
@@ -377,6 +457,7 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
             fs::rename(&new, suite_sidecar(&db_path, suffix))?;
         }
     }
+    let _ = fs::remove_file(pq_swap_marker(&vault_dir));
 
     if purge_legacy {
         let _ = fs::remove_file(&backup);
@@ -394,6 +475,10 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
     println!("  New epoch:    {}", new_epoch);
     println!("  New snapshot: {}", hex::encode(new_snapshot_id));
     println!("  New PQ kit:   {}", new_kit_path.display());
+    println!(
+        "  Old kit:      {} (marked retired)",
+        retired_marker.display()
+    );
     if purge_legacy {
         println!("  Legacy DB:    purged");
     } else {
@@ -656,6 +741,65 @@ mod tests {
             fs::read_to_string(oldest_out.join(".env")).unwrap(),
             "hello migration\n"
         );
+        let retired_marker = root.join("kit.txt.retired");
+        assert!(retired_marker.is_file());
+        assert!(fs::read_to_string(&retired_marker)
+            .unwrap()
+            .contains("kit.pq.txt"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interrupted_swap_marker_restores_the_legacy_database() {
+        let root = std::env::temp_dir().join(format!(
+            "cv-pq-swap-test-{:032x}",
+            rand::random::<u128>()
+        ));
+        let vault_dir = root.join(VAULT_DIR);
+        fs::create_dir_all(&vault_dir).unwrap();
+        let backup_name = "vault.db.pre-pq.20261203-120000";
+        fs::write(vault_dir.join(backup_name), b"legacy").unwrap();
+        fs::write(pq_swap_marker(&vault_dir), backup_name).unwrap();
+
+        recover_interrupted_swap(&vault_dir).unwrap();
+
+        assert_eq!(fs::read(vault_dir.join(DB_FILE)).unwrap(), b"legacy".to_vec());
+        assert!(!pq_swap_marker(&vault_dir).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completed_swap_marker_is_cleared_without_touching_the_database() {
+        let root = std::env::temp_dir().join(format!(
+            "cv-pq-swap-complete-test-{:032x}",
+            rand::random::<u128>()
+        ));
+        let vault_dir = root.join(VAULT_DIR);
+        fs::create_dir_all(&vault_dir).unwrap();
+        let backup_name = "vault.db.pre-pq.20261203-120000";
+        fs::write(vault_dir.join(DB_FILE), b"pq").unwrap();
+        fs::write(vault_dir.join(backup_name), b"legacy").unwrap();
+        fs::write(pq_swap_marker(&vault_dir), backup_name).unwrap();
+
+        recover_interrupted_swap(&vault_dir).unwrap();
+
+        assert_eq!(fs::read(vault_dir.join(DB_FILE)).unwrap(), b"pq".to_vec());
+        assert!(!pq_swap_marker(&vault_dir).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn malformed_swap_marker_is_rejected() {
+        let root = std::env::temp_dir().join(format!(
+            "cv-pq-swap-bad-test-{:032x}",
+            rand::random::<u128>()
+        ));
+        let vault_dir = root.join(VAULT_DIR);
+        fs::create_dir_all(&vault_dir).unwrap();
+        fs::write(pq_swap_marker(&vault_dir), "../vault.db.pre-pq.evil").unwrap();
+
+        assert!(recover_interrupted_swap(&vault_dir).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

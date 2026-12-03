@@ -107,6 +107,15 @@ fn load_canonical_kit_text(
     let Some(path) = kit else {
         bail!("provide --kit PATH or one or more --share PATH");
     };
+    let retired_marker = PathBuf::from(format!("{}.retired", path.display()));
+    if retired_marker.is_file() {
+        let replacement = fs::read_to_string(&retired_marker).unwrap_or_default();
+        eprintln!(
+            "Warning: '{}' is marked retired. {}",
+            path.display(),
+            replacement.trim()
+        );
+    }
     let text = Zeroizing::new(
         fs::read_to_string(&path).with_context(|| format!("reading kit '{}'", path.display()))?,
     );
