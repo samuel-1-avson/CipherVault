@@ -48,6 +48,11 @@ pub struct ScopeClaims {
     /// of the payload, so binding cannot be stripped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cnf: Option<String>,
+    /// Suite of the confirmation key: `"ed25519"` or `"pq-hybrid"` (CVSP
+    /// Ed25519+ML-DSA-65). Absent means legacy Ed25519 for tokens minted
+    /// before the suite claim existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnf_suite: Option<String>,
     /// Source session hash binds issued credentials to logout, recovery and
     /// device/passkey revocation. No raw session token is placed in claims.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +86,7 @@ impl ScopeClaims {
             service_id: None,
             branch: None,
             cnf: None,
+            cnf_suite: None,
             origin_session_hash: None,
             mfa_proof_id: None,
             elevated_until_utc: None,
@@ -113,6 +119,15 @@ impl ScopeClaims {
     /// mint). Key-bound tokens require a `DPoP` proof on every use.
     pub fn with_cnf(mut self, public_key_hex: &str) -> Self {
         self.cnf = Some(public_key_hex.to_string());
+        self.cnf_suite = Some("ed25519".to_string());
+        self
+    }
+
+    /// Binds the token to a CVSP hybrid public key (Ed25519 + ML-DSA-65).
+    /// Hybrid-bound tokens require a `DPoP` proof signed by both halves.
+    pub fn with_cnf_hybrid(mut self, public_key_hex: &str) -> Self {
+        self.cnf = Some(public_key_hex.to_string());
+        self.cnf_suite = Some("pq-hybrid".to_string());
         self
     }
 
@@ -134,6 +149,7 @@ impl ScopeClaims {
             service_id: None,
             branch: None,
             cnf: None,
+            cnf_suite: None,
             origin_session_hash: None,
             mfa_proof_id: None,
             elevated_until_utc: None,
@@ -156,6 +172,16 @@ impl ScopeClaims {
         }
         if self.expires_at_utc <= self.issued_at_utc {
             return Err(invalid("expiry"));
+        }
+        if self.cnf.is_none() && self.cnf_suite.is_some() {
+            return Err(invalid("confirmation suite without key"));
+        }
+        if self
+            .cnf_suite
+            .as_deref()
+            .is_some_and(|suite| suite != "ed25519" && suite != "pq-hybrid")
+        {
+            return Err(invalid("confirmation suite"));
         }
         Ok(())
     }

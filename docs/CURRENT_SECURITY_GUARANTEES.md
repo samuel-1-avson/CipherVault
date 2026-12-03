@@ -153,6 +153,15 @@ Handoffs lose factor proof. The recovery-code sheet remains full-account recover
 authority, not independent multi-party approval. The dated deployment ledger
 describes production before these working changes.
 
+## Scope-token DPoP binding
+
+Scope tokens support two confirmation-key suites. `bind_pubkey_ed25519_hex` keeps the original
+32-byte Ed25519 binding; `bind_pubkey_hybrid_hex` binds a CVSP Ed25519+ML-DSA-65 key and sets
+`cnf_suite = "pq-hybrid"`. Tokens minted before the suite claim keep verifying as Ed25519. A
+hybrid-bound token rejects an Ed25519-only proof and an Ed25519-bound token rejects a hybrid
+proof; unknown suites fail closed. The hybrid proof header carries the full CVSG signature
+(about 4.5 KB base64url), so deployments with small HTTP header limits must account for it.
+
 ## Operator-issued receipts
 
 Voucher, lease and Proof-of-Storage receipts carry algorithm-tagged signatures. Legacy records

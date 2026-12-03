@@ -17,6 +17,9 @@ pub(crate) struct MintTokenBody {
     /// Opt-in DPoP-lite binding (T-902): 64-hex ed25519 public key. Bound
     /// tokens require a `DPoP` proof on every use.
     bind_pubkey_ed25519_hex: Option<String>,
+    /// Opt-in hybrid binding: hex of a CVSP Ed25519+ML-DSA-65 public key.
+    /// Cannot be combined with `bind_pubkey_ed25519_hex`.
+    bind_pubkey_hybrid_hex: Option<String>,
 }
 
 /// Mints a narrow scope token from an account session (no token-exchange
@@ -169,9 +172,24 @@ pub async fn post_scope_token(
     if let Some(service) = body.service_id.as_deref() {
         claims = claims.with_service(service);
     }
+    if body.bind_pubkey_ed25519_hex.is_some() && body.bind_pubkey_hybrid_hex.is_some() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_SECRET_REQUEST",
+            "bind either an Ed25519 key or a hybrid key, not both",
+        );
+    }
     if let Some(bind) = body.bind_pubkey_ed25519_hex.as_deref() {
         match crate::dpop::validate_binding_key(bind) {
             Ok(normalized) => claims = claims.with_cnf(&normalized),
+            Err(detail) => {
+                return error_response(StatusCode::BAD_REQUEST, "INVALID_SECRET_REQUEST", detail);
+            }
+        }
+    }
+    if let Some(bind) = body.bind_pubkey_hybrid_hex.as_deref() {
+        match crate::dpop::validate_hybrid_binding_key(bind) {
+            Ok(normalized) => claims = claims.with_cnf_hybrid(&normalized),
             Err(detail) => {
                 return error_response(StatusCode::BAD_REQUEST, "INVALID_SECRET_REQUEST", detail);
             }
