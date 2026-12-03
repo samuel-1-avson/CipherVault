@@ -255,6 +255,15 @@ keygen/deterministic signing/verification; fixtures carry the source SHA-256 dig
 6. **Agility registry**: document the suite ID, the algorithm pair and the version matrix in
    one place; add a `Suite` test that a hypothetical CV-PQ-2 ID is rejected until implemented.
 
+**Fuzz coverage (3 December 2026):** six `cargo-fuzz` targets in `fuzz/` cover
+`HybridKemPublicKey::from_bytes`, `HybridVerificationKey::from_bytes`, `open_hybrid`,
+`HybridVerificationKey::verify`, the recovery-kit parser and canonical-CBOR record decoding.
+The fuzz crate compiles with `cargo check --manifest-path fuzz/Cargo.toml --bins`. Stable
+mutation tests (`crates/crypto/tests/pq_parser_mutation.rs`,
+`crates/format/tests/cbor_mutation.rs`) execute 72,000 malformed inputs per run. libFuzzer
+execution needs nightly on Linux/macOS and was not run on this Windows host. External review
+remains the only open WP-4 item.
+
 ---
 
 ## 6. WP-5 — Phase 3b operator expiry

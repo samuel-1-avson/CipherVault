@@ -1,0 +1,58 @@
+[package]
+name = "ciphervault-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ciphervault-crypto = { path = "../crates/crypto" }
+ciphervault-format = { path = "../crates/format" }
+ciphervault-recovery = { path = "../crates/recovery" }
+
+[[bin]]
+name = "hybrid_kem_public_key"
+path = "fuzz_targets/hybrid_kem_public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hybrid_verification_key"
+path = "fuzz_targets/hybrid_verification_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_hybrid"
+path = "fuzz_targets/open_hybrid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hybrid_verify"
+path = "fuzz_targets/hybrid_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kit_parser"
+path = "fuzz_targets/kit_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cbor_records"
+path = "fuzz_targets/cbor_records.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
