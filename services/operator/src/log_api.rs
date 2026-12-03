@@ -138,6 +138,8 @@ pub async fn post_log_add(
 pub struct LogInfoResponse {
     pub origin: String,
     pub verifier_key: String,
+    /// C2SP verifier key of the ML-DSA-65 checkpoint signer (`0xff` type).
+    pub pq_verifier_key: String,
     pub tree_size: u64,
     pub root: String,
     /// Size of the latest checkpoint with a witness quorum, if any.
@@ -151,6 +153,7 @@ pub async fn get_log_info(
     Ok(Json(LogInfoResponse {
         origin: info.origin,
         verifier_key: info.verifier_key,
+        pq_verifier_key: info.pq_verifier_key,
         tree_size: info.tree_size,
         root: hex::encode(info.root),
         witnessed_tree_size: info.witnessed_tree_size,
