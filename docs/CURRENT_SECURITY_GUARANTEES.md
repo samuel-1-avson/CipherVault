@@ -145,6 +145,16 @@ Handoffs lose factor proof. The recovery-code sheet remains full-account recover
 authority, not independent multi-party approval. The dated deployment ledger
 describes production before these working changes.
 
+## Operator-issued receipts
+
+Voucher, lease and Proof-of-Storage receipts carry algorithm-tagged signatures. Legacy records
+with bare 64-byte Ed25519 hex (or a `cv1:` prefix) keep verifying with the 32-byte operator key.
+`cvpq1:` records carry a CVSG Ed25519+ML-DSA-65 signature and verify only against a CVSP key;
+mixing a tag with the wrong key suite fails closed. The operator still issues Ed25519 receipts
+by default, so existing clients remain compatible; hybrid producers are available through
+`WriteVoucher::issue_hybrid`, `LeaseReceipt::sign_hybrid` and
+`ProofOfStorageReceipt::sign_hybrid`.
+
 ## Scoped execution
 
 Scoped `run` resolves project/environment grants using the account endpoint and scope token. It lists metadata, then obtains requested values in one authorized batch at `POST /v1/projects/{project}/environments/{environment}/materialize`. It supports at most 100 requested secrets and 128 KiB total values. Missing/duplicate/unexpected names, full possibly partial metadata pages and revision mismatches abort before starting the child. `--revision <64hex>` pins the expected batch revision. `--dry-run` obtains metadata only; no values are materialized. Legacy snapshot execution remains available with `--legacy`.

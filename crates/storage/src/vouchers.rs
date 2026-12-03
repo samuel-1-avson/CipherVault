@@ -18,6 +18,7 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StorageError;
+use crate::signature_blob;
 
 /// Only this voucher version is accepted; bump on format change.
 pub const VOUCHER_VERSION: u32 = 1;
@@ -84,6 +85,50 @@ impl WriteVoucher {
         quota_bytes: u64,
         ttl_secs: u64,
     ) -> Result<Self, StorageError> {
+        let mut voucher = Self::build(
+            hex::encode(issuer.verifying_key().to_bytes()),
+            holder_pk_hex,
+            quota_bytes,
+            ttl_secs,
+        )?;
+        let msg = voucher.signing_bytes();
+        let sig = ciphervault_crypto::signatures::sign_with_domain(
+            issuer,
+            b"operator_write_voucher",
+            &msg,
+        );
+        voucher.signature_hex = signature_blob::encode_ed25519(&sig);
+        Ok(voucher)
+    }
+
+    /// Issues a voucher signed by a CVSP Ed25519+ML-DSA-65 operator key.
+    /// The issuer field carries the CVSP key and the signature is `cvpq1:`.
+    pub fn issue_hybrid(
+        issuer: &ciphervault_crypto::pq::HybridSigningKey,
+        holder_pk_hex: String,
+        quota_bytes: u64,
+        ttl_secs: u64,
+    ) -> Result<Self, StorageError> {
+        let mut voucher = Self::build(
+            hex::encode(issuer.to_verifying_bytes()),
+            holder_pk_hex,
+            quota_bytes,
+            ttl_secs,
+        )?;
+        let msg = voucher.signing_bytes();
+        let sig = issuer
+            .sign(b"operator_write_voucher", &msg)
+            .map_err(|_| forbidden("voucher hybrid signing failed"))?;
+        voucher.signature_hex = signature_blob::encode_hybrid(&sig);
+        Ok(voucher)
+    }
+
+    fn build(
+        issuer_pk_hex: String,
+        holder_pk_hex: String,
+        quota_bytes: u64,
+        ttl_secs: u64,
+    ) -> Result<Self, StorageError> {
         let holder =
             hex::decode(&holder_pk_hex).map_err(|_| forbidden("voucher holder key must be hex"))?;
         if holder.len() != 32 {
@@ -96,23 +141,15 @@ impl WriteVoucher {
             return Err(forbidden("voucher TTL must be positive"));
         }
         let nonce: [u8; 32] = rand::random();
-        let mut voucher = Self {
+        Ok(Self {
             version: VOUCHER_VERSION,
-            issuer_pk_hex: hex::encode(issuer.verifying_key().to_bytes()),
+            issuer_pk_hex,
             holder_pk_hex,
             quota_bytes,
             expires_utc: now_unix_secs().saturating_add(ttl_secs),
             nonce_hex: hex::encode(nonce),
             signature_hex: String::new(),
-        };
-        let msg = voucher.signing_bytes();
-        let sig = ciphervault_crypto::signatures::sign_with_domain(
-            issuer,
-            b"operator_write_voucher",
-            &msg,
-        );
-        voucher.signature_hex = hex::encode(sig);
-        Ok(voucher)
+        })
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -147,21 +184,19 @@ impl WriteVoucher {
         {
             return Err(forbidden("voucher issuer mismatch"));
         }
-        let issuer = decode_canonical_hex(&self.issuer_pk_hex, "issuer key", 32)?;
-        let mut issuer_arr = [0u8; 32];
-        issuer_arr.copy_from_slice(&issuer);
+        let issuer_bytes = hex::decode(&self.issuer_pk_hex)
+            .map_err(|_| forbidden("voucher issuer key must be hex"))?;
+        if hex::encode(&issuer_bytes) != self.issuer_pk_hex {
+            return Err(forbidden("voucher issuer key must be lowercase hex"));
+        }
         decode_canonical_hex(&self.holder_pk_hex, "holder key", 32)?;
         decode_canonical_hex(&self.nonce_hex, "nonce", 32)?;
-        let sig = decode_canonical_hex(&self.signature_hex, "signature", 64)?;
-        let mut sig_arr = [0u8; 64];
-        sig_arr.copy_from_slice(&sig);
-        ciphervault_crypto::signatures::verify_with_domain(
-            &issuer_arr,
+        signature_blob::verify_with_key_hex(
+            &self.signature_hex,
+            &self.issuer_pk_hex,
             b"operator_write_voucher",
             &self.signing_bytes(),
-            &sig_arr,
-        )
-        .map_err(|_| forbidden("voucher signature verification failed"))?;
+        )?;
         if self.quota_bytes == 0 {
             return Err(forbidden("voucher quota must be positive"));
         }
@@ -531,6 +566,33 @@ mod tests {
         let mut upper = voucher.clone();
         upper.holder_pk_hex = voucher.holder_pk_hex.to_uppercase();
         assert!(upper.verify(&pk, now).is_err());
+    }
+
+    #[test]
+    fn hybrid_voucher_verifies_and_rejects_suite_mismatch() {
+        let hybrid = ciphervault_crypto::pq::HybridSigningKey::from_seeds([0x31; 32], [0x32; 32]);
+        let holder = hex::encode([0x33u8; 32]);
+        let voucher = WriteVoucher::issue_hybrid(&hybrid, holder.clone(), 1024, 60).unwrap();
+        let hybrid_pk = hex::encode(hybrid.to_verifying_bytes());
+        assert!(voucher
+            .signature_hex
+            .starts_with(signature_blob::HYBRID_PREFIX));
+        assert!(voucher.verify(&hybrid_pk, now_unix_secs()).is_ok());
+
+        let mut tampered = voucher.clone();
+        tampered.quota_bytes += 1;
+        assert!(tampered.verify(&hybrid_pk, now_unix_secs()).is_err());
+
+        // Hybrid blob against an Ed25519 issuer key fails closed.
+        let ed = SigningKey::from_bytes(&[0x34; 32]);
+        let ed_pk = hex::encode(ed.verifying_key().to_bytes());
+        let mut mismatched = voucher.clone();
+        mismatched.issuer_pk_hex = ed_pk.clone();
+        assert!(mismatched.verify(&ed_pk, now_unix_secs()).is_err());
+
+        // Ed25519 blob against a CVSP key fails closed.
+        let ed_voucher = WriteVoucher::issue(&ed, holder, 1024, 60).unwrap();
+        assert!(ed_voucher.verify(&hybrid_pk, now_unix_secs()).is_err());
     }
 
     #[test]
