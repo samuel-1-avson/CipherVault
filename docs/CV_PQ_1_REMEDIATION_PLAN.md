@@ -325,6 +325,8 @@ published in `/v1/info` and fleet support for the tag.
 
 ## 9. WP-8 — rollout
 
+Runbook: [POST_QUANTUM_ROLLOUT.md](POST_QUANTUM_ROLLOUT.md).
+
 1. `init --suite legacy|pq` (default `pq`) with a clear warning for legacy; `status` shows the
    suite, device seed provenance and envelope versions.
 2. Operator-first rollout: publish a compatibility matrix (old operator ↔ v1/v2/v3 records),

@@ -1,0 +1,102 @@
+# Post-quantum rollout runbook (WP-8)
+
+Status: working runbook for CV-PQ-1 and CipherChain v5. Commands marked
+**planned** are not wired into the CLI yet; do not run them as if they exist.
+
+## Compatibility matrix
+
+| Component | v1-v4 chain | v5 chain |
+|---|---|---|
+| Block format | `BlockHeader` + Ed25519 `BlockSignature` | `BlockHeaderV5` + CVSP `HybridBlockSignature` |
+| Validator identity | 32-byte Ed25519 key | `SHA-256(0x02 || CVSP key)` |
+| Consensus quorum | floor(2N/3)+1 Ed25519 | floor(2N/3)+1 CVSP |
+| Timestamp | v4 signs each observed sample | v5 signs each observed sample |
+| Rotation | `next_validators` (Ed25519) | `next_validator_keys` (algorithm-tagged) |
+| Light client | `SovereignLightClient` | `SovereignLightClientV5` |
+| Gossip | `ChainSyncEnvelope` (Ed25519) | `ChainSyncEnvelopeV5` (CVSP) |
+| Anchor proof | `AnchorProofResponse` | `AnchorProofResponseV5` |
+| Operator receipts | Ed25519 or `cvpq1:` | `cvpq1:` expected |
+| Transparency checkpoints | Ed25519 only (legacy) | Ed25519 + ML-DSA-65 |
+
+Old nodes reject v5 blocks as an unknown version. v5 nodes must keep accepting
+v1-v4 blocks until the explicit activation boundary.
+
+## Pre-activation checklist
+
+1. Every active validator has an independent CVSP key and a secure backup.
+2. The v5 validator set is agreed out of band; record the set hash.
+3. The v4 parent height, block hash and state root are recorded and backed up.
+4. The v4 chain directory is copied to offline/immutable storage.
+5. All validators run a build that verifies v5 (`cargo test -p
+   ciphervault-chain` locally; CI is currently unavailable).
+6. The activation timestamp is later than the v4 tip and agreed by quorum.
+7. A recovery drill has passed on the v4 chain immediately before activation.
+8. A v5 genesis/activation block is produced with no transactions and the
+   exact v4 state root.
+
+## Activation procedure
+
+Current libraries:
+
+```text
+SovereignLedgerV5::create_activation(
+  chain_id, v5_set, signers, timestamp_ms,
+  parent_height, parent_hash, parent_state_root,
+  v4.cumulative_commitments().to_vec(), storage_path)
+```
+
+Planned CLI surface (not yet wired):
+
+```text
+ciphervault chain init --suite pq --validators-v5 <hex,hex,...> --activation-height <H>
+ciphervault chain validator-key export --suite pq --out validator.v5.vkey
+```
+
+The activation block is the first v5 block. It must link to the v4 parent by
+hash and reuse its state root; otherwise abort and restore the v4 backup.
+
+## Rollback and backup
+
+- **Before activation:** discard the v5 activation proposal and keep producing
+  v4 blocks. No on-chain change has occurred.
+- **After a v5 block commits:** a rollback is a new chain genesis, not a reorg.
+  The v5 certificate is evidence and must never be reinterpreted as v4.
+- Restore from the pre-activation v4 backup only if the activation block did
+  not commit; if it did, treat the v4 backup as historical evidence.
+- Keep validator CVSP keys and the v5 genesis validator-set file with the
+  chain backup. Losing either makes the v5 history unverifiable.
+- Test the restore path on a copy before declaring the backup valid.
+
+## WebAuthn and libp2p Noise risks
+
+- **WebAuthn** cannot be forced to PQ. It remains a hardware-bound,
+  user-presence factor. Require user verification for high-risk operations;
+  do not claim it resists a future quantum attacker.
+- **libp2p Noise** sessions use X25519/Ed25519. They are ephemeral, so the
+  exposure is session takeover or retrospective decryption of captured
+  traffic, not long-term vault keys. Add a hybrid handshake only if libp2p
+  exposes one; otherwise document and monitor.
+- Vault records, recovery kits and transparency checkpoints carry the PQ
+  assurance; transport and WebAuthn remain classical boundaries.
+
+## Recovery drill
+
+After every migration, operator upgrade, compaction or v5 activation:
+
+1. Save the signed head/checkpoint CID independently of the operators.
+2. Run `ciphervault audit --recovery-drill --operator-pin ...` or
+   `ciphervault recover` with the offline kit on a clean machine.
+3. Verify the restored head, file count, byte count and plaintext integrity.
+4. For a v5 chain, verify the activation block's parent hash/state root and
+   the full CVSP quorum before trusting any later block.
+5. Record the drill result with the chain backup; a drill that only checks
+   local ciphertext is not a recovery proof.
+
+## Current limits
+
+- Operator-side expiry receipts and the three-operator drill remain a
+  deployment exercise.
+- v5 CLI/operator activation surfaces are not wired; the library paths and
+  tests are the current evidence.
+- The CI runner is unavailable on this repository; local MSVC results are the
+  review basis.
