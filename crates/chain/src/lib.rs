@@ -16,7 +16,7 @@ pub mod merkle;
 pub mod sync;
 pub mod types;
 
-pub use consensus::{ConsensusSigner, ValidatorSet};
+pub use consensus::{ConsensusSigner, HybridConsensusSigner, ValidatorSet, ValidatorSetV5};
 pub use error::ChainError;
 pub use ledger::{CommitmentRecord, SovereignLedger, GENESIS_VALIDATORS_FILE};
 pub use light_client::{SovereignLightClient, SovereignVerificationResult};
@@ -27,7 +27,9 @@ pub use sync::{
 };
 pub use types::{
     median_timestamp_ms, proposal_time_acceptable, verify_signed_median, vote_observed_ms,
-    AnchorProofResponse, BlockHeader, BlockSignature, CipherChainBlock, CommitmentTx,
-    BLOCK_SIGNING_DOMAIN, MAX_PROPOSAL_CLOCK_SKEW_MS, PROOF_FORMAT_VERSION, PROTOCOL_VERSION,
-    SIGNED_TIME_VERSION, SOVEREIGN_CHAIN_ID_NUM, SOVEREIGN_CHAIN_ID_STR, TX_SIGNING_DOMAIN,
+    AnchorProofResponse, BlockHeader, BlockHeaderV5, BlockSignature, CipherChainBlock,
+    CipherChainBlockV5, CommitmentTx, HybridBlockSignature, ValidatorKey, BLOCK_SIGNING_DOMAIN,
+    BLOCK_VERSION_V5, BLOCK_V5_SIGNING_CONTEXT, BLOCK_V5_SIGNING_DOMAIN,
+    MAX_PROPOSAL_CLOCK_SKEW_MS, PROOF_FORMAT_VERSION, PROTOCOL_VERSION, SIGNED_TIME_VERSION,
+    SOVEREIGN_CHAIN_ID_NUM, SOVEREIGN_CHAIN_ID_STR, TX_SIGNING_DOMAIN, VALIDATOR_KEY_CVSP,
 };
