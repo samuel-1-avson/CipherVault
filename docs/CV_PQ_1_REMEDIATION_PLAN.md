@@ -287,10 +287,20 @@ snapshot fails closed.
 
 ## 7. WP-6 — Phase 4
 
+**Status: algorithm-tagged voucher/lease/PoS signatures implemented (3 December 2026). DPoP,
+operator producer cutover, transparency checkpoints, WebAuthn and Noise remain.**
+
 1. **DPoP**: add `bind_pubkey_hybrid_hex` (CVSP) and a suite claim; accept Ed25519 during a
    transition; bind the token to the hybrid key; downgrade tests.
 2. **Vouchers / leases / PoS**: replace `signature_hex` with algorithm-tagged blobs; keep old
    records readable; update every verifier and the operator's voucher path.
+
+**Implemented:** shared `crates/storage/src/signature_blob.rs` codec; bare Ed25519 and `cv1:`
+blobs verify with a 32-byte key, `cvpq1:` blobs require a CVSP key and a CVSG signature, and a
+key/suite mismatch fails closed. `WriteVoucher::issue_hybrid`, `LeaseReceipt::sign_hybrid` and
+`ProofOfStorageReceipt::sign_hybrid` provide hybrid producers; all verifiers accept both
+formats. The operator still issues Ed25519 receipts by default; the cutover needs its CVSP key
+published in `/v1/info` and fleet support for the tag.
 3. **Transparency log**: add ML-DSA-65 checkpoint signatures alongside Ed25519; keep witness
    ML-DSA-44 (type `0x06`) and document the split, or plan a witness key rotation to 65.
 4. **WebAuthn**: document as hardware-bound and not PQ; require user verification for
