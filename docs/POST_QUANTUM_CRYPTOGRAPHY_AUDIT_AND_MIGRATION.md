@@ -436,7 +436,9 @@ expiry is implemented and completed.
   (**implemented**). Type `0xff` plus `ciphervault/mldsa65-note-v1`, because
   C2SP type `0x06` is specifically ML-DSA-44 cosignatures; the operator
   advertises `pq_verifier_key` in `/v1/log/info` and `open_checkpoint_hybrid`
-  requires both lines.
+  requires both lines. Witnesses can pin the PQ key with
+  `CIPHERVAULT_WITNESS_TRUSTED_LOGS_PQ` and then reject Ed25519-only
+  checkpoints.
 - WebAuthn: cannot force PQ; document as accepted, hardware-bound factor.
 
 ### Phase 5 - CipherChain

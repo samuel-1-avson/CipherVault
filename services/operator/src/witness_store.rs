@@ -30,9 +30,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use ciphervault_translog::checkpoint::open_checkpoint;
+use ciphervault_translog::checkpoint::{open_checkpoint, open_checkpoint_hybrid};
 use ciphervault_translog::cosignature::WitnessVerifier;
 use ciphervault_translog::mldsa::MlDsa44CosignatureSigner;
+use ciphervault_translog::mldsa65::MlDsa65NoteVerifier;
 use ciphervault_translog::note::{Ed25519NoteVerifier, MAX_NOTE_SIZE};
 use ciphervault_translog::witness::{
     encode_cosignatures, AddCheckpointRequest, WitnessError, WitnessedTree, MAX_PROOF_LINES,
@@ -66,12 +67,20 @@ pub struct WitnessConfig {
     /// whitespace / `--witness-trusted-log`, repeatable). Each key's name
     /// is the log origin, as `c2sp.org/tlog-checkpoint` recommends.
     pub trusted_logs: Vec<String>,
+    /// ML-DSA-65 verifier keys for trusted logs that must present a hybrid
+    /// checkpoint (`CIPHERVAULT_WITNESS_TRUSTED_LOGS_PQ`, same separators /
+    /// `--witness-trusted-log-pq`, repeatable). Every PQ key must have a
+    /// matching Ed25519 key for the same origin.
+    pub trusted_logs_pq: Vec<String>,
 }
 
 impl WitnessConfig {
     /// Configuration from the environment.
     pub fn from_env() -> Self {
         let trusted_logs = std::env::var("CIPHERVAULT_WITNESS_TRUSTED_LOGS")
+            .map(|value| split_list(&value))
+            .unwrap_or_default();
+        let trusted_logs_pq = std::env::var("CIPHERVAULT_WITNESS_TRUSTED_LOGS_PQ")
             .map(|value| split_list(&value))
             .unwrap_or_default();
         let enabled = std::env::var("CIPHERVAULT_WITNESS_ENABLED").as_deref() == Ok("1");
@@ -83,12 +92,13 @@ impl WitnessConfig {
             enabled,
             name,
             trusted_logs,
+            trusted_logs_pq,
         }
     }
 
     /// Whether the witness should run.
     pub fn is_enabled(&self) -> bool {
-        self.enabled || !self.trusted_logs.is_empty()
+        self.enabled || !self.trusted_logs.is_empty() || !self.trusted_logs_pq.is_empty()
     }
 
     /// The witness name this configuration asks for, derived from the
@@ -233,6 +243,7 @@ pub struct WitnessStore {
     signer: MlDsa44CosignatureSigner,
     verifier_key: String,
     trusted: BTreeMap<String, Ed25519NoteVerifier>,
+    trusted_pq: BTreeMap<String, MlDsa65NoteVerifier>,
     logs: Mutex<HashMap<String, WitnessedLog>>,
 }
 
@@ -254,6 +265,24 @@ impl WitnessStore {
             if trusted.insert(origin.clone(), key).is_some() {
                 return Err(WitnessStoreError::Config(format!(
                     "two trusted log keys for origin {origin:?}"
+                )));
+            }
+        }
+
+        let mut trusted_pq = BTreeMap::new();
+        for vkey in &config.trusted_logs_pq {
+            let key = MlDsa65NoteVerifier::from_vkey(vkey).map_err(|e| {
+                WitnessStoreError::Config(format!("trusted PQ log key {vkey:?}: {e}"))
+            })?;
+            let origin = ciphervault_translog::note::NoteVerifier::name(&key).to_string();
+            if !trusted.contains_key(&origin) {
+                return Err(WitnessStoreError::Config(format!(
+                    "PQ trusted log key for {origin:?} has no Ed25519 key"
+                )));
+            }
+            if trusted_pq.insert(origin.clone(), key).is_some() {
+                return Err(WitnessStoreError::Config(format!(
+                    "two PQ trusted log keys for origin {origin:?}"
                 )));
             }
         }
@@ -299,12 +328,21 @@ impl WitnessStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(io_error(&path, e)),
             };
-            let verified = open_checkpoint(
-                note.as_bytes(),
-                origin,
-                log_key,
-                std::slice::from_ref(&own_key),
-            )
+            let verified = match trusted_pq.get(origin) {
+                Some(pq_log_key) => open_checkpoint_hybrid(
+                    note.as_bytes(),
+                    origin,
+                    log_key,
+                    pq_log_key,
+                    std::slice::from_ref(&own_key),
+                ),
+                None => open_checkpoint(
+                    note.as_bytes(),
+                    origin,
+                    log_key,
+                    std::slice::from_ref(&own_key),
+                ),
+            }
             .map_err(|e| WitnessStoreError::Corrupt(format!("{}: {e}", path.display())))?;
             if verified.cosignatures().is_empty() {
                 return Err(WitnessStoreError::Corrupt(format!(
@@ -330,6 +368,7 @@ impl WitnessStore {
             signer,
             verifier_key,
             trusted,
+            trusted_pq,
             logs: Mutex::new(logs),
         })
     }
@@ -392,14 +431,23 @@ impl WitnessStore {
         let request = AddCheckpointRequest::parse(body)?;
         let origin = request.claimed_origin().to_string();
         let log_key = self.trusted.get(&origin).ok_or(WitnessError::UnknownLog)?;
+        let pq_log_key = self.trusted_pq.get(&origin);
 
         let mut logs = lock_or_recover(&self.logs, "witness_logs");
         let latest = logs.get(&origin);
-        let accepted = match request.verify(log_key, latest.map(|log| &log.tree)) {
+        let checked = match pq_log_key {
+            Some(pq_log_key) => request.verify_hybrid(
+                log_key,
+                pq_log_key,
+                latest.map(|log| &log.tree),
+            ),
+            None => request.verify(log_key, latest.map(|log| &log.tree)),
+        };
+        let accepted = match checked {
             Ok(accepted) => accepted,
             Err(error) => {
                 if error.is_evidence() {
-                    self.keep_evidence(&origin, log_key, &request, latest, &error);
+                    self.keep_evidence(&origin, log_key, pq_log_key, &request, latest, &error);
                 }
                 return Err(error.into());
             }
@@ -434,11 +482,18 @@ impl WitnessStore {
         &self,
         origin: &str,
         log_key: &Ed25519NoteVerifier,
+        pq_log_key: Option<&MlDsa65NoteVerifier>,
         request: &AddCheckpointRequest,
         latest: Option<&WitnessedLog>,
         error: &WitnessError,
     ) {
-        let Ok(refused) = open_checkpoint(request.signed_checkpoint(), origin, log_key, &[]) else {
+        let refused = match pq_log_key {
+            Some(pq_log_key) => {
+                open_checkpoint_hybrid(request.signed_checkpoint(), origin, log_key, pq_log_key, &[])
+            }
+            None => open_checkpoint(request.signed_checkpoint(), origin, log_key, &[]),
+        };
+        let Ok(refused) = refused else {
             return;
         };
         let refused = refused.checkpoint();
@@ -499,6 +554,7 @@ impl WitnessStore {
 mod tests {
     use super::*;
     use ciphervault_translog::checkpoint::Checkpoint;
+    use ciphervault_translog::mldsa65::MlDsa65NoteSigner;
     use ciphervault_translog::note::Ed25519NoteSigner;
     use ciphervault_translog::{consistency_proof, leaf_hash, root_from_leaf_hashes, Hash};
     use ed25519_dalek::SigningKey;
@@ -518,6 +574,7 @@ mod tests {
             enabled: true,
             name: Some("witness.example/w".into()),
             trusted_logs: vec![log_signer().verifier().unwrap().verifier_key().to_string()],
+            trusted_logs_pq: vec![],
         }
     }
 
@@ -535,6 +592,66 @@ mod tests {
             consistency_proof(leaves, old).unwrap()
         };
         AddCheckpointRequest::encode(old, &proof, note.as_bytes())
+    }
+
+    fn hybrid_log_signer() -> MlDsa65NoteSigner {
+        MlDsa65NoteSigner::from_seed(ORIGIN, &[9; 32]).unwrap()
+    }
+
+    fn hybrid_config() -> WitnessConfig {
+        let mut config = config();
+        config.trusted_logs_pq = vec![hybrid_log_signer()
+            .verifier_key()
+            .unwrap()
+            .to_string()];
+        config
+    }
+
+    fn hybrid_body(leaves: &[Hash], old: u64) -> Vec<u8> {
+        let size = leaves.len() as u64;
+        let checkpoint = Checkpoint::new(ORIGIN, size, root_from_leaf_hashes(leaves)).unwrap();
+        let note = checkpoint
+            .sign_hybrid(&log_signer(), &hybrid_log_signer())
+            .unwrap()
+            .encode()
+            .unwrap();
+        let proof = if old == 0 || old == size {
+            Vec::new()
+        } else {
+            consistency_proof(leaves, old).unwrap()
+        };
+        AddCheckpointRequest::encode(old, &proof, note.as_bytes())
+    }
+
+    #[test]
+    fn pq_trusted_log_requires_a_hybrid_checkpoint() {
+        let dir = fresh_dir("witness-pq");
+        let store = WitnessStore::open(&dir, &hybrid_config(), "op").unwrap();
+        let history = leaves(4, 0);
+
+        // The log's Ed25519-only checkpoint is refused when a PQ key is pinned.
+        let err = store.add_checkpoint(&body(&history, 0), 100).unwrap_err();
+        assert!(matches!(
+            err,
+            AddCheckpointError::Refused(WitnessError::Forbidden)
+        ));
+
+        // The hybrid checkpoint is accepted and survives a reload with the
+        // same PQ pin.
+        store.add_checkpoint(&hybrid_body(&history, 0), 101).unwrap();
+        drop(store);
+        let store = WitnessStore::open(&dir, &hybrid_config(), "op").unwrap();
+        assert_eq!(store.witnessed(ORIGIN).unwrap().size, 4);
+        drop(store);
+
+        // A PQ key without the matching Ed25519 key is a configuration error.
+        let mut bad = hybrid_config();
+        bad.trusted_logs.clear();
+        assert!(matches!(
+            WitnessStore::open(&dir, &bad, "op"),
+            Err(WitnessStoreError::Config(_))
+        ));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -75,9 +75,12 @@ checkpoint now carries two note signature lines: the existing Ed25519 type
   from the Ed25519 `log.key`. `/v1/log/info` advertises both
   `verifier_key` and `pq_verifier_key`.
 - **Verification.** `open_checkpoint_hybrid` requires both lines and rejects
-  an Ed25519-only checkpoint with `MissingPqLogSignature`. `open_checkpoint`
-  keeps its pre-cutover behavior: it verifies the Ed25519 line and ignores
-  the unknown PQ line, so old verifiers keep working.
+  an Ed25519-only checkpoint with `MissingPqLogSignature`. A witness can pin
+  the log's `pq_verifier_key` (`CIPHERVAULT_WITNESS_TRUSTED_LOGS_PQ` /
+  `--witness-trusted-log-pq`); it then requires both lines and preserves both
+  when serving the cosigned note. `open_checkpoint` keeps its pre-cutover
+  behavior: it verifies the Ed25519 line and ignores the unknown PQ line, so
+  old verifiers keep working.
 - **What does not change.** Witness cosignatures, the evidence format, the
   tile/entry formats and the `tlog-witness` protocol are unchanged.
 

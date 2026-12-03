@@ -7,6 +7,7 @@ use ciphervault_translog::note::{
 use ciphervault_translog::{
     CheckpointError, MlDsa65NoteSigner, MlDsa65NoteVerifier, SIG_TYPE_MLDSA65,
 };
+use ciphervault_translog::witness::{AddCheckpointRequest, WitnessError};
 
 const ORIGIN: &str = "example.com/log";
 
@@ -125,4 +126,29 @@ fn pq_verifier_key_round_trips() {
     assert!(vkey.public_key().starts_with(b"ciphervault/mldsa65-note-v1"));
     let parsed = MlDsa65NoteVerifier::from_vkey(&vkey.to_string()).unwrap();
     assert_eq!(parsed, pq_v);
+}
+
+#[test]
+fn witness_hybrid_verification_requires_both_log_signatures() {
+    let (ed, ed_v, pq, pq_v) = keys();
+    let checkpoint = checkpoint();
+    let hybrid = checkpoint
+        .sign_hybrid(&ed, &pq)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let body = AddCheckpointRequest::encode(0, &[], hybrid.as_bytes());
+    let request = AddCheckpointRequest::parse(&body).unwrap();
+    let accepted = request.verify_hybrid(&ed_v, &pq_v, None).unwrap();
+    assert_eq!(accepted.log_signatures().len(), 2);
+
+    let ed_only = checkpoint.sign(&ed).unwrap().encode().unwrap();
+    let body = AddCheckpointRequest::encode(0, &[], ed_only.as_bytes());
+    let request = AddCheckpointRequest::parse(&body).unwrap();
+    assert!(matches!(
+        request.verify_hybrid(&ed_v, &pq_v, None),
+        Err(WitnessError::Forbidden)
+    ));
+    // The legacy verifier still accepts the Ed25519-only checkpoint.
+    request.verify(&ed_v, None).unwrap();
 }
