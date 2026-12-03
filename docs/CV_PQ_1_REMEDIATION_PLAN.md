@@ -287,6 +287,9 @@ snapshot fails closed.
 
 ## 7. WP-6 — Phase 4
 
+**Status: DPoP hybrid binding implemented (3 December 2026); vouchers/leases/PoS, transparency
+checkpoints, WebAuthn and Noise remain.**
+
 1. **DPoP**: add `bind_pubkey_hybrid_hex` (CVSP) and a suite claim; accept Ed25519 during a
    transition; bind the token to the hybrid key; downgrade tests.
 2. **Vouchers / leases / PoS**: replace `signature_hex` with algorithm-tagged blobs; keep old

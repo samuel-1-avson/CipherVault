@@ -11,7 +11,11 @@
 //! `sig` is an ed25519 signature (domain `dpop-v1`, via the shared
 //! [`sign_with_domain`](ciphervault_crypto::signatures::sign_with_domain)
 //! construction) over `timestamp_be ‖ nonce ‖ jti ‖ tenant_id`, binding the
-//! proof to one token, one tenant, and one instant. The client nonce makes
+//! proof to one token, one tenant, and one instant. Tokens bound with
+//! `bind_pubkey_hybrid_hex` carry a CVSP Ed25519+ML-DSA-65 key and a
+//! `cnf_suite = "pq-hybrid"` claim; their proof signature is the CVSG hybrid
+//! blob instead (both halves must verify). Tokens without a suite claim keep
+//! the legacy Ed25519 behavior. The client nonce makes
 //! every proof unique, and proofs are single-use (replay cache), so a
 //! captured proof replays nowhere — unlike method/URI binding, this needs
 //! no handler-signature churn and survives legitimate same-second bursts.
@@ -24,11 +28,17 @@
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use ciphervault_crypto::pq::HybridVerificationKey;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 
 use crate::scope_tokens::ScopeClaims;
 use crate::util::b64_decode;
+
+/// Confirmation-key suite for legacy Ed25519-bound tokens.
+pub(crate) const DPOP_SUITE_ED25519: &str = "ed25519";
+/// Confirmation-key suite for CVSP Ed25519+ML-DSA-65-bound tokens.
+pub(crate) const DPOP_SUITE_HYBRID: &str = "pq-hybrid";
 
 /// Request header carrying the proof.
 pub(crate) const DPOP_HEADER: &str = "dpop";
@@ -106,21 +116,37 @@ pub(crate) fn verify_dpop(
     if now.abs_diff(timestamp) > DPOP_WINDOW_SECONDS {
         return Err(DpopError::Expired);
     }
-    let signature: [u8; 64] = b64_decode(sig_b64, "dpop signature")
-        .map_err(|_| DpopError::Invalid)?
-        .try_into()
-        .map_err(|_| DpopError::Invalid)?;
+    let signature = b64_decode(sig_b64, "dpop signature").map_err(|_| DpopError::Invalid)?;
     let nonce = b64_decode(nonce_b64, "dpop nonce").map_err(|_| DpopError::Invalid)?;
     if nonce.is_empty() || nonce.len() > 64 {
         return Err(DpopError::Invalid);
     }
-    let key: [u8; 32] = hex::decode(cnf)
-        .map_err(|_| DpopError::Invalid)?
-        .try_into()
-        .map_err(|_| DpopError::Invalid)?;
     let message = dpop_message(timestamp, &nonce, &claims.jti, &claims.tenant_id);
-    ciphervault_crypto::signatures::verify_with_domain(&key, DPOP_CONTEXT, &message, &signature)
-        .map_err(|_| DpopError::Invalid)?;
+    match claims.cnf_suite.as_deref() {
+        None | Some(DPOP_SUITE_ED25519) => {
+            let signature: [u8; 64] = signature.try_into().map_err(|_| DpopError::Invalid)?;
+            let key: [u8; 32] = hex::decode(cnf)
+                .map_err(|_| DpopError::Invalid)?
+                .try_into()
+                .map_err(|_| DpopError::Invalid)?;
+            ciphervault_crypto::signatures::verify_with_domain(
+                &key,
+                DPOP_CONTEXT,
+                &message,
+                &signature,
+            )
+            .map_err(|_| DpopError::Invalid)?;
+        }
+        Some(DPOP_SUITE_HYBRID) => {
+            let key_bytes = hex::decode(cnf).map_err(|_| DpopError::Invalid)?;
+            let verifying =
+                HybridVerificationKey::from_bytes(&key_bytes).map_err(|_| DpopError::Invalid)?;
+            verifying
+                .verify(DPOP_CONTEXT, &message, &signature)
+                .map_err(|_| DpopError::Invalid)?;
+        }
+        Some(_) => return Err(DpopError::Invalid),
+    }
     // Single-use: the first presentation wins; prune the retention tail.
     let proof_hash = hex::encode(Sha256::digest(raw.trim().as_bytes()));
     db.execute(
@@ -193,6 +219,18 @@ pub(crate) fn validate_binding_key(hex_key: &str) -> Result<String, String> {
         return Err("bind_pubkey_ed25519_hex is a weak public key".to_string());
     }
     Ok(hex::encode(key))
+}
+
+/// Validates a mint-time hybrid binding key: hex of a CVSP Ed25519+ML-DSA-65
+/// public key. Returns the normalized lowercase encoding.
+pub(crate) fn validate_hybrid_binding_key(hex_key: &str) -> Result<String, String> {
+    let trimmed = hex_key.trim();
+    let bytes = hex::decode(trimmed)
+        .map_err(|_| "bind_pubkey_hybrid_hex must be hexadecimal".to_string())?;
+    let _verifying = HybridVerificationKey::from_bytes(&bytes).map_err(|_| {
+        "bind_pubkey_hybrid_hex is not a CVSP Ed25519+ML-DSA-65 public key".to_string()
+    })?;
+    Ok(hex::encode(bytes))
 }
 
 #[cfg(test)]
@@ -338,6 +376,114 @@ mod tests {
         // Empty, non-hex, short, and the small-order identity point.
         for bad in ["", "zz", &"ab".repeat(16), &"00".repeat(32)] {
             assert!(validate_binding_key(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn hybrid_key() -> ciphervault_crypto::pq::HybridSigningKey {
+        ciphervault_crypto::pq::HybridSigningKey::from_seeds([0x55; 32], [0x66; 32])
+    }
+
+    fn hybrid_bound_claims() -> ScopeClaims {
+        let key = hybrid_key();
+        ScopeClaims::new("tenant-a", "project-a", "account:ci", 1000, 9_999_999_999)
+            .with_cnf_hybrid(&hex::encode(key.to_verifying_bytes()))
+    }
+
+    fn hybrid_proof_header(
+        claims: &ScopeClaims,
+        key: &ciphervault_crypto::pq::HybridSigningKey,
+        now: u64,
+        nonce: &[u8],
+    ) -> String {
+        let message = dpop_message(now, nonce, &claims.jti, &claims.tenant_id);
+        let signature = key.sign(DPOP_CONTEXT, &message).unwrap();
+        format!(
+            "{}.{now}.{}",
+            crate::util::b64_encode(&signature),
+            crate::util::b64_encode(nonce)
+        )
+    }
+
+    #[test]
+    fn valid_hybrid_proof_accepted_once_then_replay_rejected() {
+        let (root, state, _app) = test_app("dpop-hybrid-replay");
+        let db = state.connection().unwrap();
+        let claims = hybrid_bound_claims();
+        assert_eq!(claims.cnf_suite.as_deref(), Some(DPOP_SUITE_HYBRID));
+        let key = hybrid_key();
+        let proof = hybrid_proof_header(&claims, &key, 1500, b"hybrid-nonce-01");
+        let headers = headers_with_proof(&proof);
+        verify_dpop(&db, &claims, &headers, 1500).unwrap();
+        assert!(matches!(
+            verify_dpop(&db, &claims, &headers, 1501).unwrap_err(),
+            DpopError::Replay
+        ));
+        cleanup(root);
+    }
+
+    #[test]
+    fn hybrid_bound_token_rejects_ed25519_proof() {
+        let (root, state, _app) = test_app("dpop-hybrid-down");
+        let db = state.connection().unwrap();
+        let claims = hybrid_bound_claims();
+        let proof = proof_header(&claims, &signing_key(), 1500, b"ed25519-proof-1");
+        assert!(matches!(
+            verify_dpop(&db, &claims, &headers_with_proof(&proof), 1500).unwrap_err(),
+            DpopError::Invalid
+        ));
+        cleanup(root);
+    }
+
+    #[test]
+    fn ed25519_bound_token_rejects_hybrid_proof() {
+        let (root, state, _app) = test_app("dpop-ed-down");
+        let db = state.connection().unwrap();
+        let claims = bound_claims();
+        let proof = hybrid_proof_header(&claims, &hybrid_key(), 1500, b"hybrid-proof-1");
+        assert!(matches!(
+            verify_dpop(&db, &claims, &headers_with_proof(&proof), 1500).unwrap_err(),
+            DpopError::Invalid
+        ));
+        cleanup(root);
+    }
+
+    #[test]
+    fn legacy_unsuited_ed25519_token_still_verifies() {
+        let (root, state, _app) = test_app("dpop-legacy-suite");
+        let db = state.connection().unwrap();
+        let mut claims = bound_claims();
+        claims.cnf_suite = None; // minted before the suite claim existed
+        let proof = proof_header(&claims, &signing_key(), 1500, b"legacy-proof-1");
+        verify_dpop(&db, &claims, &headers_with_proof(&proof), 1500).unwrap();
+        cleanup(root);
+    }
+
+    #[test]
+    fn unknown_confirmation_suite_rejected() {
+        let (root, state, _app) = test_app("dpop-bad-suite");
+        let db = state.connection().unwrap();
+        let mut claims = bound_claims();
+        claims.cnf_suite = Some("ml-dsa-only".into());
+        let proof = proof_header(&claims, &signing_key(), 1500, b"bad-suite-1");
+        assert!(matches!(
+            verify_dpop(&db, &claims, &headers_with_proof(&proof), 1500).unwrap_err(),
+            DpopError::Invalid
+        ));
+        cleanup(root);
+    }
+
+    #[test]
+    fn hybrid_binding_key_validation() {
+        let good = hex::encode(hybrid_key().to_verifying_bytes());
+        assert_eq!(validate_hybrid_binding_key(&good).unwrap(), good);
+        assert_eq!(
+            validate_hybrid_binding_key(&good.to_uppercase()).unwrap(),
+            good
+        );
+        // A raw Ed25519 key, empty, and truncated CVSP keys are rejected.
+        let ed25519 = hex::encode(signing_key().verifying_key().to_bytes());
+        for bad in ["", "zz", &ed25519, &good[..good.len() - 2]] {
+            assert!(validate_hybrid_binding_key(bad).is_err(), "{bad}");
         }
     }
 }

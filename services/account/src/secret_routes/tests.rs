@@ -2012,6 +2012,7 @@ async fn mint_bound_token_requires_proof() {
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(claims.cnf_suite.as_deref(), Some("ed25519"));
     cleanup(root);
 }
 

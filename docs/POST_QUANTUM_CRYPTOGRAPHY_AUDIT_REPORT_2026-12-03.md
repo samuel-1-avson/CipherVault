@@ -44,7 +44,8 @@ F-01 and F-02 block a truthful "PQ-safe" claim.**
 | 3 | `migrate pq` re-root + all locally retained snapshots re-encrypted | `apps/cli/src/commands/pq_migrate.rs` | migration test passes |
 | 3 | v2 kit written at `kit.pq.txt`, legacy DB backup, optional purge | same, lines 328-370 | migration test passes |
 | 3b | Operator-side expiry proof | **not implemented** | no code, no API |
-| 4 | DPoP, vouchers/leases/PoS, translog checkpoints, WebAuthn | **not implemented** | still classical |
+| 4a | DPoP hybrid binding (`bind_pubkey_hybrid_hex`, `cnf_suite`) | `services/account/src/dpop.rs`, `scope_tokens.rs`, `secret_routes/scope_tokens.rs` | 12 DPoP + 173 account tests |
+| 4b | Vouchers/leases/PoS, translog checkpoints, WebAuthn, Noise | **not implemented** | still classical |
 | 5 | CipherChain block v5 | **not implemented** | still Ed25519 `[u8;64]` |
 
 ### Test evidence from this audit
@@ -479,6 +480,12 @@ Estimated effort: 1-2 weeks.
 1. **DPoP** (`services/account/src/dpop.rs`): add `bind_pubkey_hybrid_hex` carrying a `CVSP`
    key and a suite tag; accept the existing Ed25519 claim during a transition window; bind
    the access token to the hybrid key. Add a downgrade test.
+
+**Implemented (3 December 2026):** scope tokens can be bound with
+`bind_pubkey_hybrid_hex`; the mint sets `cnf_suite = "pq-hybrid"` and the DPoP proof carries a
+CVSG Ed25519+ML-DSA-65 signature. Tokens without a suite claim keep the legacy Ed25519 path.
+Tests cover a valid hybrid proof, replay, hybrid-vs-Ed25519 downgrades in both directions,
+legacy unsuited tokens, unknown suites and hybrid key validation.
 2. **Operator vouchers / leases / PoS** (`crates/storage/src/types.rs`): replace the
    `signature_hex` fields with algorithm-tagged blobs (`cv1:` / `cvpq1:` or a CBOR struct);
    keep old records readable; update every verifier.

@@ -145,6 +145,15 @@ Handoffs lose factor proof. The recovery-code sheet remains full-account recover
 authority, not independent multi-party approval. The dated deployment ledger
 describes production before these working changes.
 
+## Scope-token DPoP binding
+
+Scope tokens support two confirmation-key suites. `bind_pubkey_ed25519_hex` keeps the original
+32-byte Ed25519 binding; `bind_pubkey_hybrid_hex` binds a CVSP Ed25519+ML-DSA-65 key and sets
+`cnf_suite = "pq-hybrid"`. Tokens minted before the suite claim keep verifying as Ed25519. A
+hybrid-bound token rejects an Ed25519-only proof and an Ed25519-bound token rejects a hybrid
+proof; unknown suites fail closed. The hybrid proof header carries the full CVSG signature
+(about 4.5 KB base64url), so deployments with small HTTP header limits must account for it.
+
 ## Scoped execution
 
 Scoped `run` resolves project/environment grants using the account endpoint and scope token. It lists metadata, then obtains requested values in one authorized batch at `POST /v1/projects/{project}/environments/{environment}/materialize`. It supports at most 100 requested secrets and 128 KiB total values. Missing/duplicate/unexpected names, full possibly partial metadata pages and revision mismatches abort before starting the child. `--revision <64hex>` pins the expected batch revision. `--dry-run` obtains metadata only; no values are materialized. Legacy snapshot execution remains available with `--legacy`.
