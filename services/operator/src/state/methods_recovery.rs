@@ -504,6 +504,207 @@ impl OperatorState {
         Ok((new_records.len() as u64, new_bytes))
     }
 
+    /// Apply a recovery-authority-signed `ExpiryCommitment`.
+    ///
+    /// Envelopes named by CID are removed from the log, objects are tombstoned
+    /// before their bytes are deleted, and the commitment is appended for
+    /// audit. The operator refuses to retire the active head, the genesis, any
+    /// certificate, any head, or any record that is not an envelope. Returns a
+    /// signed receipt bound to the locator and the commitment CID.
+    pub fn expire_recovery_records(
+        &self,
+        locator_hex: &str,
+        record: &[u8],
+    ) -> Result<ciphervault_format::ExpiryReceipt, String> {
+        use ciphervault_format::{
+            compute_digest, from_canonical_cbor, DeviceCertificate, EpochEnvelope,
+            ExpiryCommitment, ExpiryReceipt, GenesisRecord, HeadRecord, Suite,
+        };
+        use std::collections::HashSet;
+
+        if locator_hex.len() != 64 || hex::decode(locator_hex).is_err() {
+            return Err("Invalid recovery locator (must be 64 hex characters)".into());
+        }
+        let commitment: ExpiryCommitment = from_canonical_cbor(record)
+            .map_err(|e| format!("invalid expiry commitment: {e}"))?;
+        let log_path = self
+            .data_dir
+            .join("recovery")
+            .join(format!("{locator_hex}.log"));
+        let _guard = lock_or_recover(self.io_stripe(locator_hex), "io_stripe");
+
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut registered_pk: Option<Vec<u8>> = None;
+        let mut registered_suite: Option<Suite> = None;
+        let mut genesis_vault: Option<Vec<u8>> = None;
+        let (_record_count, _committed_offset) = Self::scan_recovery_log(&log_path, |r| {
+            records.push(r.to_vec());
+            if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
+                if genesis.verify().is_ok() {
+                    if let Ok(suite) = Suite::from_genesis(&genesis) {
+                        registered_pk = Some(genesis.recovery_signing_pk.clone());
+                        registered_suite = Some(suite);
+                        genesis_vault = Some(genesis.vault_id.clone());
+                    }
+                }
+            }
+        })?;
+        let recovery_pk = registered_pk.ok_or("No registered recovery authority")?;
+        let suite = registered_suite.ok_or("No registered recovery suite")?;
+        let vault = genesis_vault.ok_or("No registered genesis vault")?;
+        if commitment.vault_id != vault {
+            return Err("Expiry commitment vault does not match the log".into());
+        }
+        if commitment.locator.as_slice() != hex::decode(locator_hex).map_err(|e| e.to_string())?
+        {
+            return Err("Expiry commitment locator does not match the request".into());
+        }
+        commitment
+            .verify(&recovery_pk)
+            .map_err(|e| format!("invalid expiry signature: {e}"))?;
+        if !suite.accepts_expiry(commitment.version) {
+            return Err("Expiry commitment suite mismatch".into());
+        }
+
+        let mut active_head_snapshot: Option<Vec<u8>> = None;
+        let mut genesis_cids: HashSet<[u8; 32]> = HashSet::new();
+        let mut certificate_cids: HashSet<[u8; 32]> = HashSet::new();
+        let mut head_cids: HashSet<[u8; 32]> = HashSet::new();
+        let mut present_envelopes: HashSet<[u8; 32]> = HashSet::new();
+        for r in &records {
+            let cid = compute_digest(r);
+            if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
+                if genesis.verify().is_ok() {
+                    genesis_cids.insert(cid);
+                }
+            } else if from_canonical_cbor::<DeviceCertificate>(r).is_ok() {
+                certificate_cids.insert(cid);
+            } else if let Ok(head) = from_canonical_cbor::<HeadRecord>(r) {
+                active_head_snapshot = Some(head.snapshot_id);
+                head_cids.insert(cid);
+            } else if from_canonical_cbor::<EpochEnvelope>(r).is_ok() {
+                present_envelopes.insert(cid);
+            }
+        }
+        if let Some(active) = &active_head_snapshot {
+            if commitment.snapshot_ids.iter().any(|id| id == active) {
+                return Err("Expiry commitment must not retire the active head".into());
+            }
+        }
+
+        let mut requested_envelopes: HashSet<[u8; 32]> = HashSet::new();
+        for cid in &commitment.envelope_cids {
+            let cid: [u8; 32] = cid
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Expiry commitment has a malformed envelope CID")?;
+            if genesis_cids.contains(&cid) || certificate_cids.contains(&cid) || head_cids.contains(&cid)
+            {
+                return Err("Expiry commitment names an authority record".into());
+            }
+            let exists = records.iter().any(|r| compute_digest(r) == cid);
+            if exists && !present_envelopes.contains(&cid) {
+                return Err("Expiry commitment names a non-envelope record".into());
+            }
+            requested_envelopes.insert(cid);
+        }
+
+        // Delete objects first: tombstoning is idempotent, so a later log
+        // failure leaves no bytes behind and a retry completes the log work.
+        let mut deleted_objects = Vec::new();
+        let mut already_absent = Vec::new();
+        for cid in &commitment.object_cids {
+            if self.delete_object(&hex::encode(cid))? {
+                deleted_objects.push(cid.clone());
+            } else {
+                already_absent.push(cid.clone());
+            }
+        }
+
+        let commitment_cid = compute_digest(record);
+        let mut new_records: Vec<Vec<u8>> = Vec::new();
+        let mut deleted_envelopes: Vec<Vec<u8>> = Vec::new();
+        let mut commitment_present = false;
+        for r in &records {
+            let cid = compute_digest(r);
+            if cid == commitment_cid {
+                commitment_present = true;
+            }
+            if requested_envelopes.contains(&cid) && present_envelopes.contains(&cid) {
+                deleted_envelopes.push(cid.to_vec());
+                continue;
+            }
+            new_records.push(r.clone());
+        }
+        for cid in &commitment.envelope_cids {
+            let cid: [u8; 32] = cid
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Expiry commitment has a malformed envelope CID")?;
+            if !present_envelopes.contains(&cid) {
+                already_absent.push(cid.to_vec());
+            }
+        }
+        already_absent.sort();
+        already_absent.dedup();
+        if !commitment_present {
+            new_records.push(record.to_vec());
+        }
+
+        let log_changed = !deleted_envelopes.is_empty() || !commitment_present;
+        if log_changed {
+            let new_bytes: u64 = new_records.iter().map(|r| 4 + r.len() as u64).sum();
+            if new_records.len() > MAX_RECORDS_PER_LOCATOR || new_bytes > MAX_RECOVERY_LOG_BYTES {
+                return Err("Expiry result exceeds the log limits".into());
+            }
+            let tmp_path = log_path.with_extension("expire.tmp");
+            let backup_path = log_path.with_extension("pre-expire");
+            {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&tmp_path)
+                    .map_err(|e| e.to_string())?;
+                for r in &new_records {
+                    let len = (r.len() as u32).to_be_bytes();
+                    file.write_all(&len)
+                        .and_then(|_| file.write_all(r))
+                        .map_err(|e| e.to_string())?;
+                }
+                file.sync_all().map_err(|e| e.to_string())?;
+            }
+            if backup_path.exists() {
+                let _ = fs::remove_file(&backup_path);
+            }
+            fs::rename(&log_path, &backup_path).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::rename(&tmp_path, &log_path) {
+                let _ = fs::rename(&backup_path, &log_path);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e.to_string());
+            }
+        }
+
+        let mut receipt = ExpiryReceipt {
+            version: commitment.version,
+            operator_id: self.operator_id.clone(),
+            locator: commitment.locator.clone(),
+            commitment_cid: commitment_cid.to_vec(),
+            deleted_envelopes,
+            deleted_objects,
+            already_absent,
+            created_at_utc: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            signature: Vec::new(),
+        };
+        receipt
+            .sign(&self.signing_key)
+            .map_err(|e| format!("signing expiry receipt: {e}"))?;
+        Ok(receipt)
+    }
+
     pub fn get_recovery_records(&self, locator_hex: &str) -> Vec<Vec<u8>> {
         let records = self.get_recovery_records_inner(locator_hex);
         self.metrics.observe_recovery_read(&records);

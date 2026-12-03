@@ -98,6 +98,11 @@ impl Suite {
         version == self.record_version()
     }
 
+    /// Expiry commitments and receipts use the suite's record version.
+    pub fn accepts_expiry(self, version: u32) -> bool {
+        version == self.record_version()
+    }
+
     /// Head records are independently versioned: a legacy vault uses v1 or v2,
     /// a CV-PQ-1 vault uses v3.
     pub fn accepts_head(self, version: u32) -> bool {
@@ -283,6 +288,184 @@ impl CompactedRecoveryLog {
             &unsigned,
             &self.signature,
         )
+    }
+}
+
+/// Recovery-authority-signed instruction to retire snapshots, their epoch
+/// envelopes and their object ciphertext from every operator replica.
+///
+/// The commitment is self-authenticating: an operator verifies it against the
+/// recovery authority registered in its log. `object_cids` is the complete
+/// delete list; the client must already have removed objects shared with
+/// retained snapshots.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ExpiryCommitment {
+    pub version: u32,
+    #[serde(with = "serde_bytes")]
+    pub vault_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub locator: Vec<u8>,
+    /// Snapshot record CIDs retired by this commitment (audit and active-head guard).
+    pub snapshot_ids: Vec<Vec<u8>>,
+    /// Epoch numbers retired by this commitment (audit; envelopes are named by CID).
+    pub epochs: Vec<u64>,
+    /// Recovery-log records (epoch envelopes) to remove, by record CID.
+    pub envelope_cids: Vec<Vec<u8>>,
+    /// Object-store CIDs to delete and tombstone.
+    pub object_cids: Vec<Vec<u8>>,
+    pub created_at_utc: u64,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+impl ExpiryCommitment {
+    const CONTEXT: &'static [u8] = b"expiry_commitment";
+
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        let mut unsigned = self.clone();
+        unsigned.signature = Vec::new();
+        to_canonical_cbor(&unsigned)
+    }
+
+    fn validate_body(&self) -> Result<(), FormatError> {
+        if self.vault_id.len() != 32 || self.locator.len() != 32 {
+            return Err(FormatError::MalformedRecord(
+                "Invalid expiry commitment identity".into(),
+            ));
+        }
+        if self.snapshot_ids.is_empty()
+            || self.snapshot_ids.iter().any(|cid| cid.len() != 32)
+            || self
+                .envelope_cids
+                .iter()
+                .chain(self.object_cids.iter())
+                .any(|cid| cid.len() != 32)
+        {
+            return Err(FormatError::MalformedRecord(
+                "Invalid expiry commitment CID".into(),
+            ));
+        }
+        if self.envelope_cids.is_empty() && self.object_cids.is_empty() {
+            return Err(FormatError::MalformedRecord(
+                "Expiry commitment names no envelopes or objects".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for cid in self
+            .snapshot_ids
+            .iter()
+            .chain(self.envelope_cids.iter())
+            .chain(self.object_cids.iter())
+        {
+            if !seen.insert(cid.as_slice()) {
+                return Err(FormatError::MalformedRecord(
+                    "Expiry commitment repeats a CID".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sign(&mut self, recovery_sk: &SigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper requires a v1 expiry commitment".into(),
+            ));
+        }
+        self.validate_body()?;
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = sign_with_domain(recovery_sk, Self::CONTEXT, &unsigned).to_vec();
+        Ok(())
+    }
+
+    pub fn sign_pq(&mut self, recovery_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper requires a v2 expiry commitment".into(),
+            ));
+        }
+        self.validate_body()?;
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = recovery_key.sign(Self::CONTEXT, &unsigned)?;
+        Ok(())
+    }
+
+    pub fn verify(&self, recovery_pk: &[u8]) -> Result<(), FormatError> {
+        self.validate_body()?;
+        let suite = Suite::from_recovery_key(recovery_pk)?;
+        if !suite.accepts_expiry(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "expiry commitment version {} does not match the {suite:?} suite",
+                self.version
+            )));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        verify_record_signature(
+            suite,
+            recovery_pk,
+            Self::CONTEXT,
+            &unsigned,
+            &self.signature,
+        )
+    }
+}
+
+/// Operator-signed receipt for one applied `ExpiryCommitment`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ExpiryReceipt {
+    pub version: u32,
+    pub operator_id: String,
+    #[serde(with = "serde_bytes")]
+    pub locator: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub commitment_cid: Vec<u8>,
+    pub deleted_envelopes: Vec<Vec<u8>>,
+    pub deleted_objects: Vec<Vec<u8>>,
+    pub already_absent: Vec<Vec<u8>>,
+    pub created_at_utc: u64,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+impl ExpiryReceipt {
+    const CONTEXT: &'static [u8] = b"expiry_receipt";
+
+    pub fn signing_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        if self.locator.len() != 32 || self.commitment_cid.len() != 32 {
+            return Err(FormatError::MalformedRecord(
+                "Invalid expiry receipt identity".into(),
+            ));
+        }
+        if self
+            .deleted_envelopes
+            .iter()
+            .chain(self.deleted_objects.iter())
+            .chain(self.already_absent.iter())
+            .any(|cid| cid.len() != 32)
+        {
+            return Err(FormatError::MalformedRecord(
+                "Invalid expiry receipt CID".into(),
+            ));
+        }
+        let mut unsigned = self.clone();
+        unsigned.signature = Vec::new();
+        to_canonical_cbor(&unsigned)
+    }
+
+    pub fn sign(&mut self, operator_sk: &SigningKey) -> Result<(), FormatError> {
+        let unsigned = self.signing_bytes()?;
+        self.signature = sign_with_domain(operator_sk, Self::CONTEXT, &unsigned).to_vec();
+        Ok(())
+    }
+
+    pub fn verify(&self, operator_pk: &[u8; 32]) -> Result<(), FormatError> {
+        let unsigned = self.signing_bytes()?;
+        let signature = <[u8; 64]>::try_from(self.signature.as_slice()).map_err(|_| {
+            FormatError::MalformedRecord("Invalid expiry receipt signature length".into())
+        })?;
+        verify_with_domain(operator_pk, Self::CONTEXT, &unsigned, &signature).map_err(|_| {
+            FormatError::MalformedRecord("Invalid expiry receipt signature".into())
+        })
     }
 }
 

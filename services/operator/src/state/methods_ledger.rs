@@ -160,10 +160,47 @@ impl OperatorState {
     }
 
     /// Whether the store holds a complete object for `cid_hex` (atomic
-    /// renames mean presence implies completeness). Metadata-only: the
-    /// repair scanner filters candidates without reading bytes.
+    /// renames mean presence implies completeness). Tombstoned objects are
+    /// treated as absent even if a stale file survived a crash.
     pub fn has_object(&self, cid_hex: &str) -> bool {
-        cid_hex.len() == 64 && self.data_dir.join("objects").join(cid_hex).is_file()
+        cid_hex.len() == 64
+            && !self.is_object_expired(cid_hex)
+            && self.data_dir.join("objects").join(cid_hex).is_file()
+    }
+
+    /// Whether an expiry commitment has tombstoned this object.
+    pub fn is_object_expired(&self, cid_hex: &str) -> bool {
+        if cid_hex.len() != 64 || hex::decode(cid_hex).is_err() {
+            return false;
+        }
+        self.data_dir
+            .join("objects")
+            .join(".expired")
+            .join(cid_hex)
+            .is_file()
+    }
+
+    /// Deletes an object and writes a durable tombstone before removing the
+    /// bytes. Returns whether the object file existed. Tombstones block later
+    /// puts (including mesh repair), so a lagging peer cannot resurrect
+    /// expired ciphertext after the commitment has been applied.
+    pub fn delete_object(&self, cid_hex: &str) -> Result<bool, String> {
+        if cid_hex.len() != 64 || hex::decode(cid_hex).is_err() {
+            return Err("Invalid CID length (must be 64 hex characters)".into());
+        }
+        let _stripe_guard = lock_or_recover(self.io_stripe(cid_hex), "io_stripe");
+        let marker_dir = self.data_dir.join("objects").join(".expired");
+        fs::create_dir_all(&marker_dir).map_err(|e| e.to_string())?;
+        let marker = marker_dir.join(cid_hex);
+        if !marker.is_file() {
+            self.persist_atomic(&marker, b"expired")?;
+        }
+        let obj_path = self.data_dir.join("objects").join(cid_hex);
+        let existed = obj_path.is_file();
+        if existed {
+            fs::remove_file(&obj_path).map_err(|e| e.to_string())?;
+        }
+        Ok(existed)
     }
 
     /// Lists locally stored object CIDs for the repair scanner: up to
@@ -251,7 +288,7 @@ impl OperatorState {
     /// exists with byte-identical content. False on any doubt (missing,
     /// unreadable, malformed CID) — the inner write then validates fully.
     fn object_matches(&self, cid_hex: &str, bytes: &[u8]) -> bool {
-        if cid_hex.len() != 64 {
+        if cid_hex.len() != 64 || self.is_object_expired(cid_hex) {
             return false;
         }
         let obj_path = self.data_dir.join("objects").join(cid_hex);
@@ -268,6 +305,9 @@ impl OperatorState {
         }
         if cid_hex.len() != 64 {
             return Err("Invalid CID length (must be 64 hex characters)".into());
+        }
+        if self.is_object_expired(cid_hex) {
+            return Err("Object has been expired".into());
         }
         let expected_digest = hex::decode(cid_hex).map_err(|e| e.to_string())?;
         if expected_digest.len() != 32 {
@@ -300,7 +340,7 @@ impl OperatorState {
     }
 
     fn get_object_inner(&self, cid_hex: &str) -> Option<Vec<u8>> {
-        if cid_hex.len() != 64 || hex::decode(cid_hex).is_err() {
+        if cid_hex.len() != 64 || hex::decode(cid_hex).is_err() || self.is_object_expired(cid_hex) {
             return None;
         }
         let obj_path = self.data_dir.join("objects").join(cid_hex);

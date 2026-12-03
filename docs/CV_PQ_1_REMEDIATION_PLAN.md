@@ -268,6 +268,9 @@ remains the only open WP-4 item.
 
 ## 6. WP-5 — Phase 3b operator expiry
 
+**Status: core implemented (3 December 2026); three-operator drill, `recovery audit`, purge
+gating and the P2P route remain open.**
+
 1. A recovery-key-signed `ExpiryCommitment` naming the snapshot IDs, epochs, envelope CIDs
    and object CIDs to retire.
 2. `POST /recovery/expire` on each operator: verify the commitment, delete or tombstone the

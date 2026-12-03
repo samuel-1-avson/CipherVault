@@ -368,6 +368,18 @@ impl OperatorClient {
         self.transport.get_recovery_records(locator).await
     }
 
+    /// Applies a recovery-key-signed expiry commitment. Returns the
+    /// operator's signed receipt as canonical CBOR bytes.
+    pub async fn expire_recovery(
+        &self,
+        locator: &[u8; 32],
+        commitment_bytes: Vec<u8>,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.transport
+            .expire_recovery(locator, commitment_bytes)
+            .await
+    }
+
     pub async fn announce_peer(
         &self,
         descriptor: &crate::types::PeerDescriptor,
