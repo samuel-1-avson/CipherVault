@@ -441,6 +441,13 @@ impl HybridConsensusSigner {
         self.id
     }
 
+    /// Signs an opaque gossip body with the CVSP key.
+    pub fn sign_raw(&self, payload: &[u8]) -> Result<Vec<u8>, ChainError> {
+        self.signing_key
+            .sign(crate::sync_v5::SYNC_V5_CONTEXT, payload)
+            .map_err(|e| ChainError::InvalidSignature(e.to_string()))
+    }
+
     /// The algorithm-tagged key to put in a validator set.
     pub fn validator_key(&self) -> ValidatorKey {
         ValidatorKey {
@@ -552,6 +559,12 @@ impl ConsensusSigner {
     /// Returns the public key of the signer.
     pub fn public_key(&self) -> [u8; 32] {
         self.public_key
+    }
+
+    /// The 32-byte Ed25519 seed, for constructing a v5 signer whose ML-DSA
+    /// half uses an independent persisted seed.
+    pub fn seed_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
     }
 
     /// Signs opaque bytes (gossip envelopes, challenges) with the device key.

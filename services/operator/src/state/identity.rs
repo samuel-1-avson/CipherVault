@@ -193,3 +193,11 @@ pub struct ChainSyncSlot {
     pub validators: Option<ValidatorSet>,
     pub hub: Option<ChainSyncHub>,
 }
+
+/// CVSP v5 chain sync state. A v5 operator is opt-in: the slot is empty
+/// until a v5 genesis is present and its validator set is installed.
+#[derive(Debug, Default)]
+pub struct ChainSyncSlotV5 {
+    pub validators: Option<ValidatorSetV5>,
+    pub hub: Option<ChainSyncHubV5>,
+}

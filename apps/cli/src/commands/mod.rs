@@ -9,11 +9,13 @@ pub(crate) mod audit;
 pub(crate) mod auth;
 pub(crate) mod backup_status;
 pub(crate) mod chain_explorer;
+pub(crate) mod chain_init;
 pub(crate) mod context;
 pub(crate) mod dpop;
 pub(crate) mod feed;
 pub(crate) mod fleet_cli;
 pub(crate) mod genesis;
+pub(crate) mod genesis_v5;
 pub(crate) mod hook;
 pub(crate) mod init;
 pub(crate) mod inspect;
@@ -48,9 +50,11 @@ pub(crate) use anchor::*;
 pub(crate) use approvals::*;
 pub(crate) use audit::*;
 pub(crate) use auth::*;
+pub(crate) use chain_init::*;
 pub(crate) use context::*;
 pub(crate) use feed::*;
 pub(crate) use fleet_cli::*;
+pub(crate) use genesis_v5::*;
 pub(crate) use hook::*;
 pub(crate) use init::*;
 pub(crate) use inspect::*;
@@ -369,12 +373,35 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 cmd_anchor(head, rotate_to).await
             }
         }
+        crate::Commands::AnchorPq { head } => cmd_anchor_pq(head).await,
         crate::Commands::VerifyAnchor { head } => cmd_verify_anchor(head).await,
-        crate::Commands::ChainExplorer { query } => {
-            let view = chain_explorer::read_chain_explorer(query.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&view)?);
+        crate::Commands::ChainExplorer { query, suite } => {
+            if matches!(suite.to_ascii_lowercase().as_str(), "pq" | "v5" | "hybrid") {
+                let view = chain_explorer::read_chain_explorer_v5(query.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                let view = chain_explorer::read_chain_explorer(query.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
             Ok(())
         }
+        crate::Commands::Chain { sub } => match sub {
+            crate::ChainSubcommand::Init {
+                suite,
+                chain_dir,
+                chain_id,
+                timestamp,
+            } => cmd_chain_init(&suite, chain_dir.as_deref(), &chain_id, timestamp),
+            crate::ChainSubcommand::KeyExport { suite, out } => {
+                cmd_chain_key_export(&suite, out.as_deref())
+            }
+            crate::ChainSubcommand::ActivatePq {
+                v4_chain_dir,
+                v5_chain_dir,
+                chain_id,
+                timestamp,
+            } => cmd_chain_activate_pq(&v4_chain_dir, &v5_chain_dir, &chain_id, timestamp),
+        },
         crate::Commands::Genesis { sub } => match sub {
             GenesisSubcommand::Propose {
                 validators,
@@ -388,6 +415,20 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 signatures,
                 chain_dir,
             } => genesis::cmd_genesis_assemble(&proposal, &signatures, &chain_dir),
+            GenesisSubcommand::ProposePq {
+                validators,
+                timestamp,
+                chain_id,
+                out,
+            } => cmd_genesis_propose_pq(&validators, timestamp, &chain_id, &out),
+            GenesisSubcommand::SignPq { proposal, out } => {
+                cmd_genesis_sign_pq(&proposal, &out)
+            }
+            GenesisSubcommand::AssemblePq {
+                proposal,
+                signatures,
+                chain_dir,
+            } => cmd_genesis_assemble_pq(&proposal, &signatures, &chain_dir),
         },
         crate::Commands::PublishPublicFeed { output, network } => {
             crate::cmd_publish_public_feed(output, network)

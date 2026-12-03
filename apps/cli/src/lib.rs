@@ -71,8 +71,10 @@ Developer: run & automate:
   export-env           Print decrypted env vars as JSON for secret-manager integrations (PRINTS SECRET VALUES; refuses a terminal without --force-tty)
   watch                Watch tracked confidential files and automatically create snapshots on save
   anchor               Anchor a snapshot head commitment to CipherChain (sovereign PoA ledger)
+  anchor-pq            Anchor a snapshot head commitment to the CVSP v5 CipherChain (local solo chain)
   verify-anchor        Verify a CipherChain sovereign commitment and Merkle inclusion proof
   chain-explorer       Read verified local CipherChain blocks as JSON without opening private keys
+  chain                Initialize a local chain or export this node's validator key
   approve             Out-of-band cryptographic approval and multi-party authorization
   token                Manage physical hardware security tokens (YubiKey PIV / PC/SC)
 
@@ -757,6 +759,15 @@ enum Commands {
         interval: u64,
     },
 
+    /// Anchor a snapshot head commitment to the CVSP v5 CipherChain (local solo chain)
+    AnchorPq {
+        #[arg(
+            long,
+            help = "Snapshot head CID (hex) to anchor (defaults to active head)"
+        )]
+        head: Option<String>,
+    },
+
     /// Verify a CipherChain sovereign commitment and Merkle inclusion proof
     VerifyAnchor {
         #[arg(
@@ -770,6 +781,14 @@ enum Commands {
     ChainExplorer {
         #[arg(long, help = "Block height, block hash, or opaque commitment")]
         query: Option<String>,
+        #[arg(long, default_value = "v4", help = "Chain suite: v4 or pq (v5)")]
+        suite: String,
+    },
+
+    /// Initialize a local chain or export this node's validator key
+    Chain {
+        #[command(subcommand)]
+        sub: ChainSubcommand,
     },
 
     /// Multi-party genesis ceremony for the sovereign CipherChain
@@ -1786,6 +1805,41 @@ enum ApproveSubcommand {
 }
 
 #[derive(Subcommand)]
+enum ChainSubcommand {
+    /// Initialize a local CipherChain (defaults to the CVSP v5 suite)
+    Init {
+        #[arg(long, default_value = "pq", help = "Chain suite: pq (v5) or v4")]
+        suite: String,
+        #[arg(long, help = "Chain directory (defaults to <vault>/chain)")]
+        chain_dir: Option<String>,
+        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        chain_id: String,
+        #[arg(long, help = "Genesis timestamp in millis since epoch")]
+        timestamp: Option<u64>,
+    },
+
+    /// Export this node's validator public key
+    KeyExport {
+        #[arg(long, default_value = "pq", help = "Chain suite: pq (CVSP) or v4")]
+        suite: String,
+        #[arg(long, help = "Output file (prints to stdout when omitted)")]
+        out: Option<String>,
+    },
+
+    /// Activate a v5 chain from a completed v4 chain (single-validator path)
+    ActivatePq {
+        #[arg(long, help = "Existing v4 chain directory")]
+        v4_chain_dir: String,
+        #[arg(long, help = "New v5 chain directory")]
+        v5_chain_dir: String,
+        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        chain_id: String,
+        #[arg(long, help = "Activation timestamp in millis since epoch")]
+        timestamp: u64,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum GenesisSubcommand {
     /// Build the deterministic unsigned genesis proposal (share out-of-band)
     Propose {
@@ -1829,6 +1883,36 @@ pub(crate) enum GenesisSubcommand {
         #[arg(help = "Signature files from members (quorum required)")]
         signatures: Vec<String>,
         #[arg(long, help = "Empty chain dir to write blocks + genesis record into")]
+        chain_dir: String,
+    },
+
+    /// Build a CVSP (v5) genesis proposal
+    ProposePq {
+        #[arg(help = "Comma-separated hex CVSP validator public keys")]
+        validators: String,
+        #[arg(long, help = "Genesis timestamp in millis since epoch")]
+        timestamp: u64,
+        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        chain_id: String,
+        #[arg(long, default_value = "genesis_proposal_v5.json", help = "Output proposal file")]
+        out: String,
+    },
+
+    /// Sign a CVSP (v5) genesis proposal with this member's v5 device key
+    SignPq {
+        #[arg(help = "Proposal file from genesis propose-pq")]
+        proposal: String,
+        #[arg(long, default_value = "genesis_signature_v5.json", help = "Output signature file")]
+        out: String,
+    },
+
+    /// Combine CVSP (v5) signatures into a chain dir
+    AssemblePq {
+        #[arg(help = "Proposal file from genesis propose-pq")]
+        proposal: String,
+        #[arg(help = "Signature files from members (quorum required)")]
+        signatures: Vec<String>,
+        #[arg(long, help = "Empty chain dir to write v5 blocks into")]
         chain_dir: String,
     },
 }

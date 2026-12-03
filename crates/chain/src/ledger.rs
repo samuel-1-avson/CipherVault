@@ -26,7 +26,7 @@ const TIP_SNAPSHOT_FILE: &str = "tip.json";
 /// either the old file or the new one, never a truncated one. `open` ignores
 /// the `.tmp` leftovers of an interrupted write (they lack the `.json`
 /// extension).
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {
     use std::io::Write;
     let io = |e: std::io::Error| ChainError::Io(format!("{}: {e}", path.display()));
     let mut tmp_name = path
@@ -48,14 +48,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChainError> {
 /// Makes a rename or removal in `path`'s directory durable (Unix). Windows
 /// has no directory fsync; NTFS journals the rename itself.
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) {
+pub(crate) fn sync_parent_dir(path: &Path) {
     if let Some(dir) = path.parent().and_then(|p| fs::File::open(p).ok()) {
         let _ = dir.sync_all();
     }
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) {}
+pub(crate) fn sync_parent_dir(_path: &Path) {}
 
 fn read_block(path: &Path) -> Result<CipherChainBlock, ChainError> {
     let json =
@@ -540,6 +540,12 @@ impl SovereignLedger {
     /// Latest cumulative state Merkle root.
     pub fn state_root(&self) -> [u8; 32] {
         self.state_merkle_tree.root()
+    }
+
+    /// Committed commitment-leaf history, in order. Used to seed a v5 chain
+    /// at an activation boundary without recomputing the v4 state root.
+    pub fn cumulative_commitments(&self) -> &[[u8; 32]] {
+        &self.cumulative_commitments
     }
 
     /// Validator set authorized on this ledger.

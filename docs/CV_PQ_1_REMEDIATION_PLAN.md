@@ -291,8 +291,8 @@ snapshot fails closed.
 ## 7. WP-6 — Phase 4
 
 **Status: DPoP hybrid binding, algorithm-tagged voucher/lease/PoS signatures, operator producer
-cutover, and ML-DSA-65 transparency checkpoints implemented (3 December 2026); WebAuthn and
-Noise remain.**
+cutover, ML-DSA-65 transparency checkpoints, and WebAuthn/Noise risk documentation implemented
+(3 December 2026).**
 
 1. **DPoP**: add `bind_pubkey_hybrid_hex` (CVSP) and a suite claim; accept Ed25519 during a
    transition; bind the token to the hybrid key; downgrade tests.
@@ -303,8 +303,8 @@ Noise remain.**
 blobs verify with a 32-byte key, `cvpq1:` blobs require a CVSP key and a CVSG signature, and a
 key/suite mismatch fails closed. `WriteVoucher::issue_hybrid`, `LeaseReceipt::sign_hybrid` and
 `ProofOfStorageReceipt::sign_hybrid` provide hybrid producers; all verifiers accept both
-formats. The operator still issues Ed25519 receipts by default; the cutover needs its CVSP key
-published in `/v1/info` and fleet support for the tag.
+formats. The operator publishes its CVSP key in `/v1/info`, issues `cvpq1:` vouchers/leases/
+receipts by default, and accepts legacy Ed25519 issuers during drain.
 3. **Transparency log**: add ML-DSA-65 checkpoint signatures alongside Ed25519; keep witness
    ML-DSA-44 (type `0x06`) and document the split, or plan a witness key rotation to 65.
 4. **WebAuthn**: document as hardware-bound and not PQ; require user verification for
@@ -316,6 +316,10 @@ published in `/v1/info` and fleet support for the tag.
 
 ## 8. WP-7 — Phase 5
 
+**Status: v5 format, hybrid consensus, activation, anchor proofs, gossip envelopes, a v5 sync
+hub, local operator loading, and CLI genesis/init/activation landed; multi-party activation and
+the v4/v5 explorer/backfill boundary remain rollout work.**
+
 1. Block v5 with variable-length, algorithm-tagged validator keys and signatures.
 2. Validator identity = SHA-256 of the encoded key.
 3. Hybrid validator signatures; consensus rules unchanged; old blocks verifiable.
@@ -324,6 +328,9 @@ published in `/v1/info` and fleet support for the tag.
 ---
 
 ## 9. WP-8 — rollout
+
+Runbook: [POST_QUANTUM_ROLLOUT.md](POST_QUANTUM_ROLLOUT.md). Release notes:
+[RELEASE_NOTES_PQ.md](RELEASE_NOTES_PQ.md).
 
 1. `init --suite legacy|pq` (default `pq`) with a clear warning for legacy; `status` shows the
    suite, device seed provenance and envelope versions.
