@@ -235,6 +235,13 @@ cleanup, malformed markers and the retired-kit marker.
 
 ## 5. WP-4 — cryptographic assurance
 
+**Status: KATs, binding tests and zeroization implemented (3 December 2026); fuzz targets and
+external review remain open.** `crates/crypto/tests/pq_kat.rs` runs six NIST ACVP-Server
+(v1.1.0.43) KATs for ML-KEM-768 keygen/encapsulation/decapsulation and ML-DSA-65
+keygen/deterministic signing/verification; fixtures carry the source SHA-256 digests.
+`pq_hybrid_binding.rs` covers combiner and transcript binding plus Debug redaction.
+`mlkem_shared` and the derived ML-DSA seed are zeroized.
+
 1. **KATs**: FIPS 203 ML-KEM-768 keygen/encap/decap vectors and FIPS 204 ML-DSA-65
    keygen/sign/verify vectors (including context handling), committed as fixtures.
 2. **Property tests**: hybrid combiner binding (swap ephemeral key, recipient key, ML-KEM ct,

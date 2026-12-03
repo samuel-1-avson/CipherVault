@@ -22,3 +22,6 @@ subtle.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

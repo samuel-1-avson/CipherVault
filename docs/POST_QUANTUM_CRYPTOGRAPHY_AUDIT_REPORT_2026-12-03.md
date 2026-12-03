@@ -355,6 +355,14 @@ but does not schedule it.
 a fuzz target per parser, and start an external review of the combiner and the exact
 HKDF/context strings. No "PQ certified" claim before that.
 
+**Update (WP-4, 3 December 2026):** KATs and binding tests are implemented.
+`crates/crypto/tests/pq_kat.rs` runs six tests against the NIST ACVP-Server tag `v1.1.0.43`
+(`gen-val/json-files/.../internalProjection.json`): ML-KEM-768 keygen, deterministic
+encapsulation, decapsulation; ML-DSA-65 keygen, deterministic pure signing, and verification
+(valid and invalid). The extracted fixtures and the source SHA-256 digests are in
+`crates/crypto/tests/fixtures/`. `crates/crypto/tests/pq_hybrid_binding.rs` adds seven
+combiner/transcript binding and redaction tests. Still open: fuzz targets and external review.
+
 ### F-07 (Low, hygiene) — Shared secret and seed locals are not zeroized
 
 `crates/crypto/src/pq.rs` wraps the HKDF `ikm` in `Zeroizing`, but `mlkem_shared` is a plain
@@ -364,6 +372,13 @@ arrays too.
 
 **Fix**: wrap `mlkem_shared` in `Zeroizing`, take `Zeroizing<[u8; 32]>` in the seed
 constructors, and zeroize seeds after key construction.
+
+**Update (WP-4, 3 December 2026):** `mlkem_shared` is wrapped in `Zeroizing` in both
+`seal_hybrid` and `open_hybrid`, and the derived ML-DSA seed in `from_ed25519` is zeroized.
+The binding tests assert that `Debug` for `HybridKemSecretKey` and `HybridSigningKey` is exactly
+`[REDACTED]`. The constructors still accept raw seed arrays; the crate's `zeroize` feature
+scrubs internal copies on drop, and callers that need stronger guarantees should pass
+`Zeroizing` values.
 
 ### F-08 (Low, maintainability) — Version constants collide numerically
 

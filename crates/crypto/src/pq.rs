@@ -238,6 +238,7 @@ pub fn seal_hybrid(
     let (mlkem_ciphertext, mlkem_shared) = recipient
         .mlkem
         .encapsulate_deterministic(&KemB32::from(*encapsulation_seed));
+    let mlkem_shared = Zeroizing::new(mlkem_shared);
     let mlkem_ciphertext_bytes: &[u8] = &mlkem_ciphertext;
 
     let transcript = hybrid_transcript(
@@ -306,7 +307,7 @@ pub fn open_hybrid(
     if !shared_point.was_contributory() {
         return Err(CryptoError::NonContributoryKeyAgreement);
     }
-    let mlkem_shared = recipient.mlkem.decapsulate(&mlkem_ciphertext);
+    let mlkem_shared = Zeroizing::new(recipient.mlkem.decapsulate(&mlkem_ciphertext));
 
     let recipient_public = recipient.public_key();
     let transcript = hybrid_transcript(
@@ -357,8 +358,8 @@ impl HybridSigningKey {
     /// only to backfill a Phase-1 vault whose certificate already commits to
     /// the derived ML-DSA half; new vaults must use [`Self::from_seeds`].
     pub fn from_ed25519(ed25519: Ed25519SigningKey) -> Self {
-        let seed = derive_device_ml_dsa_seed(&ed25519.to_bytes());
-        let ml_dsa = MlDsaSigningKey::<MlDsa65>::from_seed(&MlDsaSeed::from(seed));
+        let seed = Zeroizing::new(derive_device_ml_dsa_seed(&ed25519.to_bytes()));
+        let ml_dsa = MlDsaSigningKey::<MlDsa65>::from_seed(&MlDsaSeed::from(*seed));
         Self { ed25519, ml_dsa }
     }
 
