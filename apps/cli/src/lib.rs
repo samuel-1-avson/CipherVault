@@ -771,6 +771,8 @@ enum Commands {
     ChainExplorer {
         #[arg(long, help = "Block height, block hash, or opaque commitment")]
         query: Option<String>,
+        #[arg(long, default_value = "v4", help = "Chain suite: v4 or pq (v5)")]
+        suite: String,
     },
 
     /// Initialize a local chain or export this node's validator key

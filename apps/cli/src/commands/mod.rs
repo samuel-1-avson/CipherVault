@@ -374,9 +374,14 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
             }
         }
         crate::Commands::VerifyAnchor { head } => cmd_verify_anchor(head).await,
-        crate::Commands::ChainExplorer { query } => {
-            let view = chain_explorer::read_chain_explorer(query.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&view)?);
+        crate::Commands::ChainExplorer { query, suite } => {
+            if matches!(suite.to_ascii_lowercase().as_str(), "pq" | "v5" | "hybrid") {
+                let view = chain_explorer::read_chain_explorer_v5(query.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                let view = chain_explorer::read_chain_explorer(query.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
             Ok(())
         }
         crate::Commands::Chain { sub } => match sub {
