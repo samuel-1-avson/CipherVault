@@ -158,7 +158,7 @@ impl MaintenanceDb {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let conn = Connection::open(path).context(format!(
+        let mut conn = Connection::open(path).context(format!(
             "Failed to open maintenance SQLite database at '{}'",
             path.display()
         ))?;

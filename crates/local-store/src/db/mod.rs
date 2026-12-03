@@ -142,7 +142,7 @@ pub struct LeaseReceiptRecord {
 impl LocalVaultStore {
     /// Opens or creates a local SQLite vault database at the specified file path.
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self, LocalStoreError> {
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -186,7 +186,7 @@ impl LocalVaultStore {
     /// shred step (§F-§3); any write attempt fails at the SQLite layer.
     pub fn open_read_only<P: AsRef<Path>>(db_path: P) -> Result<Self, LocalStoreError> {
         use rusqlite::OpenFlags;
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
