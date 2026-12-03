@@ -4,9 +4,14 @@ use std::path::Path;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+use ciphervault_crypto::pq::{HybridSigningKey, HybridVerificationKey};
+use sha2::{Digest, Sha256};
+
 use crate::error::ChainError;
 use crate::types::{
-    verify_signed_median, BlockHeader, BlockSignature, CommitmentTx, SIGNED_TIME_VERSION,
+    verify_signed_median, BlockHeader, BlockHeaderV5, BlockSignature, CommitmentTx,
+    HybridBlockSignature, ValidatorKey, BLOCK_V5_SIGNING_CONTEXT, BLOCK_VERSION_V5,
+    SIGNED_TIME_VERSION, VALIDATOR_KEY_CVSP,
 };
 
 /// Set of registered fleet operators authorized to produce and endorse blocks.
@@ -177,6 +182,286 @@ impl ValidatorSet {
             "Proposal carries no endorsement from proposer {}",
             hex::encode(header.proposer)
         )))
+    }
+}
+
+/// A version-5 validator set: algorithm-tagged CVSP keys, with identities
+/// derived by [`ValidatorKey::id`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatorSetV5 {
+    keys: Vec<ValidatorKey>,
+    ids: Vec<[u8; 32]>,
+}
+
+impl ValidatorSetV5 {
+    /// Creates a v5 validator set. Only CVSP keys are accepted for now; a
+    /// mixed Ed25519/CVSP set needs an explicit transition rule.
+    pub fn new(keys: Vec<ValidatorKey>) -> Result<Self, ChainError> {
+        if keys.is_empty() {
+            return Err(ChainError::InvalidGenesis(
+                "Validator set cannot be empty".to_string(),
+            ));
+        }
+        let mut ids = Vec::with_capacity(keys.len());
+        for key in &keys {
+            if key.algorithm != VALIDATOR_KEY_CVSP {
+                return Err(ChainError::InvalidGenesis(format!(
+                    "unsupported validator key algorithm {:#04x}",
+                    key.algorithm
+                )));
+            }
+            HybridVerificationKey::from_bytes(&key.key).map_err(|e| {
+                ChainError::InvalidGenesis(format!("invalid CVSP validator key: {e}"))
+            })?;
+            let id = key.id();
+            if ids.contains(&id) {
+                return Err(ChainError::InvalidGenesis(format!(
+                    "duplicate validator id: {}",
+                    hex::encode(id)
+                )));
+            }
+            ids.push(id);
+        }
+        Ok(Self { keys, ids })
+    }
+
+    /// Number of active validators.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// The algorithm-tagged keys, in canonical order.
+    pub fn keys(&self) -> &[ValidatorKey] {
+        &self.keys
+    }
+
+    /// Validator identities, in the same order as [`Self::keys`].
+    pub fn ids(&self) -> &[[u8; 32]] {
+        &self.ids
+    }
+
+    /// Whether `id` belongs to this set.
+    pub fn contains_id(&self, id: &[u8; 32]) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// The key for `id`, if present.
+    pub fn key_for_id(&self, id: &[u8; 32]) -> Option<&ValidatorKey> {
+        self.keys.iter().find(|key| &key.id() == id)
+    }
+
+    /// `floor(2N/3) + 1`, matching the legacy set.
+    pub fn quorum_threshold(&self) -> usize {
+        let n = self.keys.len();
+        if n <= 2 {
+            n
+        } else {
+            (2 * n) / 3 + 1
+        }
+    }
+
+    /// Commitment to the algorithm-tagged set, bound into every v5 header.
+    pub fn set_hash(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"CipherVault-ValidatorSet-v5");
+        hasher.update((self.keys.len() as u32).to_le_bytes());
+        for key in &self.keys {
+            hasher.update([key.algorithm]);
+            hasher.update((key.key.len() as u32).to_le_bytes());
+            hasher.update(&key.key);
+        }
+        let digest = hasher.finalize();
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&digest);
+        hash
+    }
+
+    /// Verifies a fully assembled v5 header: set commitment, proposer,
+    /// quorum, duplicate IDs, both signature halves and the median time.
+    pub fn verify_header_signatures(&self, header: &BlockHeaderV5) -> Result<(), ChainError> {
+        if header.version != BLOCK_VERSION_V5 {
+            return Err(ChainError::InvalidVersion {
+                found: header.version,
+                min: BLOCK_VERSION_V5,
+                max: BLOCK_VERSION_V5,
+            });
+        }
+        if header.validator_set_hash != self.set_hash() {
+            return Err(ChainError::InvalidSignature(
+                "validator set hash does not match the active set".to_string(),
+            ));
+        }
+        if !self.contains_id(&header.proposer) {
+            return Err(ChainError::InvalidProposer(format!(
+                "proposer {} is not in the active validator set",
+                hex::encode(header.proposer)
+            )));
+        }
+
+        let required = self.quorum_threshold();
+        if header.hybrid_signatures.len() < required {
+            return Err(ChainError::InsufficientQuorum {
+                required,
+                actual: header.hybrid_signatures.len(),
+            });
+        }
+
+        let mut seen = HashSet::new();
+        let mut observed = Vec::with_capacity(header.hybrid_signatures.len());
+        for sig in &header.hybrid_signatures {
+            if !self.contains_id(&sig.validator) {
+                return Err(ChainError::UnauthorizedValidator(hex::encode(
+                    sig.validator,
+                )));
+            }
+            if !seen.insert(sig.validator) {
+                return Err(ChainError::DuplicateValidatorSignature(hex::encode(
+                    sig.validator,
+                )));
+            }
+            let key = self.key_for_id(&sig.validator).ok_or_else(|| {
+                ChainError::UnauthorizedValidator(hex::encode(sig.validator))
+            })?;
+            let verifying_key = HybridVerificationKey::from_bytes(&key.key).map_err(|e| {
+                ChainError::InvalidSignature(format!("invalid CVSP validator key: {e}"))
+            })?;
+            let payload = header.payload_for_signature(sig)?;
+            verifying_key
+                .verify(BLOCK_V5_SIGNING_CONTEXT, &payload, &sig.signature)
+                .map_err(|e| {
+                    ChainError::InvalidSignature(format!(
+                        "validator {} CVSP signature verification failed: {e}",
+                        hex::encode(sig.validator)
+                    ))
+                })?;
+            observed.push(sig.observed_ms.ok_or_else(|| {
+                ChainError::InvalidSignature(format!(
+                    "version 5 signature from {} carries no observed time",
+                    hex::encode(sig.validator)
+                ))
+            })?);
+        }
+        verify_signed_median(header.timestamp_ms, &mut observed)?;
+        Ok(())
+    }
+
+    /// Verifies a pre-quorum v5 proposal: the proposer must be in the set and
+    /// have endorsed the header at its suggested timestamp.
+    pub fn verify_proposer_signature(&self, header: &BlockHeaderV5) -> Result<(), ChainError> {
+        if !self.contains_id(&header.proposer) {
+            return Err(ChainError::InvalidProposer(format!(
+                "proposer {} is not in the active validator set",
+                hex::encode(header.proposer)
+            )));
+        }
+        let key = self
+            .key_for_id(&header.proposer)
+            .ok_or_else(|| ChainError::UnauthorizedValidator(hex::encode(header.proposer)))?;
+        let verifying_key = HybridVerificationKey::from_bytes(&key.key)
+            .map_err(|e| ChainError::InvalidSignature(format!("invalid CVSP proposer key: {e}")))?;
+        let mut saw = false;
+        for sig in &header.hybrid_signatures {
+            if sig.validator != header.proposer {
+                continue;
+            }
+            saw = true;
+            if sig.observed_ms != Some(header.timestamp_ms) {
+                continue;
+            }
+            let Ok(payload) = header.payload_for_signature(sig) else {
+                continue;
+            };
+            if verifying_key
+                .verify(BLOCK_V5_SIGNING_CONTEXT, &payload, &sig.signature)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        if saw {
+            return Err(ChainError::InvalidSignature(format!(
+                "proposer {} endorsement failed verification",
+                hex::encode(header.proposer)
+            )));
+        }
+        Err(ChainError::InvalidProposer(format!(
+            "proposal carries no endorsement from proposer {}",
+            hex::encode(header.proposer)
+        )))
+    }
+}
+
+/// Cryptographic signing authority for version-5 blocks.
+pub struct HybridConsensusSigner {
+    signing_key: HybridSigningKey,
+    public_key: Vec<u8>,
+    id: [u8; 32],
+}
+
+impl HybridConsensusSigner {
+    /// Generates a fresh independent Ed25519+ML-DSA-65 validator identity.
+    pub fn generate() -> Self {
+        Self::from_seeds(rand::random::<[u8; 32]>(), rand::random::<[u8; 32]>())
+    }
+
+    /// Builds from explicit Ed25519 and ML-DSA seeds.
+    pub fn from_seeds(ed25519_seed: [u8; 32], ml_dsa_seed: [u8; 32]) -> Self {
+        let signing_key = HybridSigningKey::from_seeds(ed25519_seed, ml_dsa_seed);
+        let public_key = signing_key.to_verifying_bytes();
+        let id = ValidatorKey {
+            algorithm: VALIDATOR_KEY_CVSP,
+            key: public_key.clone(),
+        }
+        .id();
+        Self {
+            signing_key,
+            public_key,
+            id,
+        }
+    }
+
+    /// The encoded CVSP public key.
+    pub fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    /// The validator identity (`SHA-256(tag || key)`).
+    pub fn validator_id(&self) -> [u8; 32] {
+        self.id
+    }
+
+    /// The algorithm-tagged key to put in a validator set.
+    pub fn validator_key(&self) -> ValidatorKey {
+        ValidatorKey {
+            algorithm: VALIDATOR_KEY_CVSP,
+            key: self.public_key.clone(),
+        }
+    }
+
+    /// Signs a v5 header at the header's own timestamp.
+    pub fn sign_header(&self, header: &BlockHeaderV5) -> Result<HybridBlockSignature, ChainError> {
+        self.sign_header_at(header, header.timestamp_ms)
+    }
+
+    /// Signs a v5 header with this validator's observed time.
+    pub fn sign_header_at(
+        &self,
+        header: &BlockHeaderV5,
+        observed_ms: u64,
+    ) -> Result<HybridBlockSignature, ChainError> {
+        let signature = self
+            .signing_key
+            .sign(BLOCK_V5_SIGNING_CONTEXT, &header.vote_bytes(observed_ms))
+            .map_err(|e| ChainError::InvalidSignature(e.to_string()))?;
+        Ok(HybridBlockSignature {
+            validator: self.id,
+            signature,
+            observed_ms: Some(observed_ms),
+        })
     }
 }
 

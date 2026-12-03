@@ -1,3 +1,4 @@
+use ciphervault_crypto::pq::HybridVerificationKey;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,6 +8,17 @@ use crate::merkle::{hash_leaf, InclusionProof};
 
 /// Protocol version of the CipherChain ledger.
 pub const PROTOCOL_VERSION: u16 = 4;
+
+/// Block version carrying algorithm-tagged validator keys and CVSP
+/// signatures. It is not activated by `PROTOCOL_VERSION` until the ledger
+/// upgrade path is wired; v1-v4 remain the default.
+pub const BLOCK_VERSION_V5: u16 = 5;
+
+/// Domain separator for the v5 block vote payload.
+pub const BLOCK_V5_SIGNING_DOMAIN: &[u8] = b"CIPHERVAULT_BLOCK_V5:";
+
+/// Context string for CVSP validator signatures over a v5 header.
+pub const BLOCK_V5_SIGNING_CONTEXT: &[u8] = b"ciphervault-chain-block-v5";
 
 /// First block version whose validator signatures each cover the signer's
 /// observed time (`BlockSignature::observed_ms`). From this version on the
@@ -117,6 +129,163 @@ pub fn verify_signed_median(timestamp_ms: u64, observed: &mut [u64]) -> Result<(
         });
     }
     Ok(())
+}
+
+/// Algorithm tag for a CVSP Ed25519+ML-DSA-65 validator key.
+pub const VALIDATOR_KEY_CVSP: u8 = 0x02;
+
+/// An algorithm-tagged validator key used by block version 5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatorKey {
+    /// `0x02` for CVSP Ed25519+ML-DSA-65.
+    pub algorithm: u8,
+    /// Encoded public key. CVSP keys are 1,989 bytes.
+    #[serde(default)]
+    pub key: Vec<u8>,
+}
+
+impl ValidatorKey {
+    /// A CVSP validator key, validated on construction.
+    pub fn cvsp(key: Vec<u8>) -> Result<Self, ChainError> {
+        if HybridVerificationKey::from_bytes(&key).is_err() {
+            return Err(ChainError::InvalidGenesis(
+                "invalid CVSP validator public key".to_string(),
+            ));
+        }
+        Ok(Self {
+            algorithm: VALIDATOR_KEY_CVSP,
+            key,
+        })
+    }
+
+    /// The validator identity: `SHA-256(algorithm tag || encoded key)`.
+    pub fn id(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update([self.algorithm]);
+        hasher.update(&self.key);
+        let digest = hasher.finalize();
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&digest);
+        id
+    }
+}
+
+/// A CVSP validator signature over a version-5 block header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HybridBlockSignature {
+    /// `ValidatorKey::id()` of the signer.
+    pub validator: [u8; 32],
+    /// CVSP signature blob (3,378 bytes for CV-PQ-1).
+    #[serde(default)]
+    pub signature: Vec<u8>,
+    /// The signer's observed wall-clock time; v5 signatures must carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_ms: Option<u64>,
+}
+
+/// Version-5 block header: algorithm-tagged validator set and CVSP
+/// signatures. It is a distinct type so v1-v4 headers, hashes and JSON stay
+/// byte-for-byte unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockHeaderV5 {
+    pub version: u16,
+    pub chain_id: String,
+    pub height: u64,
+    pub prev_block_hash: [u8; 32],
+    pub state_root: [u8; 32],
+    pub tx_root: [u8; 32],
+    pub timestamp_ms: u64,
+    /// The proposer's `ValidatorKey::id()`.
+    pub proposer: [u8; 32],
+    /// Commitment to the active validator set.
+    pub validator_set_hash: [u8; 32],
+    /// Rotation taking effect for the next height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_validator_keys: Option<Vec<ValidatorKey>>,
+    pub hybrid_signatures: Vec<HybridBlockSignature>,
+}
+
+impl BlockHeaderV5 {
+    /// Canonical v5 vote payload, excluding the finalized timestamp.
+    pub fn vote_bytes(&self, observed_ms: u64) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(256 + self.chain_id.len());
+        buf.extend_from_slice(BLOCK_V5_SIGNING_DOMAIN);
+        buf.extend_from_slice(&self.version.to_le_bytes());
+        buf.extend_from_slice(self.chain_id.as_bytes());
+        buf.extend_from_slice(&[0x00]);
+        buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.prev_block_hash);
+        buf.extend_from_slice(&self.state_root);
+        buf.extend_from_slice(&self.tx_root);
+        buf.extend_from_slice(&self.proposer);
+        buf.extend_from_slice(&self.validator_set_hash);
+        match &self.next_validator_keys {
+            None => buf.push(0x00),
+            Some(keys) => {
+                buf.push(0x01);
+                buf.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                for key in keys {
+                    buf.push(key.algorithm);
+                    buf.extend_from_slice(&(key.key.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(&key.key);
+                }
+            }
+        }
+        buf.extend_from_slice(b"OBSERVED_MS:");
+        buf.extend_from_slice(&observed_ms.to_le_bytes());
+        buf
+    }
+
+    /// The exact bytes a v5 signature must cover.
+    pub fn payload_for_signature(
+        &self,
+        sig: &HybridBlockSignature,
+    ) -> Result<Vec<u8>, ChainError> {
+        let observed = sig.observed_ms.ok_or_else(|| {
+            ChainError::InvalidSignature(format!(
+                "version 5 signature from {} carries no observed time",
+                hex::encode(sig.validator)
+            ))
+        })?;
+        Ok(self.vote_bytes(observed))
+    }
+
+    /// Block identifier: the v5 vote payload, the finalized timestamp, then
+    /// each id and length-prefixed signature with its observed time.
+    pub fn block_hash(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.vote_bytes(0));
+        hasher.update(self.timestamp_ms.to_le_bytes());
+        hasher.update((self.hybrid_signatures.len() as u32).to_le_bytes());
+        for sig in &self.hybrid_signatures {
+            hasher.update(sig.validator);
+            hasher.update((sig.signature.len() as u32).to_le_bytes());
+            hasher.update(&sig.signature);
+            match sig.observed_ms {
+                Some(observed) => {
+                    hasher.update([0x01]);
+                    hasher.update(observed.to_le_bytes());
+                }
+                None => hasher.update([0x00]),
+            }
+        }
+        let digest = hasher.finalize();
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&digest);
+        hash
+    }
+
+    /// Version 5 always signs every timestamp sample.
+    pub fn timestamp_is_signed(&self) -> bool {
+        true
+    }
+}
+
+/// A full version-5 block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CipherChainBlockV5 {
+    pub header: BlockHeaderV5,
+    pub transactions: Vec<CommitmentTx>,
 }
 
 /// Sovereign block header containing consensus state and Merkle roots.

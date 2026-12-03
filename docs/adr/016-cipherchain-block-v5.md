@@ -1,6 +1,6 @@
 # ADR-016: CipherChain block v5 with hybrid validator keys
 
-- **Status:** Proposed
+- **Status:** Partially implemented — v5 format and consensus primitives landed; ledger activation pending
 - **Date:** 2026-12-03
 - **Supersedes:** none
 - **Related:** ADR-013 (Sovereign Chain consensus), ADR-015 (CV-PQ-1)
