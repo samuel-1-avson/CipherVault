@@ -21,6 +21,15 @@ pub struct OperatorInfo {
     /// `"unknown"` for ad-hoc builds). Same verifiability rule as above.
     #[serde(default)]
     pub build_sha: String,
+    /// CVSP Ed25519+ML-DSA-65 public key used for hybrid receipts. Empty on
+    /// operators that predate the cutover.
+    #[serde(default)]
+    pub operator_hybrid_signing_pk_hex: String,
+    /// Ed25519 signature over the hybrid-key advertisement, made by
+    /// `operator_signing_pk_hex`. Kept out of `identity_signing_bytes` so
+    /// pre-cutover identity signatures still verify.
+    #[serde(default)]
+    pub operator_hybrid_key_signature_hex: String,
 }
 
 impl OperatorInfo {
@@ -53,6 +62,50 @@ impl OperatorInfo {
             &pk,
             b"operator_identity",
             &self.identity_signing_bytes(),
+            &sig,
+        )
+        .is_ok()
+    }
+
+    /// Bytes the operator's Ed25519 identity key signs to bind its CVSP key.
+    pub fn hybrid_key_signing_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            &self.operator_id,
+            &self.operator_signing_pk_hex,
+            &self.operator_hybrid_signing_pk_hex,
+        ))
+        .expect("serializable hybrid key advertisement")
+    }
+
+    /// Verifies that the CVSP key was advertised by the operator identity.
+    pub fn verify_hybrid_key_signature(&self) -> bool {
+        if self.operator_hybrid_signing_pk_hex.is_empty() {
+            return false;
+        }
+        let Ok(pk_bytes) = hex::decode(&self.operator_signing_pk_hex) else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(&self.operator_hybrid_key_signature_hex) else {
+            return false;
+        };
+        let Ok(hybrid_bytes) = hex::decode(&self.operator_hybrid_signing_pk_hex) else {
+            return false;
+        };
+        if pk_bytes.len() != 32
+            || sig_bytes.len() != 64
+            || ciphervault_crypto::pq::HybridVerificationKey::from_bytes(&hybrid_bytes).is_err()
+            || hybrid_bytes[5..37] != pk_bytes[..]
+        {
+            return false;
+        }
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&pk_bytes);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&sig_bytes);
+        ciphervault_crypto::signatures::verify_with_domain(
+            &pk,
+            b"operator_hybrid_key",
+            &self.hybrid_key_signing_bytes(),
             &sig,
         )
         .is_ok()
@@ -485,6 +538,8 @@ mod tests {
             identity_expires_at_utc: 1_800_000_000,
             binary_version: String::new(),
             build_sha: String::new(),
+            operator_hybrid_signing_pk_hex: String::new(),
+            operator_hybrid_key_signature_hex: String::new(),
         };
         let sig = ciphervault_crypto::signatures::sign_with_domain(
             &key,

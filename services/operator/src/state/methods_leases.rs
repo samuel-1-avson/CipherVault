@@ -4,11 +4,9 @@ use super::*;
 
 impl OperatorState {
     fn persist_lease(&self, mut receipt: LeaseReceipt) -> Result<LeaseReceipt, String> {
-        receipt.signature_hex = hex::encode(sign_with_domain(
-            &self.signing_key,
-            b"operator_lease",
-            &receipt.signing_bytes(),
-        ));
+        receipt
+            .sign_hybrid(&self.hybrid_signing_key)
+            .map_err(|e| e.to_string())?;
         let path = self
             .data_dir
             .join("leases")
@@ -142,7 +140,7 @@ impl OperatorState {
             serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         receipt
-            .verify(&self.signing_key.verifying_key().to_bytes())
+            .verify_with_key_hex(&self.operator_hybrid_pk_hex())
             .map_err(|e| e.to_string())?;
         if receipt.bytes != bytes {
             return Err("Lease byte count mismatch".into());
@@ -244,7 +242,7 @@ impl OperatorState {
                 continue;
             };
             if receipt
-                .verify(&self.signing_key.verifying_key().to_bytes())
+                .verify_with_key_hex(&self.operator_hybrid_pk_hex())
                 .is_err()
             {
                 continue;

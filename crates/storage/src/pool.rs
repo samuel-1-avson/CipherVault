@@ -24,6 +24,44 @@ pub const RECOVERY_LOG_WARN_AT: u64 = 7_000;
 
 static RECOVERY_LOG_CAPACITY_WARNED: AtomicBool = AtomicBool::new(false);
 
+fn decode_operator_pk(info: &crate::types::OperatorInfo) -> Option<[u8; 32]> {
+    let bytes = hex::decode(&info.operator_signing_pk_hex).ok()?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+}
+
+fn verify_pos_receipt(
+    receipt: &crate::types::ProofOfStorageReceipt,
+    info: &crate::types::OperatorInfo,
+    expected_proof: &[u8; 32],
+) -> bool {
+    if receipt
+        .signature_hex
+        .starts_with(crate::signature_blob::HYBRID_PREFIX)
+    {
+        receipt
+            .verify_with_key_hex(&info.operator_hybrid_signing_pk_hex, expected_proof)
+            .is_ok()
+    } else {
+        decode_operator_pk(info).is_some_and(|pk| receipt.verify(&pk, expected_proof).is_ok())
+    }
+}
+
+fn verify_lease_receipt(
+    receipt: &LeaseReceipt,
+    info: &crate::types::OperatorInfo,
+) -> bool {
+    if receipt
+        .signature_hex
+        .starts_with(crate::signature_blob::HYBRID_PREFIX)
+    {
+        receipt
+            .verify_with_key_hex(&info.operator_hybrid_signing_pk_hex)
+            .is_ok()
+    } else {
+        decode_operator_pk(info).is_some_and(|pk| receipt.verify(&pk).is_ok())
+    }
+}
+
 fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
     if sequence < RECOVERY_LOG_WARN_AT
         || RECOVERY_LOG_CAPACITY_WARNED.swap(true, Ordering::Relaxed)
@@ -251,16 +289,15 @@ impl MultiOperatorPool {
         let Ok(info) = client.get_info().await else {
             return None;
         };
-        let Ok(pk_bytes) = hex::decode(&info.operator_signing_pk_hex) else {
-            return None;
-        };
-        let Ok(pk) = <[u8; 32]>::try_from(pk_bytes.as_slice()) else {
+        let Some(operator_pk) = decode_operator_pk(&info) else {
             return None;
         };
 
         // 1. Upload all objects (with bandwidth-conserving deduplication via PoS challenge)
         for chunk in objects.chunks(object_concurrency.max(1)) {
-            let uploads = chunk.iter().map(|(cid, data)| async move {
+            let uploads = chunk.iter().map(|(cid, data)| {
+                let info = info.clone();
+                async move {
                 let mut challenge_nonce = [0u8; 32];
                 rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut challenge_nonce);
                 let expected_proof = crate::compute_pos_proof(cid, &challenge_nonce, data);
@@ -269,7 +306,7 @@ impl MultiOperatorPool {
                     .challenge_object_pos(token, cid, &challenge_nonce)
                     .await
                 {
-                    Ok(receipt) => receipt.verify(&pk, &expected_proof).is_ok(),
+                    Ok(receipt) => verify_pos_receipt(&receipt, &info, &expected_proof),
                     Err(_) => false,
                 };
                 if already_present {
@@ -286,6 +323,7 @@ impl MultiOperatorPool {
                             error
                         );
                     })
+                }
             });
             if join_all(uploads).await.iter().any(|result| result.is_err()) {
                 return None;
@@ -306,7 +344,7 @@ impl MultiOperatorPool {
 
         // Cryptographically verify operator lease signature (identity
         // was fetched and pinned before the upload phase above).
-        if receipt.verify(&pk).is_err()
+        if !verify_lease_receipt(&receipt, &info)
             || receipt.operator_id != info.operator_id
             || receipt.closure_digest_hex != hex::encode(closure_digest)
             || receipt.bytes != total_bytes
@@ -317,13 +355,15 @@ impl MultiOperatorPool {
 
         // 3. Mandatory Readback Verification (R04) via Bandwidth-Optimized Proof-of-Storage
         for chunk in objects.chunks(object_concurrency.max(1)) {
-            let verifications = chunk.iter().map(|(cid, data)| async move {
+            let verifications = chunk.iter().map(|(cid, data)| {
+                let info = info.clone();
+                async move {
                 let mut nonce = [0u8; 32];
                 rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
                 let expected_proof = crate::compute_pos_proof(cid, &nonce, data);
 
                 let verified = match client.challenge_object_pos(token, cid, &nonce).await {
-                    Ok(receipt) => receipt.verify(&pk, &expected_proof).is_ok(),
+                    Ok(receipt) => verify_pos_receipt(&receipt, &info, &expected_proof),
                     Err(_) => {
                         // Transparent fallback to full object readback for older operator versions
                         match client.get_object(token, cid).await {
@@ -340,6 +380,7 @@ impl MultiOperatorPool {
                     );
                 }
                 verified
+                }
             });
             if join_all(verifications)
                 .await
@@ -416,7 +457,7 @@ impl MultiOperatorPool {
             return None;
         }
 
-        Some((pk, receipt))
+        Some((operator_pk, receipt))
     }
 
     /// Replicates a complete snapshot closure across operators with full readback verification.
@@ -613,5 +654,72 @@ impl MultiOperatorPool {
                 hex::encode(cid)
             ),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ProofOfStorageReceipt;
+
+    fn operator_info(
+        ed: &ed25519_dalek::SigningKey,
+        hybrid_pk_hex: String,
+    ) -> crate::types::OperatorInfo {
+        crate::types::OperatorInfo {
+            operator_id: "op-alpha".into(),
+            operator_signing_pk_hex: hex::encode(ed.verifying_key().to_bytes()),
+            supported_version: 1,
+            retention_terms: "test".into(),
+            identity_signature_hex: String::new(),
+            identity_expires_at_utc: 1,
+            binary_version: String::new(),
+            build_sha: String::new(),
+            operator_hybrid_signing_pk_hex: hybrid_pk_hex,
+            operator_hybrid_key_signature_hex: String::new(),
+        }
+    }
+
+    #[test]
+    fn receipt_verification_selects_the_key_from_the_tag() {
+        let ed = ciphervault_crypto::generate_signing_key();
+        let hybrid = ciphervault_crypto::pq::HybridSigningKey::from_seeds([0x71; 32], [0x72; 32]);
+        let info = operator_info(&ed, hex::encode(hybrid.to_verifying_bytes()));
+
+        let mut lease = LeaseReceipt {
+            lease_id: "lease-1".into(),
+            operator_id: "op-alpha".into(),
+            closure_digest_hex: "aa".repeat(32),
+            term_days: 30,
+            bytes: 1024,
+            issued_at_utc: 1,
+            expires_at_utc: 2,
+            signature_hex: String::new(),
+        };
+        lease.signature_hex = hex::encode(ciphervault_crypto::signatures::sign_with_domain(
+            &ed,
+            b"operator_lease",
+            &lease.signing_bytes(),
+        ));
+        assert!(verify_lease_receipt(&lease, &info));
+        lease.sign_hybrid(&hybrid).unwrap();
+        assert!(verify_lease_receipt(&lease, &info));
+
+        let cid = [0x42u8; 32];
+        let nonce = [0x77u8; 32];
+        let data = b"chunk-bytes";
+        let proof = crate::compute_pos_proof(&cid, &nonce, data);
+        let mut receipt = ProofOfStorageReceipt {
+            operator_id: "op-alpha".into(),
+            cid_hex: hex::encode(cid),
+            nonce_hex: hex::encode(nonce),
+            proof_hex: hex::encode(proof),
+            signature_hex: String::new(),
+            size_bytes: data.len() as u64,
+        };
+        receipt.sign_hybrid(&hybrid).unwrap();
+        assert!(verify_pos_receipt(&receipt, &info, &proof));
+        receipt.size_bytes += 1;
+        assert!(!verify_pos_receipt(&receipt, &info, &proof));
     }
 }
