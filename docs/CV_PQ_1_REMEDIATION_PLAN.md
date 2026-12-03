@@ -208,11 +208,15 @@ pushes. Once hit, pushes fail permanently.
 
 ## 4. WP-3 — parser and migration hardening
 
-**Status: mostly implemented (3 December 2026).** Version validation in every `verify()` and
-kit suite pinning landed with WP-1. The migration activation now restores the legacy database
-(and its sidecars) if the second rename fails, so a failed activation no longer leaves the
-workspace without an active vault. Still open: a crash-window marker for a failure between the
-two renames, and old-kit quarantine.
+**Status: implemented (3 December 2026).** Version validation in every `verify()` and kit suite
+pinning landed with WP-1. The migration activation now restores the legacy database (and its
+sidecars) if the second rename fails, so a failed activation no longer leaves the workspace
+without an active vault. A `vault.db.pq-swap` marker is written before the legacy database is
+moved aside; on the next `migrate pq` run a missing `vault.db` is restored from the backup named
+in the marker, a completed swap clears the stale marker, and a malformed marker is rejected.
+After a successful migration the old kit gets a `<kit>.retired` marker naming the v2 kit, and
+loading a retired kit prints a warning. Tests cover interrupted-swap restore, completed-swap
+cleanup, malformed markers and the retired-kit marker.
 
 1. **Version validation in every `verify()`** (`GenesisRecord`, `DeviceCertificate`,
    `EpochEnvelope`, `SnapshotRecord`): reject anything not explicitly supported instead of
