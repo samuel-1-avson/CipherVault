@@ -93,6 +93,11 @@ impl Suite {
         version == self.record_version()
     }
 
+    /// Compaction commitments use the same suite version as genesis records.
+    pub fn accepts_compacted(self, version: u32) -> bool {
+        version == self.record_version()
+    }
+
     /// Head records are independently versioned: a legacy vault uses v1 or v2,
     /// a CV-PQ-1 vault uses v3.
     pub fn accepts_head(self, version: u32) -> bool {
@@ -191,6 +196,90 @@ impl GenesisRecord {
             suite,
             &self.recovery_signing_pk,
             b"genesis_record",
+            &unsigned,
+            &self.signature,
+        )
+    }
+}
+
+/// Recovery-key-signed commitment that the listed records are the only ones
+/// retained for this locator after compaction.
+///
+/// An operator rewrites its append-only log to exactly the listed records (in
+/// their original order) plus this commitment. Recovery still finds the
+/// retained genesis, certificates, heads and envelopes; older records are
+/// intentionally dropped.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CompactedRecoveryLog {
+    pub version: u32,
+    #[serde(with = "serde_bytes")]
+    pub vault_id: Vec<u8>,
+    /// SHA-256 CIDs of the retained records, in log order.
+    pub retained_record_cids: Vec<Vec<u8>>,
+    pub created_at_utc: u64,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+impl CompactedRecoveryLog {
+    const CONTEXT: &'static [u8] = b"compacted_recovery_log";
+
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        let mut unsigned = self.clone();
+        unsigned.signature = Vec::new();
+        to_canonical_cbor(&unsigned)
+    }
+
+    fn validate_body(&self) -> Result<(), FormatError> {
+        if self.vault_id.len() != 32
+            || self.retained_record_cids.is_empty()
+            || self.retained_record_cids.iter().any(|cid| cid.len() != 32)
+        {
+            return Err(FormatError::MalformedRecord(
+                "Invalid compaction commitment body".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn sign(&mut self, recovery_sk: &SigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper requires a v1 compaction commitment".into(),
+            ));
+        }
+        self.validate_body()?;
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = sign_with_domain(recovery_sk, Self::CONTEXT, &unsigned).to_vec();
+        Ok(())
+    }
+
+    pub fn sign_pq(&mut self, recovery_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper requires a v2 compaction commitment".into(),
+            ));
+        }
+        self.validate_body()?;
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = recovery_key.sign(Self::CONTEXT, &unsigned)?;
+        Ok(())
+    }
+
+    pub fn verify(&self, recovery_pk: &[u8]) -> Result<(), FormatError> {
+        self.validate_body()?;
+        let suite = Suite::from_recovery_key(recovery_pk)?;
+        if !suite.accepts_compacted(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "compaction commitment version {} does not match the {suite:?} suite",
+                self.version
+            )));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        verify_record_signature(
+            suite,
+            recovery_pk,
+            Self::CONTEXT,
             &unsigned,
             &self.signature,
         )

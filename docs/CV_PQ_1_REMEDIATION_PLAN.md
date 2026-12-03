@@ -163,12 +163,15 @@ disabling one check).
 
 ## 3. WP-2 — recovery-log capacity
 
-**Status: partial (3 December 2026).** Operator dedupe and the client capacity warning are
-implemented and tested; signed compaction is pending. Dedupe removes repeated genesis and
-certificate records, so the log now grows **2 records per push** (envelope + head, ~8.1 KiB)
-instead of 4 (~20 KiB). The record cap then binds at **~5,000 pushes** (not 2,500); the byte
-cap at ~8,300. Compaction is still required to reach the 10,000-record ceiling and to keep the
-whole-log scan on every append cheap.
+**Status: implemented (3 December 2026).** Operator dedupe, the client capacity warning, and
+recovery-key-signed compaction are in place. `ciphervault recovery compact --kit <file>
+--keep N` keeps the latest genesis, every device certificate, and the last `2N` records,
+signs a `CompactedRecoveryLog`, and asks every operator to rewrite its log to that set. The
+operator verifies the commitment against the registered recovery authority, requires every
+retained record to exist, and keeps the previous log as `<locator>.log.pre-compact`. The
+command warns that snapshots outside the window are no longer recoverable from the compacted
+operators; the local database still holds them. The compact endpoint has its own tight rate
+limit because each accepted request rewrites the whole log.
 
 ### Problem
 

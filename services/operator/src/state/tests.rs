@@ -1551,3 +1551,139 @@ fn duplicate_recovery_records_are_idempotent() {
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn compact_recovery_log_drops_superseded_records_and_keeps_appends_working() {
+    use ciphervault_crypto::RecoverySecret;
+    use ciphervault_format::{compute_digest, to_canonical_cbor, CompactedRecoveryLog};
+
+    let root = std::env::temp_dir().join(format!("cv-pq-compact-{}", rand::random::<u128>()));
+    let op_key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), op_key);
+    let vault_id = vec![0x42u8; 32];
+    let locator_hex = "c".repeat(64);
+
+    let root_material = RecoverySecret::generate();
+    let r_sk = root_material.derive_recovery_signing_key().unwrap();
+    let (_, r_enc) = root_material.derive_recovery_encryption_keys().unwrap();
+
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_sk.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: r_enc.as_bytes().to_vec(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![1u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign(&r_sk).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&genesis).unwrap())
+        .is_ok());
+
+    let device = ciphervault_crypto::generate_signing_key();
+    let mut cert = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![2u8; 32],
+        device_signing_pk: device.verifying_key().to_bytes().to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1,
+        signature: Vec::new(),
+    };
+    cert.sign(&r_sk).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&cert).unwrap())
+        .is_ok());
+
+    let mut heads = Vec::new();
+    for counter in 1..=4u64 {
+        let mut head = HeadRecord {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.clone(),
+            snapshot_id: vec![counter as u8; 32],
+            parent_snapshot_ids: Vec::new(),
+            closure_digest: vec![7u8; 32],
+            device_id: vec![0xCC; 32],
+            device_counter: counter,
+            authority_generation: None,
+            signature: Vec::new(),
+        };
+        head.sign(&device).unwrap();
+        assert!(state
+            .append_recovery_record(&locator_hex, &to_canonical_cbor(&head).unwrap())
+            .is_ok());
+        heads.push(head);
+    }
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 6);
+
+    let retained = vec![
+        compute_digest(&to_canonical_cbor(&genesis).unwrap()).to_vec(),
+        compute_digest(&to_canonical_cbor(&cert).unwrap()).to_vec(),
+        compute_digest(&to_canonical_cbor(&heads[3]).unwrap()).to_vec(),
+    ];
+    let mut commitment = CompactedRecoveryLog {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        retained_record_cids: retained,
+        created_at_utc: 10,
+        signature: Vec::new(),
+    };
+    commitment.sign(&r_sk).unwrap();
+
+    let mut tampered = commitment.clone();
+    tampered.retained_record_cids[0][0] ^= 1;
+    tampered.signature.clear();
+    assert!(state
+        .compact_recovery_log(&locator_hex, &to_canonical_cbor(&tampered).unwrap())
+        .is_err());
+
+    let (retained_count, _bytes) = state
+        .compact_recovery_log(&locator_hex, &to_canonical_cbor(&commitment).unwrap())
+        .unwrap();
+    assert_eq!(retained_count, 4);
+    let compacted = state.get_recovery_records(&locator_hex);
+    assert_eq!(compacted.len(), 4);
+    assert!(!compacted
+        .iter()
+        .any(|r| *r == to_canonical_cbor(&heads[0]).unwrap()));
+
+    // The compacted log still accepts new appends and re-finds the genesis.
+    let mut head5 = HeadRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        snapshot_id: vec![9u8; 32],
+        parent_snapshot_ids: Vec::new(),
+        closure_digest: vec![8u8; 32],
+        device_id: vec![0xCC; 32],
+        device_counter: 5,
+        authority_generation: None,
+        signature: Vec::new(),
+    };
+    head5.sign(&device).unwrap();
+    assert!(state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&head5).unwrap())
+        .is_ok());
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 5);
+
+    // Replaying the old (valid) commitment after a newer head must fail: it
+    // would drop head5 and roll the log back.
+    assert!(state
+        .compact_recovery_log(&locator_hex, &to_canonical_cbor(&commitment).unwrap())
+        .is_err());
+
+    // A commitment that drops the genesis is rejected.
+    let mut no_genesis = commitment.clone();
+    no_genesis.retained_record_cids =
+        vec![compute_digest(&to_canonical_cbor(&heads[3]).unwrap()).to_vec()];
+    no_genesis.signature.clear();
+    no_genesis.sign(&r_sk).unwrap();
+    assert!(state
+        .compact_recovery_log(&locator_hex, &to_canonical_cbor(&no_genesis).unwrap())
+        .is_err());
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
