@@ -103,6 +103,12 @@ impl Suite {
         version == self.record_version()
     }
 
+    /// Legacy ciphertext inventories are signed by the recovery authority in
+    /// the suite that owns the migrated vault.
+    pub fn accepts_inventory(self, version: u32) -> bool {
+        version == self.record_version()
+    }
+
     /// Head records are independently versioned: a legacy vault uses v1 or v2,
     /// a CV-PQ-1 vault uses v3.
     pub fn accepts_head(self, version: u32) -> bool {
@@ -397,6 +403,120 @@ impl ExpiryCommitment {
         if !suite.accepts_expiry(self.version) {
             return Err(FormatError::MalformedRecord(format!(
                 "expiry commitment version {} does not match the {suite:?} suite",
+                self.version
+            )));
+        }
+        let unsigned = self.unsigned_bytes()?;
+        verify_record_signature(
+            suite,
+            recovery_pk,
+            Self::CONTEXT,
+            &unsigned,
+            &self.signature,
+        )
+    }
+}
+
+/// Recovery-authority-signed inventory of the legacy ciphertext that a
+/// pre-migration vault exposed. `migrate pq` writes it before swapping the
+/// database so a later expiry can name and retire the old HNDL-exposed
+/// objects, manifests and epoch envelopes.
+///
+/// This is metadata, not secret material. Every CID is the canonical
+/// 32-byte object/log identifier; the signature binds the whole inventory to
+/// the recovery authority.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LegacyCiphertextInventory {
+    pub version: u32,
+    #[serde(with = "serde_bytes")]
+    pub vault_id: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub locator: Vec<u8>,
+    /// Bare legacy database backup filename, e.g. `vault.db.pre-pq.2026...`.
+    pub source_backup: String,
+    /// Legacy snapshot record CIDs.
+    pub snapshot_ids: Vec<Vec<u8>>,
+    /// Legacy epoch numbers.
+    pub epochs: Vec<u64>,
+    /// Recovery-log envelope record CIDs.
+    pub envelope_cids: Vec<Vec<u8>>,
+    /// Chunk/object CIDs referenced by the legacy manifests.
+    pub object_cids: Vec<Vec<u8>>,
+    /// Encrypted manifest CIDs from the legacy snapshot records.
+    pub manifest_cids: Vec<Vec<u8>>,
+    pub created_at_utc: u64,
+    #[serde(with = "serde_bytes")]
+    pub signature: Vec<u8>,
+}
+
+impl LegacyCiphertextInventory {
+    const CONTEXT: &'static [u8] = b"legacy_ciphertext_inventory";
+
+    pub fn unsigned_bytes(&self) -> Result<Vec<u8>, FormatError> {
+        let mut unsigned = self.clone();
+        unsigned.signature = Vec::new();
+        to_canonical_cbor(&unsigned)
+    }
+
+    fn validate_body(&self) -> Result<(), FormatError> {
+        if self.vault_id.len() != 32 || self.locator.len() != 32 {
+            return Err(FormatError::MalformedRecord(
+                "Invalid legacy inventory identity".into(),
+            ));
+        }
+        if self.source_backup.is_empty()
+            || self.source_backup.contains('/')
+            || self.source_backup.contains('\\')
+            || self.source_backup.contains("..")
+        {
+            return Err(FormatError::MalformedRecord(
+                "Invalid legacy inventory backup name".into(),
+            ));
+        }
+        if self.snapshot_ids.is_empty() {
+            return Err(FormatError::MalformedRecord(
+                "Legacy inventory names no snapshot records".into(),
+            ));
+        }
+        if self
+            .snapshot_ids
+            .iter()
+            .chain(self.envelope_cids.iter())
+            .chain(self.object_cids.iter())
+            .chain(self.manifest_cids.iter())
+            .any(|cid| cid.len() != 32)
+        {
+            return Err(FormatError::MalformedRecord(
+                "Invalid legacy inventory CID".into(),
+            ));
+        }
+        let mut seen_epochs = std::collections::HashSet::new();
+        if self.epochs.iter().any(|epoch| !seen_epochs.insert(*epoch)) {
+            return Err(FormatError::MalformedRecord(
+                "Legacy inventory repeats an epoch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn sign_pq(&mut self, recovery_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper requires a v2 legacy inventory".into(),
+            ));
+        }
+        self.validate_body()?;
+        let unsigned = self.unsigned_bytes()?;
+        self.signature = recovery_key.sign(Self::CONTEXT, &unsigned)?;
+        Ok(())
+    }
+
+    pub fn verify(&self, recovery_pk: &[u8]) -> Result<(), FormatError> {
+        self.validate_body()?;
+        let suite = Suite::from_recovery_key(recovery_pk)?;
+        if !suite.accepts_inventory(self.version) {
+            return Err(FormatError::MalformedRecord(format!(
+                "legacy inventory version {} does not match the {suite:?} suite",
                 self.version
             )));
         }

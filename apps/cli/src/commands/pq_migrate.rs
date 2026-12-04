@@ -14,14 +14,16 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use colored::Colorize;
 use rand::RngCore;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use ciphervault_crypto::{decrypt_chunk, generate_signing_key, VaultEpochKey};
 use ciphervault_format::{
-    from_canonical_cbor, DeviceCertificate, GenesisRecord, HeadRecord, SnapshotManifest,
-    HEAD_RECORD_VERSION_PQ, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
+    from_canonical_cbor, to_canonical_cbor, DeviceCertificate, GenesisRecord, HeadRecord,
+    LegacyCiphertextInventory, SnapshotManifest, HEAD_RECORD_VERSION_PQ, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_PQ,
 };
 use ciphervault_local_store::LocalVaultStore;
 use ciphervault_recovery::OfflineRecoveryKit;
@@ -98,6 +100,95 @@ fn recover_interrupted_swap(vault_dir: &Path) -> Result<()> {
         "Recovered an interrupted CV-PQ-1 migration; the legacy database is active again.".yellow()
     );
     Ok(())
+}
+
+fn push_cid(set: &mut BTreeSet<[u8; 32]>, bytes: &[u8], label: &str) -> Result<()> {
+    let cid: [u8; 32] = bytes
+        .try_into()
+        .with_context(|| format!("invalid {label} CID in the legacy inventory source"))?;
+    set.insert(cid);
+    Ok(())
+}
+
+/// Builds the pre-swap metadata inventory. The old store may already have a
+/// persisted recovery set for a snapshot; otherwise the encrypted manifest is
+/// decrypted locally so the inventory still names every chunk.
+fn collect_legacy_ciphertext_inventory(
+    old_store: &LocalVaultStore,
+    snapshots: &[ciphervault_format::SnapshotRecord],
+    vault_id: [u8; 32],
+    locator: [u8; 32],
+    backup_name: &str,
+    recovery_pq: &ciphervault_crypto::pq::HybridSigningKey,
+) -> Result<LegacyCiphertextInventory> {
+    let mut snapshot_ids = BTreeSet::new();
+    let mut epochs = BTreeSet::new();
+    let mut envelope_cids = BTreeSet::new();
+    let mut object_cids = BTreeSet::new();
+    let mut manifest_cids = BTreeSet::new();
+
+    for record in snapshots {
+        let record_cid = record.compute_record_cid()?;
+        snapshot_ids.insert(record_cid);
+        epochs.insert(record.epoch);
+        push_cid(
+            &mut manifest_cids,
+            &record.encrypted_manifest_cid,
+            "manifest",
+        )?;
+
+        if let Ok(set) = old_store.get_recovery_set(&record_cid) {
+            for cid in &set.closure.envelope_ids {
+                push_cid(&mut envelope_cids, cid, "envelope")?;
+            }
+            for cid in &set.closure.chunk_cids {
+                push_cid(&mut object_cids, cid, "object")?;
+            }
+            if !set.closure.manifest_cid.is_empty() {
+                push_cid(&mut manifest_cids, &set.closure.manifest_cid, "manifest")?;
+            }
+            continue;
+        }
+
+        let (stored, encrypted_manifest) = old_store.get_snapshot(&record_cid)?;
+        if stored.compute_record_cid()? != record_cid {
+            bail!("legacy snapshot does not round-trip to the same CID during inventory");
+        }
+        let epoch_key = old_store.get_epoch_key(record.epoch)?;
+        let manifest_key = Zeroizing::new(epoch_key.derive_manifest_key(record.epoch)?);
+        let aad = [
+            b"CipherVault-Manifest:".as_slice(),
+            vault_id.as_slice(),
+            &record.epoch.to_le_bytes(),
+        ]
+        .concat();
+        let manifest_bytes =
+            Zeroizing::new(decrypt_chunk(&manifest_key, &encrypted_manifest, &aad)?);
+        let manifest: SnapshotManifest = from_canonical_cbor(&manifest_bytes)?;
+        for file in &manifest.files {
+            for cid in &file.chunk_cids {
+                push_cid(&mut object_cids, cid, "object")?;
+            }
+        }
+    }
+
+    let mut inventory = LegacyCiphertextInventory {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault_id.to_vec(),
+        locator: locator.to_vec(),
+        source_backup: backup_name.to_string(),
+        snapshot_ids: snapshot_ids.iter().map(|cid| cid.to_vec()).collect(),
+        epochs: epochs.into_iter().collect(),
+        envelope_cids: envelope_cids.iter().map(|cid| cid.to_vec()).collect(),
+        object_cids: object_cids.iter().map(|cid| cid.to_vec()).collect(),
+        manifest_cids: manifest_cids.iter().map(|cid| cid.to_vec()).collect(),
+        created_at_utc: Utc::now().timestamp() as u64,
+        signature: Vec::new(),
+    };
+    inventory
+        .sign_pq(recovery_pq)
+        .context("signing the legacy ciphertext inventory")?;
+    Ok(inventory)
 }
 
 /// Re-root a legacy vault to CV-PQ-1 and re-encrypt all locally retained snapshots.
@@ -190,6 +281,7 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
         bail!("The vault has no tracked files to migrate.");
     }
     let locator = old_store.get_recovery_descriptor_blobs()?.2;
+    let backup_name = format!("vault.db.pre-pq.{}", Utc::now().format("%Y%m%d-%H%M%S"));
 
     let recovery_pq = root_material.derive_recovery_pq_signing_key()?;
     let (_, recovery_encryption_pk) = root_material.derive_recovery_pq_encryption_keys()?;
@@ -204,6 +296,20 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
         signature: Vec::new(),
     };
     new_genesis.sign_pq(&recovery_pq)?;
+
+    // Write the inventory before the destructive swap. If this fails the
+    // legacy database is still active and no metadata is lost.
+    let inventory_path = vault_dir.join("legacy-ciphertext-inventory.cbor");
+    let inventory = collect_legacy_ciphertext_inventory(
+        &old_store,
+        &snapshots,
+        vault_id,
+        locator,
+        &backup_name,
+        &recovery_pq,
+    )?;
+    fs::write(&inventory_path, to_canonical_cbor(&inventory)?)
+        .with_context(|| format!("writing legacy inventory '{}'", inventory_path.display()))?;
 
     let new_epoch = old_epoch
         .checked_add(1)
@@ -416,15 +522,8 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
         ),
     )?;
 
-    let backup = vault_dir.join(format!(
-        "vault.db.pre-pq.{}",
-        Utc::now().format("%Y%m%d-%H%M%S")
-    ));
-    let backup_name = backup
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("migration backup filename is not valid UTF-8")?;
-    fs::write(pq_swap_marker(&vault_dir), backup_name)?;
+    let backup = vault_dir.join(&backup_name);
+    fs::write(pq_swap_marker(&vault_dir), &backup_name)?;
     fs::rename(&db_path, &backup)?;
     for suffix in ["-wal", "-shm"] {
         let old = suite_sidecar(&db_path, suffix);
@@ -474,6 +573,7 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
     println!("  New epoch:    {}", new_epoch);
     println!("  New snapshot: {}", hex::encode(new_snapshot_id));
     println!("  New PQ kit:   {}", new_kit_path.display());
+    println!("  Legacy inventory: {}", inventory_path.display());
     println!(
         "  Old kit:      {} (marked retired)",
         retired_marker.display()
@@ -628,6 +728,16 @@ mod tests {
         store.set_head(&second_head).unwrap();
         drop(store);
 
+        let first_cid = output.record.compute_record_cid().unwrap();
+        let second_cid = second.record.compute_record_cid().unwrap();
+        let old_object_cids: BTreeSet<[u8; 32]> = output
+            .chunks
+            .iter()
+            .chain(second.chunks.iter())
+            .map(|chunk| chunk.compute_cid().unwrap())
+            .collect();
+        assert!(!old_object_cids.is_empty());
+
         let kit =
             OfflineRecoveryKit::create_with_version(&vault_id, &recovery, Vec::new(), 1).unwrap();
         let kit_path = root.join("kit.txt");
@@ -637,11 +747,32 @@ mod tests {
             .await
             .unwrap();
 
+        let inventory_path = vault_dir.join("legacy-ciphertext-inventory.cbor");
+        let inventory: LegacyCiphertextInventory =
+            from_canonical_cbor(&fs::read(&inventory_path).unwrap()).unwrap();
+        assert_eq!(inventory.version, PROTOCOL_VERSION_PQ);
+        assert_eq!(inventory.vault_id, vault_id.to_vec());
+        assert!(inventory.source_backup.starts_with("vault.db.pre-pq."));
+        assert!(inventory
+            .snapshot_ids
+            .iter()
+            .any(|cid| cid == &first_cid.to_vec()));
+        assert!(inventory
+            .snapshot_ids
+            .iter()
+            .any(|cid| cid == &second_cid.to_vec()));
+        assert!(inventory.object_cids.iter().any(|cid| {
+            old_object_cids
+                .iter()
+                .any(|old| old.as_slice() == cid.as_slice())
+        }));
+
         let store = LocalVaultStore::open(&db_path).unwrap();
         assert!(store.is_pq_vault().unwrap());
         let new_genesis = store.get_genesis_record().unwrap();
         assert_eq!(new_genesis.version, PROTOCOL_VERSION_PQ);
         assert!(new_genesis.verify().is_ok());
+        assert!(inventory.verify(&new_genesis.recovery_signing_pk).is_ok());
         let new_kit_path = root.join("kit.pq.txt");
         let new_kit =
             OfflineRecoveryKit::parse_from_printable(&fs::read_to_string(&new_kit_path).unwrap())

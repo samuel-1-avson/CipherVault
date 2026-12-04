@@ -8,8 +8,8 @@ use ciphervault_crypto::pq::{open_hybrid, seal_hybrid, HybridSigningKey};
 use ciphervault_crypto::{generate_signing_key, RecoverySecret, VaultEpochKey};
 use ciphervault_format::{
     to_canonical_cbor, CompactedRecoveryLog, DeviceCertificate, EpochEnvelope, ExpiryCommitment,
-    ExpiryReceipt, GenesisRecord, HeadRecord, SnapshotRecord, Suite, HEAD_RECORD_VERSION_PQ,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
+    ExpiryReceipt, GenesisRecord, HeadRecord, LegacyCiphertextInventory, SnapshotRecord, Suite,
+    HEAD_RECORD_VERSION_PQ, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
 };
 
 fn recovery_material() -> (RecoverySecret, HybridSigningKey, Vec<u8>, HybridSigningKey) {
@@ -65,6 +65,34 @@ fn pq_genesis_roundtrip_and_rejects_ed25519_only_signature() {
     // The v1 helper refuses to sign a v2 record.
     let mut wrong_tool = genesis.clone();
     assert!(wrong_tool.sign(&ed_only).is_err());
+}
+
+#[test]
+fn pq_legacy_ciphertext_inventory_binds_and_rejects_tamper() {
+    let (_root_material, root, _kem_public, _device) = recovery_material();
+    let mut inventory = LegacyCiphertextInventory {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vec![7u8; 32],
+        locator: vec![8u8; 32],
+        source_backup: "vault.db.pre-pq.20261203-120000".into(),
+        snapshot_ids: vec![vec![1u8; 32]],
+        epochs: vec![1, 2],
+        envelope_cids: vec![vec![2u8; 32]],
+        object_cids: vec![vec![3u8; 32]],
+        manifest_cids: vec![vec![4u8; 32]],
+        created_at_utc: 1,
+        signature: Vec::new(),
+    };
+    inventory.sign_pq(&root).unwrap();
+    assert!(inventory.verify(&root.to_verifying_bytes()).is_ok());
+
+    let mut tampered = inventory.clone();
+    tampered.object_cids[0] = vec![9u8; 32];
+    assert!(tampered.verify(&root.to_verifying_bytes()).is_err());
+
+    let mut wrong_version = inventory.clone();
+    wrong_version.version = PROTOCOL_VERSION;
+    assert!(wrong_version.verify(&root.to_verifying_bytes()).is_err());
 }
 
 #[test]
