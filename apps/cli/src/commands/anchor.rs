@@ -381,7 +381,7 @@ pub(crate) async fn cmd_anchor_pq(head_hex_opt: Option<String>) -> Result<()> {
         nonce: ledger.next_nonce(&tx_signer.public_key()),
         timestamp_ms: now_ms,
     };
-    tx_signer.sign_tx(&mut tx, ciphervault_chain::SOVEREIGN_CHAIN_ID_STR);
+    tx_signer.sign_tx_v5(&mut tx, ciphervault_chain::SOVEREIGN_CHAIN_ID_STR);
     let block = ledger.propose_block(
         &v5_signer,
         vec![tx],

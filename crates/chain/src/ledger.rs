@@ -558,6 +558,12 @@ impl SovereignLedger {
         *self.nonces.get(client_pubkey).unwrap_or(&0)
     }
 
+    /// Full committed nonce table, used to seed a v5 activation without
+    /// dropping replay protection.
+    pub fn nonce_table(&self) -> &HashMap<[u8; 32], u64> {
+        &self.nonces
+    }
+
     /// Next usable transaction nonce for a client public key.
     pub fn next_nonce(&self, client_pubkey: &[u8; 32]) -> u64 {
         self.last_nonce(client_pubkey).saturating_add(1)

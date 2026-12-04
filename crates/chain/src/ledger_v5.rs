@@ -7,6 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use crate::consensus::{HybridConsensusSigner, ValidatorSetV5};
 use crate::error::ChainError;
 use crate::ledger::{sync_parent_dir, write_atomic, CommitmentRecord};
@@ -22,6 +25,34 @@ pub const V5_GENESIS_VALIDATORS_FILE: &str = "genesis_validators_v5.json";
 /// Commitment-leaf state at the activation boundary. Empty for a height-0
 /// genesis; seeded from the v4 chain for an activation block.
 pub const V5_INITIAL_STATE_FILE: &str = "initial_state_v5.json";
+
+/// On-disk activation boundary state: commitment leaves plus the imported
+/// v4 nonce table. The nonce table is part of the activation state so a v4
+/// transaction cannot be replayed after the v5 cutover.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct InitialStateV5 {
+    #[serde(default)]
+    commitments: Vec<[u8; 32]>,
+    #[serde(default)]
+    nonces: Vec<([u8; 32], u64)>,
+}
+
+/// Domain-separated commitment to the imported transaction nonce table.
+fn nonce_table_root(nonces: &HashMap<[u8; 32], u64>) -> [u8; 32] {
+    let mut entries: Vec<([u8; 32], u64)> = nonces.iter().map(|(key, nonce)| (*key, *nonce)).collect();
+    entries.sort_by_key(|(key, _)| *key);
+    let mut hasher = Sha256::new();
+    hasher.update(b"CIPHERVAULT_V5_ACTIVATION_NONCES:");
+    hasher.update((entries.len() as u64).to_le_bytes());
+    for (key, nonce) in entries {
+        hasher.update(key);
+        hasher.update(nonce.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&digest);
+    root
+}
 
 /// In-memory and optionally disk-backed v5 chain.
 #[derive(Clone, Debug)]
@@ -66,6 +97,7 @@ impl SovereignLedgerV5 {
             timestamp_ms,
             proposer,
             validator_set_hash: validator_set.set_hash(),
+            activation_nonce_root: None,
             next_validator_keys: None,
             hybrid_signatures: Vec::new(),
         };
@@ -151,6 +183,11 @@ impl SovereignLedgerV5 {
                 "v5 genesis must not carry a validator rotation".to_string(),
             ));
         }
+        if header.activation_nonce_root.is_some() {
+            return Err(ChainError::InvalidGenesis(
+                "v5 genesis must not carry an activation nonce root".to_string(),
+            ));
+        }
         if header.validator_set_hash != validator_set.set_hash() {
             return Err(ChainError::InvalidSignature(
                 "genesis validator set hash does not match the set".to_string(),
@@ -202,6 +239,7 @@ impl SovereignLedgerV5 {
         parent_hash: [u8; 32],
         parent_state_root: [u8; 32],
         initial_commitments: Vec<[u8; 32]>,
+        initial_nonces: HashMap<[u8; 32], u64>,
         storage_path: Option<PathBuf>,
     ) -> Result<Self, ChainError> {
         if signers.is_empty() {
@@ -225,6 +263,7 @@ impl SovereignLedgerV5 {
         if !validator_set.contains_id(&proposer) {
             return Err(ChainError::InvalidProposer(hex::encode(proposer)));
         }
+        let nonce_root = nonce_table_root(&initial_nonces);
         let mut header = BlockHeaderV5 {
             version: BLOCK_VERSION_V5,
             chain_id: chain_id.to_string(),
@@ -235,6 +274,7 @@ impl SovereignLedgerV5 {
             timestamp_ms,
             proposer,
             validator_set_hash: validator_set.set_hash(),
+            activation_nonce_root: Some(nonce_root),
             next_validator_keys: None,
             hybrid_signatures: Vec::new(),
         };
@@ -260,7 +300,7 @@ impl SovereignLedgerV5 {
             cumulative_commitments: initial_commitments.clone(),
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
-            nonces: HashMap::new(),
+            nonces: initial_nonces,
             state_merkle_tree: state_tree,
             storage_path,
         };
@@ -281,13 +321,20 @@ impl SovereignLedgerV5 {
         )
         .map_err(|e| ChainError::Serialization(e.to_string()))?;
         let validator_set = ValidatorSetV5::new(keys)?;
-        let initial_commitments: Vec<[u8; 32]> =
-            match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
-                Ok(raw) => serde_json::from_str(&raw)
-                    .map_err(|e| ChainError::Serialization(e.to_string()))?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(ChainError::Io(e.to_string())),
-            };
+        let (initial_commitments, initial_nonces): (
+            Vec<[u8; 32]>,
+            HashMap<[u8; 32], u64>,
+        ) = match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
+            Ok(raw) => {
+                let state: InitialStateV5 = serde_json::from_str(&raw)
+                    .map_err(|e| ChainError::Serialization(e.to_string()))?;
+                (state.commitments, state.nonces.into_iter().collect())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (Vec::new(), HashMap::new())
+            }
+            Err(e) => return Err(ChainError::Io(e.to_string())),
+        };
 
         let mut blocks = Vec::new();
         let blocks_dir = dir.join("blocks");
@@ -307,7 +354,13 @@ impl SovereignLedgerV5 {
         if blocks.is_empty() {
             return Err(ChainError::BlockNotFound(0));
         }
-        let mut ledger = Self::replay_history(chain_id, validator_set, blocks, initial_commitments)?;
+        let mut ledger = Self::replay_history(
+            chain_id,
+            validator_set,
+            blocks,
+            initial_commitments,
+            initial_nonces,
+        )?;
         ledger.storage_path = Some(dir);
         Ok(ledger)
     }
@@ -318,8 +371,15 @@ impl SovereignLedgerV5 {
         validator_set: ValidatorSetV5,
         blocks: Vec<CipherChainBlockV5>,
         initial_commitments: Vec<[u8; 32]>,
+        initial_nonces: HashMap<[u8; 32], u64>,
     ) -> Result<Self, ChainError> {
-        Self::replay_history(chain_id, validator_set, blocks, initial_commitments)
+        Self::replay_history(
+            chain_id,
+            validator_set,
+            blocks,
+            initial_commitments,
+            initial_nonces,
+        )
     }
 
     fn replay_history(
@@ -327,6 +387,7 @@ impl SovereignLedgerV5 {
         validator_set: ValidatorSetV5,
         blocks: Vec<CipherChainBlockV5>,
         initial_commitments: Vec<[u8; 32]>,
+        initial_nonces: HashMap<[u8; 32], u64>,
     ) -> Result<Self, ChainError> {
         let genesis = blocks.first().ok_or(ChainError::BlockNotFound(0))?;
         if genesis.header.chain_id != chain_id {
@@ -356,10 +417,28 @@ impl SovereignLedgerV5 {
                     "v5 genesis must have a zero previous block hash".to_string(),
                 ));
             }
-        } else if genesis.header.prev_block_hash == [0u8; 32] {
-            return Err(ChainError::InvalidGenesis(
-                "a v5 activation block must link to a non-zero parent".to_string(),
-            ));
+            if !initial_nonces.is_empty() {
+                return Err(ChainError::InvalidGenesis(
+                    "v5 genesis must not import a nonce table".to_string(),
+                ));
+            }
+            if genesis.header.activation_nonce_root.is_some() {
+                return Err(ChainError::InvalidGenesis(
+                    "v5 genesis must not carry an activation nonce root".to_string(),
+                ));
+            }
+        } else {
+            if genesis.header.prev_block_hash == [0u8; 32] {
+                return Err(ChainError::InvalidGenesis(
+                    "a v5 activation block must link to a non-zero parent".to_string(),
+                ));
+            }
+            let expected_nonce_root = nonce_table_root(&initial_nonces);
+            if genesis.header.activation_nonce_root != Some(expected_nonce_root) {
+                return Err(ChainError::InvalidGenesis(
+                    "v5 activation nonce root does not match the imported nonce table".to_string(),
+                ));
+            }
         }
         let state_merkle_tree = MerkleTree::new(initial_commitments.clone());
         if state_merkle_tree.root() != genesis.header.state_root {
@@ -376,7 +455,7 @@ impl SovereignLedgerV5 {
             cumulative_commitments: initial_commitments,
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
-            nonces: HashMap::new(),
+            nonces: initial_nonces,
             state_merkle_tree,
             storage_path: None,
         };
@@ -427,6 +506,7 @@ impl SovereignLedgerV5 {
             timestamp_ms,
             proposer: proposer_id,
             validator_set_hash: self.validator_set.set_hash(),
+            activation_nonce_root: None,
             next_validator_keys,
             hybrid_signatures: Vec::new(),
         };
@@ -446,6 +526,11 @@ impl SovereignLedgerV5 {
                 "v5 block chain ID '{}' does not match the ledger chain '{}'",
                 block.header.chain_id, self.chain_id
             )));
+        }
+        if block.header.activation_nonce_root.is_some() {
+            return Err(ChainError::InvalidGenesis(
+                "only the activation block may carry an activation nonce root".to_string(),
+            ));
         }
         let latest = self.latest_block();
         let expected_height = latest.header.height + 1;
@@ -573,7 +658,7 @@ impl SovereignLedgerV5 {
         let mut leaves = HashSet::with_capacity(txs.len());
         let mut in_block: HashMap<[u8; 32], u64> = HashMap::new();
         for tx in txs {
-            tx.verify_signature(&self.chain_id)?;
+            tx.verify_signature_v5(&self.chain_id)?;
             if !leaves.insert(tx.tx_leaf_hash()) {
                 return Err(ChainError::DuplicateTransaction(hex::encode(tx.commitment)));
             }
@@ -614,7 +699,17 @@ impl SovereignLedgerV5 {
     }
 
     fn persist_initial_state(&self, dir: &Path) -> Result<(), ChainError> {
-        let json = serde_json::to_string_pretty(&self.cumulative_commitments)
+        let mut nonces: Vec<([u8; 32], u64)> = self
+            .nonces
+            .iter()
+            .map(|(client, nonce)| (*client, *nonce))
+            .collect();
+        nonces.sort_by_key(|(client, _)| *client);
+        let state = InitialStateV5 {
+            commitments: self.cumulative_commitments.clone(),
+            nonces,
+        };
+        let json = serde_json::to_string_pretty(&state)
             .map_err(|e| ChainError::Serialization(e.to_string()))?;
         write_atomic(&dir.join(V5_INITIAL_STATE_FILE), json.as_bytes())
     }

@@ -3,7 +3,9 @@
 use ciphervault_chain::{
     ChainError, CipherChainBlockV5, CommitmentTx, ConsensusSigner, HybridConsensusSigner,
     SovereignLedger, SovereignLedgerV5, SovereignLightClientV5, ValidatorSet, ValidatorSetV5,
+    EMPTY_TREE_ROOT,
 };
+use std::collections::HashMap;
 
 fn make_signers(start: u8, count: u8) -> Vec<HybridConsensusSigner> {
     (0..count)
@@ -141,6 +143,7 @@ fn v4_to_v5_activation_links_parent_and_reloads() {
         v4.latest_block().header.block_hash(),
         v4.state_root(),
         v4.cumulative_commitments().to_vec(),
+        v4.nonce_table().clone(),
         Some(root.clone()),
     )
     .unwrap();
@@ -181,7 +184,7 @@ fn v5_anchor_proof_verifies_with_cvsp_header() {
         nonce: 1,
         timestamp_ms: 1_001,
     };
-    client.sign_tx(&mut tx, "ciphervault-sovereign-v5-test");
+    client.sign_tx_v5(&mut tx, "ciphervault-sovereign-v5-test");
 
     let mut block = ledger
         .propose_block(&signers[0], vec![tx], 1_001, None)
@@ -358,4 +361,83 @@ fn v5_assemble_genesis_rejects_noncanonical_fields() {
         ),
         Err(ChainError::InvalidGenesis(_))
     ));
+}
+
+#[test]
+fn v5_transaction_domain_rejects_cross_suite_signatures() {
+    let chain_id = "ciphervault-sovereign-v5-test";
+    let signer = ConsensusSigner::generate();
+    let salt = [0x11u8; 32];
+    let head = [0x22u8; 32];
+    let commitment = CommitmentTx::calculate_commitment(&salt, &head);
+    let mut tx = CommitmentTx {
+        version: 0,
+        vault_id: [0x33u8; 32],
+        salt,
+        head_cid: head,
+        commitment,
+        client_pubkey: [0u8; 32],
+        signature: [0u8; 64],
+        nonce: 1,
+        timestamp_ms: 1_001,
+    };
+
+    signer.sign_tx(&mut tx, chain_id);
+    assert!(tx.verify_signature(chain_id).is_ok());
+    assert!(tx.verify_signature_v5(chain_id).is_err());
+
+    signer.sign_tx_v5(&mut tx, chain_id);
+    assert!(tx.verify_signature_v5(chain_id).is_ok());
+    assert!(tx.verify_signature(chain_id).is_err());
+}
+
+#[test]
+fn v5_activation_imports_nonces_and_rejects_v4_replay() {
+    let chain_id = "ciphervault-sovereign-v5-test";
+    let signers = make_signers(40, 4);
+    let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
+    let root = std::env::temp_dir().join(format!("cv-v5-nonces-{}", rand::random::<u128>()));
+    let client = ConsensusSigner::generate();
+    let client_pk = client.public_key();
+    let mut imported_nonces = HashMap::new();
+    imported_nonces.insert(client_pk, 7u64);
+
+    let ledger = SovereignLedgerV5::create_activation(
+        chain_id,
+        set(&signers),
+        &refs,
+        1_001,
+        0,
+        [0x44u8; 32],
+        EMPTY_TREE_ROOT,
+        Vec::new(),
+        imported_nonces,
+        Some(root.clone()),
+    )
+    .unwrap();
+    assert_eq!(ledger.last_nonce(&client_pk), 7);
+
+    let salt = [0x55u8; 32];
+    let head = [0x66u8; 32];
+    let mut replay = CommitmentTx {
+        version: 0,
+        vault_id: [0x77u8; 32],
+        salt,
+        head_cid: head,
+        commitment: CommitmentTx::calculate_commitment(&salt, &head),
+        client_pubkey: [0u8; 32],
+        signature: [0u8; 64],
+        nonce: 7,
+        timestamp_ms: 1_002,
+    };
+    client.sign_tx_v5(&mut replay, chain_id);
+    assert!(matches!(
+        ledger.propose_block(&signers[0], vec![replay], 1_002, None),
+        Err(ChainError::StaleNonce { .. })
+    ));
+
+    drop(ledger);
+    let loaded = SovereignLedgerV5::load(chain_id, root.clone()).unwrap();
+    assert_eq!(loaded.last_nonce(&client_pk), 7);
+    std::fs::remove_dir_all(root).unwrap();
 }
