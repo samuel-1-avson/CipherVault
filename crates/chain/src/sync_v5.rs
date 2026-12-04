@@ -61,6 +61,7 @@ pub struct ChainSyncEnvelopeV5 {
     pub validator: [u8; 32],
     pub msg: ChainSyncMsgV5,
     /// CVSP signature over the domain-prefixed JSON body.
+    #[serde(with = "crate::types::serde_b64")]
     pub signature: Vec<u8>,
 }
 

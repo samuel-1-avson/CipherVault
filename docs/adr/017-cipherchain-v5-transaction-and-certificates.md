@@ -153,6 +153,10 @@ must not be accepted solely because a local CLI wrote it.
   hashes and JSON remain unchanged.
 - The certificate must be encoded compactly enough for the gossip cap. That
   work is covered by PQ-CHAIN-04, but the certificate shape must be fixed
+- v5 key, signature and envelope-signature byte vectors use the
+  `cv5b64:<base64>` JSON encoding (see `V5_B64_PREFIX`). A decoder rejects
+  the legacy numeric-array form; a v5 development chain written before this
+  encoding must be rebuilt rather than shimmed.
   first.
 - Existing v5 unit tests that hardcode signature-inclusive hashes are
   disposable test fixtures; update them, do not add compatibility shims for
