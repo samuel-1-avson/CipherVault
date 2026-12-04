@@ -1784,7 +1784,7 @@ enum MigrateSubcommand {
 
         #[arg(
             long,
-            help = "Delete the pre-migration database backup after a successful re-root"
+            help = "Refused: the backup may only be deleted by 'recovery expire --purge-legacy' after every operator receipts the legacy ciphertext as deleted"
         )]
         purge_legacy: bool,
     },
@@ -2514,9 +2514,26 @@ enum RecoverySubcommand {
 
         #[arg(
             long,
-            help = "Print the retirement set without contacting any operator"
+            help = "Print the retirement set without sending any deletion (operator logs are still read)"
         )]
         dry_run: bool,
+
+        #[arg(
+            long,
+            help = "After a migration: delete the pre-migration database backup only when every operator returned a receipt verified against its operator_pins.json and operator_hybrid_pins.json entries and no operator still serves a legacy envelope"
+        )]
+        purge_legacy: bool,
+    },
+
+    /// Report legacy (pre-PQ) recovery exposure on this machine and every operator (read-only; no kit needed)
+    Audit {
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "URL",
+            help = "Operator endpoints to audit (default: configured fleet)"
+        )]
+        operator: Vec<String>,
     },
 }
 

@@ -192,7 +192,20 @@ fn collect_legacy_ciphertext_inventory(
 }
 
 /// Re-root a legacy vault to CV-PQ-1 and re-encrypt all locally retained snapshots.
+///
+/// `purge_legacy` is refused before anything changes (PQ-EXP-02): the backup
+/// is the only local copy of the legacy recovery material, and it may only be
+/// deleted by `recovery expire --purge-legacy` once every operator has
+/// receipted the legacy ciphertext as deleted.
 pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: bool) -> Result<()> {
+    if purge_legacy {
+        bail!(
+            "'migrate pq --purge-legacy' is refused: the legacy operator ciphertext still exists at this point. \
+             Run 'ciphervault migrate pq' without it, then 'ciphervault push', then \
+             'ciphervault recovery expire --kit <new PQ kit> --purge-legacy', which deletes the backup only after \
+             every operator returns a verified deletion receipt."
+        );
+    }
     let root = Path::new(vault);
     let vault_dir = if root.file_name().and_then(|name| name.to_str()) == Some(VAULT_DIR) {
         root.to_path_buf()
@@ -299,7 +312,7 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
 
     // Write the inventory before the destructive swap. If this fails the
     // legacy database is still active and no metadata is lost.
-    let inventory_path = vault_dir.join("legacy-ciphertext-inventory.cbor");
+    let inventory_path = vault_dir.join(super::legacy_inventory::INVENTORY_FILE);
     let inventory = collect_legacy_ciphertext_inventory(
         &old_store,
         &snapshots,
@@ -308,7 +321,7 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
         &backup_name,
         &recovery_pq,
     )?;
-    fs::write(&inventory_path, to_canonical_cbor(&inventory)?)
+    super::legacy_inventory::write_atomically(&inventory_path, &to_canonical_cbor(&inventory)?)
         .with_context(|| format!("writing legacy inventory '{}'", inventory_path.display()))?;
 
     let new_epoch = old_epoch
@@ -557,13 +570,6 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
     }
     let _ = fs::remove_file(pq_swap_marker(&vault_dir));
 
-    if purge_legacy {
-        let _ = fs::remove_file(&backup);
-        for suffix in ["-wal", "-shm"] {
-            let _ = fs::remove_file(suite_sidecar(&backup, suffix));
-        }
-    }
-
     println!(
         "{}",
         "✓ Vault re-rooted to CV-PQ-1 and all locally retained snapshots re-encrypted."
@@ -578,14 +584,10 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
         "  Old kit:      {} (marked retired)",
         retired_marker.display()
     );
-    if purge_legacy {
-        println!("  Legacy DB:    purged");
-    } else {
-        println!(
-            "  Legacy DB:    {} (kept as a backup; contains the old Ed25519/X25519 material)",
-            backup.display()
-        );
-    }
+    println!(
+        "  Legacy DB:    {} (kept as a backup; contains the old Ed25519/X25519 material)",
+        backup.display()
+    );
     println!();
     println!(
         "{}",
@@ -597,7 +599,8 @@ pub(crate) async fn cmd_pq_rekey(vault: &str, kit_path: &Path, purge_legacy: boo
     );
     println!(
         "{}",
-        "Snapshots and X25519 envelopes already held by operators remain exposed until they are expired everywhere."
+        "Snapshots and X25519 envelopes already held by operators remain exposed until they are expired everywhere: \
+         after the push, run 'ciphervault recovery expire --kit <new PQ kit> --purge-legacy' and check 'ciphervault recovery audit'."
             .yellow()
     );
     Ok(())
@@ -743,7 +746,20 @@ mod tests {
         let kit_path = root.join("kit.txt");
         fs::write(&kit_path, kit.format_printable()).unwrap();
 
-        cmd_pq_rekey(root.to_str().unwrap(), &kit_path, true)
+        // PQ-EXP-02: purging during the migration is refused before anything
+        // changes; the legacy operator ciphertext has no receipts yet.
+        let refused = cmd_pq_rekey(root.to_str().unwrap(), &kit_path, true).await;
+        assert!(
+            refused.is_err(),
+            "migrate pq --purge-legacy must be refused"
+        );
+        assert!(!vault_dir.join("legacy-ciphertext-inventory.cbor").exists());
+        assert!(!LocalVaultStore::open(&db_path)
+            .unwrap()
+            .is_pq_vault()
+            .unwrap());
+
+        cmd_pq_rekey(root.to_str().unwrap(), &kit_path, false)
             .await
             .unwrap();
 
@@ -753,6 +769,10 @@ mod tests {
         assert_eq!(inventory.version, PROTOCOL_VERSION_PQ);
         assert_eq!(inventory.vault_id, vault_id.to_vec());
         assert!(inventory.source_backup.starts_with("vault.db.pre-pq."));
+        assert!(
+            vault_dir.join(&inventory.source_backup).is_file(),
+            "the legacy backup must survive the migration"
+        );
         assert!(inventory
             .snapshot_ids
             .iter()

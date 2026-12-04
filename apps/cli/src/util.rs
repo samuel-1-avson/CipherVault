@@ -232,6 +232,60 @@ pub(crate) fn configured_operator_pins() -> Result<std::collections::BTreeMap<St
         .collect()
 }
 
+/// Domain separator for an operator hybrid-key pin (PQ-EXP-02).
+const OPERATOR_HYBRID_PIN_DOMAIN: &[u8] = b"CipherVault-OperatorHybridKey-v1";
+
+/// Pin value for an operator's CVSP hybrid verification key:
+/// SHA-256(`CipherVault-OperatorHybridKey-v1` || CVSP bytes).
+pub(crate) fn operator_hybrid_key_fingerprint(cvsp: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(OPERATOR_HYBRID_PIN_DOMAIN);
+    hasher.update(cvsp);
+    hasher.finalize().into()
+}
+
+/// Independently pinned operator hybrid-key fingerprints, by endpoint, from
+/// `.ciphervault/operator_hybrid_pins.json` (`{"<endpoint>": "<64 hex>"}`) and
+/// `CIPHERVAULT_OPERATOR_HYBRID_PINS` (`endpoint=64hex`, comma separated).
+///
+/// Without such a pin a PQ receipt key is authenticated only by the operator's
+/// Ed25519 advertisement signature, which a quantum adversary could forge.
+pub(crate) fn configured_operator_hybrid_pins(
+) -> Result<std::collections::BTreeMap<String, [u8; 32]>> {
+    let mut raw: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let path = get_vault_directory().join("operator_hybrid_pins.json");
+    if path.exists() {
+        raw = serde_json::from_str(&fs::read_to_string(&path)?)
+            .with_context(|| format!("parsing '{}'", path.display()))?;
+    }
+    if let Ok(config) = std::env::var("CIPHERVAULT_OPERATOR_HYBRID_PINS") {
+        for entry in config
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let (endpoint, pin) = entry
+                .rsplit_once('=')
+                .context("Expected endpoint=64hex in CIPHERVAULT_OPERATOR_HYBRID_PINS")?;
+            raw.insert(
+                endpoint.trim().trim_end_matches('/').to_string(),
+                pin.trim().to_string(),
+            );
+        }
+    }
+    raw.into_iter()
+        .map(|(endpoint, pin)| {
+            let bytes = hex::decode(pin).context("Operator hybrid pin must be hexadecimal")?;
+            let pin: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .context("Operator hybrid pin must be 32 bytes")?;
+            Ok((endpoint.trim_end_matches('/').to_string(), pin))
+        })
+        .collect()
+}
+
 pub fn resolve_hardware_token(
     reader_arg: Option<&str>,
     pin_arg: Option<&str>,
