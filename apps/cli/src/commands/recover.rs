@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use ciphervault_crypto::generate_signing_key;
 use ciphervault_format::{
     from_canonical_cbor, ChunkWireObject, DeviceCertificate, GenesisRecord, SnapshotManifest,
-    SnapshotRecord, PROTOCOL_VERSION,
+    SnapshotRecord, Suite, PROTOCOL_VERSION,
 };
 use ciphervault_local_store::LocalVaultStore;
 use ciphervault_recovery::{ApprovalChallenge, OfflineRecoveryKit, SignedApprovalReceipt};
@@ -232,7 +232,16 @@ pub(crate) async fn cmd_recover(request: RecoveryRequest) -> Result<()> {
     };
 
     println!("✓ Recovery kit validated! CRC32 checksum passed.");
+    let suite = match kit.version {
+        1 => Suite::Legacy,
+        2 => Suite::Pq1,
+        other => bail!("Unsupported recovery kit version {other}"),
+    };
     println!("  Vault ID:          {}", kit.vault_id_hex.yellow());
+    println!(
+        "  Suite:             {}",
+        if suite.is_pq() { "CV-PQ-1" } else { "Legacy" }
+    );
     // Records are authenticated by the kit's recovery key, never by the
     // endpoint that served them, so `--via` only changes where to look.
     let endpoints = if via.is_empty() {
@@ -525,6 +534,7 @@ pub(crate) async fn cmd_recover(request: RecoveryRequest) -> Result<()> {
 
     rebuild_store_after_recovery(
         &endpoints,
+        suite,
         &secret,
         &raw_records,
         &vault_id,
@@ -573,12 +583,13 @@ fn find_genesis_record(
     records: &[Vec<u8>],
     vault_id: &[u8; 32],
     recovery_pk: &[u8],
+    expected_suite: Suite,
 ) -> Option<GenesisRecord> {
     records
         .iter()
         .filter_map(|bytes| from_canonical_cbor::<GenesisRecord>(bytes).ok())
         .find(|genesis| {
-            ciphervault_format::protocol_version_supported(genesis.version)
+            expected_suite.accepts_genesis(genesis.version)
                 && genesis.vault_id.as_slice() == vault_id
                 && genesis.recovery_signing_pk.as_slice() == recovery_pk
                 && genesis.verify().is_ok()
@@ -595,6 +606,7 @@ fn find_genesis_record(
 #[allow(clippy::too_many_arguments)]
 fn rebuild_store_after_recovery(
     operator_endpoints: &[String],
+    suite: Suite,
     secret: &ciphervault_crypto::RecoverySecret,
     raw_records: &[Vec<u8>],
     vault_id: &[u8; 32],
@@ -609,13 +621,18 @@ fn rebuild_store_after_recovery(
     let recovery_pq_sk = secret.derive_recovery_pq_signing_key()?;
     let recovery_ed_pk = recovery_sk.verifying_key().to_bytes();
     let recovery_pq_pk = recovery_pq_sk.to_verifying_bytes();
-    let Some(genesis) = find_genesis_record(raw_records, vault_id, &recovery_pq_pk)
-        .or_else(|| find_genesis_record(raw_records, vault_id, &recovery_ed_pk))
+    let (expected_key, suite_name) = if suite.is_pq() {
+        (recovery_pq_pk.as_slice(), "CV-PQ-1")
+    } else {
+        (recovery_ed_pk.as_slice(), "legacy")
+    };
+    let Some(genesis) = find_genesis_record(raw_records, vault_id, expected_key, suite)
     else {
         bail!(
-            "No genesis record found under this locator: the vault was never pushed with \
-             recovery records, so no store can be rebuilt. Restore `.ciphervault` from a \
-             surviving device backup and `pull` instead (copy+pull). If no device survives \
+            "No {suite_name} genesis record found under this locator. The kit and the \
+             recovered records must agree on the suite; refusing to fall back to a \
+             different suite. Restore a backup that matches this kit, or retry with the \
+             operator fleet that holds the {suite_name} genesis. If no device survives \
              but you have a passphrase key-backup, use 'recovery key-restore --locator <HEX>'."
         );
     };
@@ -650,13 +667,9 @@ fn rebuild_store_after_recovery(
         None,
     )?;
 
-    let pq_vault = genesis.version == ciphervault_format::PROTOCOL_VERSION_PQ;
+    let pq_vault = suite.is_pq();
     let mut cert = DeviceCertificate {
-        version: if pq_vault {
-            ciphervault_format::PROTOCOL_VERSION_PQ
-        } else {
-            PROTOCOL_VERSION
-        },
+        version: suite.record_version(),
         vault_id: vault_id.to_vec(),
         certificate_id,
         device_signing_pk: device_pq
@@ -1777,9 +1790,31 @@ mod genesis_find_tests {
             to_canonical_cbor(&foreign).unwrap(),
             to_canonical_cbor(&genesis).unwrap(),
         ];
-        let found = find_genesis_record(&records, &vault_id, &recovery_pk).unwrap();
+        let found = find_genesis_record(&records, &vault_id, &recovery_pk, Suite::Legacy).unwrap();
         assert_eq!(found.vault_id, vault_id.to_vec());
         assert_eq!(found.creation_nonce, vec![1u8; 32]);
+    }
+
+    #[test]
+    fn suite_gate_rejects_legacy_genesis_for_pq_expected() {
+        let vault_id = [0xAAu8; 32];
+        let recovery_pk = vec![0x11u8; 32];
+        let genesis = GenesisRecord {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.to_vec(),
+            recovery_signing_pk: recovery_pk.clone(),
+            recovery_encryption_pk: vec![0x22u8; 32],
+            policy_digest: vec![0u8; 32],
+            created_at_utc: 1000,
+            creation_nonce: vec![1u8; 32],
+            signature: Vec::new(),
+        };
+        let records = vec![to_canonical_cbor(&genesis).unwrap()];
+
+        assert!(
+            find_genesis_record(&records, &vault_id, &recovery_pk, Suite::Pq1).is_none(),
+            "a PQ recovery must never accept a v1 genesis"
+        );
     }
 
     #[test]
@@ -1794,15 +1829,15 @@ mod genesis_find_tests {
             .unwrap()
             .verifying_key()
             .to_bytes();
-        assert!(find_genesis_record(&[genesis_bytes], &vault_id, &wrong_pk).is_none());
+        assert!(find_genesis_record(&[genesis_bytes], &vault_id, &wrong_pk, Suite::Legacy).is_none());
         // Tampered signature fails closed.
         let mut tampered = genesis.clone();
         tampered.signature = vec![0u8; 64];
         let tampered_bytes = to_canonical_cbor(&tampered).unwrap();
         let (_, recovery_pk) = signed_genesis(&vault_id, &secret);
-        assert!(find_genesis_record(&[tampered_bytes], &vault_id, &recovery_pk).is_none());
+        assert!(find_genesis_record(&[tampered_bytes], &vault_id, &recovery_pk, Suite::Legacy).is_none());
         // No genesis at all (vault never pushed recovery records).
-        assert!(find_genesis_record(&[vec![1, 2, 3]], &vault_id, &recovery_pk).is_none());
+        assert!(find_genesis_record(&[vec![1, 2, 3]], &vault_id, &recovery_pk, Suite::Legacy).is_none());
     }
 
     fn approval_test_challenge() -> ApprovalChallenge {
