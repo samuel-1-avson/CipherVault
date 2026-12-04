@@ -1525,6 +1525,146 @@ fn test_operator_allows_v1_to_pq_transition_with_the_same_root() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// PQ-MIG-01: `migrate pq` re-roots the vault on a new device key, so the first
+/// PQ push reaches the operator over that device's session. The test above
+/// appends without a caller and never exercised the caller check, and the
+/// operator rejected the same-root PQ genesis as an unauthorized caller. The
+/// locator then stayed legacy and refused the PQ certificate, envelope and
+/// head, so no migrated vault could publish its PQ recovery path.
+#[test]
+fn pq_transition_is_accepted_from_the_migrating_device_session() {
+    use ciphervault_crypto::pq::{verification_ed25519_half, HybridSigningKey};
+    use ciphervault_crypto::RecoverySecret;
+    use ciphervault_format::{
+        to_canonical_cbor, DeviceCertificate, GenesisRecord, HeadRecord, HEAD_RECORD_VERSION_PQ,
+        PROTOCOL_VERSION_PQ,
+    };
+
+    let root = std::env::temp_dir().join(format!("cv-pq-mig-caller-{}", rand::random::<u128>()));
+    let state = legacy_state(
+        "test".into(),
+        root.clone(),
+        ciphervault_crypto::generate_signing_key(),
+    );
+    let vault_id = vec![0x51u8; 32];
+    let locator_hex = "c".repeat(64);
+    let append = |record: Vec<u8>, caller: &[u8; 32]| {
+        state.append_authorized_recovery_record(&locator_hex, &record, Some(caller))
+    };
+
+    // A legacy vault pushed by its legacy device.
+    let root_material = RecoverySecret::generate();
+    let r_v1 = root_material.derive_recovery_signing_key().unwrap();
+    let (_, r_v1_enc) = root_material.derive_recovery_encryption_keys().unwrap();
+    let dev_v1 = ciphervault_crypto::generate_signing_key();
+    let dev_v1_session = dev_v1.verifying_key().to_bytes();
+    let mut genesis_v1 = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_v1.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: r_v1_enc.as_bytes().to_vec(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![1u8; 32],
+        signature: Vec::new(),
+    };
+    genesis_v1.sign(&r_v1).unwrap();
+    append(to_canonical_cbor(&genesis_v1).unwrap(), &dev_v1_session).unwrap();
+    let mut cert_v1 = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![2u8; 32],
+        device_signing_pk: dev_v1_session.to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1,
+        signature: Vec::new(),
+    };
+    cert_v1.sign(&r_v1).unwrap();
+    append(to_canonical_cbor(&cert_v1).unwrap(), &dev_v1_session).unwrap();
+
+    // `migrate pq`: same offline root, new hybrid device key.
+    let dev_v2 = HybridSigningKey::from_ed25519(ciphervault_crypto::generate_signing_key());
+    let dev_v2_session = verification_ed25519_half(&dev_v2.to_verifying_bytes()).unwrap();
+    let r_v2 = root_material.derive_recovery_pq_signing_key().unwrap();
+    let (_, r_v2_enc) = root_material.derive_recovery_pq_encryption_keys().unwrap();
+
+    // A different root is still refused, even from the migrating session.
+    let rogue = RecoverySecret::generate();
+    let rogue_pq = rogue.derive_recovery_pq_signing_key().unwrap();
+    let (_, rogue_enc) = rogue.derive_recovery_pq_encryption_keys().unwrap();
+    let mut rogue_genesis = GenesisRecord {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: rogue_pq.to_verifying_bytes(),
+        recovery_encryption_pk: rogue_enc.to_bytes(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 2,
+        creation_nonce: vec![9u8; 32],
+        signature: Vec::new(),
+    };
+    rogue_genesis.sign_pq(&rogue_pq).unwrap();
+    assert!(append(to_canonical_cbor(&rogue_genesis).unwrap(), &dev_v2_session).is_err());
+
+    let mut genesis_v2 = GenesisRecord {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_v2.to_verifying_bytes(),
+        recovery_encryption_pk: r_v2_enc.to_bytes(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 2,
+        creation_nonce: vec![3u8; 32],
+        signature: Vec::new(),
+    };
+    genesis_v2.sign_pq(&r_v2).unwrap();
+    append(to_canonical_cbor(&genesis_v2).unwrap(), &dev_v2_session)
+        .expect("the same-root PQ genesis must be accepted from the migrating device session");
+
+    let mut cert_v2 = DeviceCertificate {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![4u8; 32],
+        device_signing_pk: dev_v2.to_verifying_bytes(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 2,
+        signature: Vec::new(),
+    };
+    cert_v2.sign_pq(&r_v2).unwrap();
+    append(to_canonical_cbor(&cert_v2).unwrap(), &dev_v2_session)
+        .expect("the PQ certificate must be accepted once the locator is PQ");
+
+    let mut head_v3 = HeadRecord {
+        version: HEAD_RECORD_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        snapshot_id: vec![0xDD; 32],
+        parent_snapshot_ids: Vec::new(),
+        closure_digest: vec![0xEE; 32],
+        device_id: vec![0xFF; 32],
+        device_counter: 2,
+        authority_generation: Some(1),
+        signature: Vec::new(),
+    };
+    head_v3.sign_pq(&dev_v2).unwrap();
+    append(to_canonical_cbor(&head_v3).unwrap(), &dev_v2_session)
+        .expect("the PQ head must be accepted from the certified device");
+
+    // The relaxation covers only the genesis transition: an uncertified
+    // session still cannot write a record to the transitioned locator.
+    let stranger = ciphervault_crypto::generate_signing_key()
+        .verifying_key()
+        .to_bytes();
+    let mut head_v3_next = head_v3.clone();
+    head_v3_next.device_counter = 3;
+    head_v3_next.signature.clear();
+    head_v3_next.sign_pq(&dev_v2).unwrap();
+    let refused = append(to_canonical_cbor(&head_v3_next).unwrap(), &stranger).unwrap_err();
+    assert!(refused.contains("Caller session key"), "{refused}");
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn duplicate_recovery_records_are_idempotent() {
     use ciphervault_crypto::RecoverySecret;
