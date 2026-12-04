@@ -564,6 +564,13 @@ impl SovereignLedger {
         &self.nonces
     }
 
+    /// Raw commitment values already committed by this ledger. v5 activation
+    /// imports these so a transaction whose commitment predates activation
+    /// cannot replay even with a fresh nonce.
+    pub fn commitment_keys(&self) -> Vec<[u8; 32]> {
+        self.commitments_index.keys().copied().collect()
+    }
+
     /// Next usable transaction nonce for a client public key.
     pub fn next_nonce(&self, client_pubkey: &[u8; 32]) -> u64 {
         self.last_nonce(client_pubkey).saturating_add(1)

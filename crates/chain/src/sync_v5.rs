@@ -449,7 +449,12 @@ impl ChainSyncHubV5 {
                 let set = self.ledger.validator_set().clone();
                 self.collector.set_validator_set(set);
                 let committed = self.ledger.latest_block().header.block_hash();
-                self.collector.mark_certified(height, proposal_hash);
+                self.collector.mark_certified(height, committed);
+                if committed != proposal_hash {
+                    // The finalized median can differ from the proposer's
+                    // sample; retire the pre-median vote bucket as well.
+                    self.collector.mark_certified(height, proposal_hash);
+                }
                 self.proposals.remove(&key);
                 self.proposals.retain(|(h, _), _| *h > height);
                 self.equivocating_proposers.retain(|(h, _)| *h > height);
@@ -575,6 +580,108 @@ mod tests {
             assert_eq!(hub.ledger().height(), 1);
             assert_eq!(hub.ledger().latest_block().header.timestamp_ms, 1_001);
         }
+    }
+
+    #[test]
+    fn vote_order_does_not_change_the_committed_hash() {
+        let (signers, _set, mut hubs) = setup(4);
+        let block = hubs[0]
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        let proposal = ChainSyncEnvelopeV5::seal(
+            &signers[0],
+            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+                block: block.clone(),
+            }),
+        )
+        .unwrap();
+        let raw = serde_json::to_vec(&proposal).unwrap();
+        for hub in hubs.iter_mut() {
+            hub.ingest(&raw);
+        }
+
+        let votes: Vec<_> = signers[1..]
+            .iter()
+            .map(|signer| {
+                ChainSyncEnvelopeV5::seal(
+                    signer,
+                    ChainSyncMsgV5::Vote(VoteMsgV5 {
+                        chain_id: CHAIN_ID.to_string(),
+                        header: block.header.clone(),
+                        observed_ms: 1_002,
+                        endorsement: signer.sign_header_at(&block.header, 1_002).unwrap(),
+                    }),
+                )
+                .unwrap()
+            })
+            .collect();
+        for envelope in &votes {
+            hubs[0].ingest(&serde_json::to_vec(envelope).unwrap());
+        }
+        for envelope in votes.iter().rev() {
+            hubs[1].ingest(&serde_json::to_vec(envelope).unwrap());
+        }
+
+        assert_eq!(hubs[0].ledger().height(), 1);
+        assert_eq!(hubs[1].ledger().height(), 1);
+        assert_eq!(
+            hubs[0].ledger().latest_block().header.block_hash(),
+            hubs[1].ledger().latest_block().header.block_hash()
+        );
+    }
+
+    #[test]
+    fn proposer_sample_need_not_equal_the_finalized_median() {
+        let (signers, _set, mut hubs) = setup(4);
+        let hub = &mut hubs[0];
+        let block = hub
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        let proposal = ChainSyncEnvelopeV5::seal(
+            &signers[0],
+            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+                block: block.clone(),
+            }),
+        )
+        .unwrap();
+        hub.ingest(&serde_json::to_vec(&proposal).unwrap());
+        let mut observed = vec![1_002u64, 1_004, 1_006];
+        for (signer, observed_ms) in signers[1..].iter().zip(observed.iter().copied()) {
+            let vote = VoteMsgV5 {
+                chain_id: CHAIN_ID.to_string(),
+                header: block.header.clone(),
+                observed_ms,
+                endorsement: signer.sign_header_at(&block.header, observed_ms).unwrap(),
+            };
+            let envelope = ChainSyncEnvelopeV5::seal(signer, ChainSyncMsgV5::Vote(vote)).unwrap();
+            hub.ingest(&serde_json::to_vec(&envelope).unwrap());
+        }
+        let committed = hub.ledger().latest_block().clone();
+        assert_eq!(hub.ledger().height(), 1);
+        let mut samples: Vec<u64> = committed
+            .header
+            .hybrid_signatures
+            .iter()
+            .filter_map(|sig| sig.observed_ms)
+            .collect();
+        assert_eq!(
+            committed.header.timestamp_ms,
+            crate::median_timestamp_ms(&mut samples)
+        );
+        let proposer_sample = committed
+            .header
+            .hybrid_signatures
+            .iter()
+            .find(|sig| sig.validator == committed.header.proposer)
+            .and_then(|sig| sig.observed_ms)
+            .unwrap();
+        assert_ne!(proposer_sample, committed.header.timestamp_ms);
+        hub.ledger()
+            .validator_set()
+            .verify_header_signatures(&committed.header)
+            .unwrap();
     }
 
     #[test]

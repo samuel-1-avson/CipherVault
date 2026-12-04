@@ -143,6 +143,7 @@ pub(crate) fn cmd_chain_activate_pq(
         parent_hash,
         parent_state_root,
         v4.cumulative_commitments().to_vec(),
+        v4.commitment_keys(),
         v4.nonce_table().clone(),
         Some(v5_dir.clone()),
     )?;

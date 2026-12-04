@@ -143,6 +143,7 @@ fn v4_to_v5_activation_links_parent_and_reloads() {
         v4.latest_block().header.block_hash(),
         v4.state_root(),
         v4.cumulative_commitments().to_vec(),
+        Vec::new(),
         v4.nonce_table().clone(),
         Some(root.clone()),
     )
@@ -401,6 +402,7 @@ fn v5_activation_imports_nonces_and_rejects_v4_replay() {
     let client_pk = client.public_key();
     let mut imported_nonces = HashMap::new();
     imported_nonces.insert(client_pk, 7u64);
+    let known_commitment = [0x99u8; 32];
 
     let ledger = SovereignLedgerV5::create_activation(
         chain_id,
@@ -411,6 +413,7 @@ fn v5_activation_imports_nonces_and_rejects_v4_replay() {
         [0x44u8; 32],
         EMPTY_TREE_ROOT,
         Vec::new(),
+        vec![known_commitment],
         imported_nonces,
         Some(root.clone()),
     )
@@ -434,6 +437,23 @@ fn v5_activation_imports_nonces_and_rejects_v4_replay() {
     assert!(matches!(
         ledger.propose_block(&signers[0], vec![replay], 1_002, None),
         Err(ChainError::StaleNonce { .. })
+    ));
+
+    let mut duplicate = CommitmentTx {
+        version: 2,
+        vault_id: [0xaa; 32],
+        salt: [0u8; 32],
+        head_cid: [0u8; 32],
+        commitment: known_commitment,
+        client_pubkey: [0u8; 32],
+        signature: [0u8; 64],
+        nonce: 8,
+        timestamp_ms: 1_003,
+    };
+    client.sign_tx_v5(&mut duplicate, chain_id);
+    assert!(matches!(
+        ledger.propose_block(&signers[0], vec![duplicate], 1_003, None),
+        Err(ChainError::DuplicateCommitment(_))
     ));
 
     drop(ledger);
