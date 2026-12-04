@@ -251,3 +251,111 @@ fn v5_rejects_cross_set_and_tampered_blocks() {
         Err(ChainError::InvalidTimestamp { .. })
     ));
 }
+
+#[test]
+fn v5_check_block_rejects_a_foreign_chain_id() {
+    let signers = make_signers(1, 4);
+    let ledger = genesis(&signers, None);
+    let mut block = ledger.propose_block(&signers[0], vec![], 1_001, None).unwrap();
+    block.header.chain_id = "foreign-chain".to_string();
+
+    assert!(matches!(
+        ledger.check_block(&block),
+        Err(ChainError::InvalidGenesis(_))
+    ));
+}
+
+#[test]
+fn v5_load_rejects_a_foreign_chain_id() {
+    let signers = make_signers(1, 4);
+    let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
+    let root = std::env::temp_dir().join(format!("cv-ledger-v5-foreign-{}", rand::random::<u128>()));
+    SovereignLedgerV5::create_genesis(
+        "foreign-chain",
+        set(&signers),
+        &refs,
+        1_000,
+        Some(root.clone()),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        SovereignLedgerV5::load("ciphervault-sovereign-v5-test", root.clone()),
+        Err(ChainError::InvalidGenesis(_))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v5_assemble_genesis_rejects_noncanonical_fields() {
+    let signers = make_signers(1, 4);
+    let ledger = genesis(&signers, None);
+    let original = ledger.latest_block().header.clone();
+    let signatures = original.hybrid_signatures.clone();
+    let chain_id = "ciphervault-sovereign-v5-test";
+
+    let mut wrong_chain = original.clone();
+    wrong_chain.chain_id = "foreign-chain".to_string();
+    assert!(matches!(
+        SovereignLedgerV5::assemble_genesis(
+            chain_id,
+            set(&signers),
+            wrong_chain,
+            signatures.clone(),
+            None
+        ),
+        Err(ChainError::InvalidGenesis(_))
+    ));
+
+    let mut nonzero_prev = original.clone();
+    nonzero_prev.prev_block_hash = [0x11; 32];
+    assert!(matches!(
+        SovereignLedgerV5::assemble_genesis(
+            chain_id,
+            set(&signers),
+            nonzero_prev,
+            signatures.clone(),
+            None
+        ),
+        Err(ChainError::InvalidGenesis(_))
+    ));
+
+    let mut nonempty_tx_root = original.clone();
+    nonempty_tx_root.tx_root = [0x22; 32];
+    assert!(matches!(
+        SovereignLedgerV5::assemble_genesis(
+            chain_id,
+            set(&signers),
+            nonempty_tx_root,
+            signatures.clone(),
+            None
+        ),
+        Err(ChainError::InvalidGenesis(_))
+    ));
+
+    let mut nonempty_state_root = original.clone();
+    nonempty_state_root.state_root = [0x33; 32];
+    assert!(matches!(
+        SovereignLedgerV5::assemble_genesis(
+            chain_id,
+            set(&signers),
+            nonempty_state_root,
+            signatures.clone(),
+            None
+        ),
+        Err(ChainError::InvalidGenesis(_))
+    ));
+
+    let mut rotation = original;
+    rotation.next_validator_keys = Some(vec![signers[0].validator_key()]);
+    assert!(matches!(
+        SovereignLedgerV5::assemble_genesis(
+            chain_id,
+            set(&signers),
+            rotation,
+            signatures,
+            None
+        ),
+        Err(ChainError::InvalidGenesis(_))
+    ));
+}
