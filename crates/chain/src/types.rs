@@ -101,6 +101,45 @@ pub mod serde_hex_64 {
     }
 }
 
+/// Prefix for the compact v5 binary-field JSON encoding.
+///
+/// Legacy v5 JSON encoded byte vectors as arrays of numbers (roughly three
+/// bytes of JSON per byte, and much more with whitespace). The prefix makes
+/// the encoding self-describing and lets a decoder reject a legacy array
+/// instead of silently accepting a different wire form.
+pub const V5_B64_PREFIX: &str = "cv5b64:";
+
+/// Serde adapter for v5 key/signature byte vectors.
+///
+/// The encoding is canonical padded base64 with [`V5_B64_PREFIX`]. It is used
+/// only by v5 types; v1-v4 JSON stays byte-for-byte unchanged.
+pub mod serde_b64 {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let encoded = STANDARD.encode(bytes);
+        serializer.serialize_str(&format!("{}{}", super::V5_B64_PREFIX, encoded))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let payload = encoded.strip_prefix(super::V5_B64_PREFIX).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "expected {}<base64> for a v5 binary field",
+                super::V5_B64_PREFIX
+            ))
+        })?;
+        STANDARD.decode(payload).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Ed25519 validator signature endorsing a block header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockSignature {
@@ -144,7 +183,7 @@ pub struct ValidatorKey {
     /// `0x02` for CVSP Ed25519+ML-DSA-65.
     pub algorithm: u8,
     /// Encoded public key. CVSP keys are 1,989 bytes.
-    #[serde(default)]
+    #[serde(default, with = "serde_b64")]
     pub key: Vec<u8>,
 }
 
@@ -180,7 +219,7 @@ pub struct HybridBlockSignature {
     /// `ValidatorKey::id()` of the signer.
     pub validator: [u8; 32],
     /// CVSP signature blob (3,378 bytes for CV-PQ-1).
-    #[serde(default)]
+    #[serde(default, with = "serde_b64")]
     pub signature: Vec<u8>,
     /// The signer's observed wall-clock time; v5 signatures must carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -13,10 +13,12 @@ use std::time::Duration;
 
 use ciphervault_chain::sync::{ChainSyncEnvelope, ChainSyncMsg, ProposalMsg, VoteMsg};
 use ciphervault_chain::{
-    BlockHeader, CipherChainBlock, CommitmentTx, ConsensusSigner, SovereignLedger, ValidatorSet,
-    SOVEREIGN_CHAIN_ID_STR,
+    BlockHeader, ChainSyncEnvelopeV5, ChainSyncMsgV5, CipherChainBlock, CommitmentTx,
+    ConsensusSigner, HybridConsensusSigner, SovereignLedger, SovereignLedgerV5, ValidatorSet,
+    ValidatorSetV5, SOVEREIGN_CHAIN_ID_STR,
 };
 use ciphervault_crypto::generate_signing_key;
+use ciphervault_operator::swarm::behaviour::GOSSIP_MAX_TRANSMIT_SIZE;
 use ciphervault_operator::swarm::repair::RepairConfig;
 use ciphervault_operator::swarm::{boot_swarm, ChainStats, SwarmHandle, SwarmNodeConfig};
 use ciphervault_operator::OperatorState;
@@ -432,4 +434,102 @@ async fn chain_backfill_brings_lagging_node_to_tip() {
     wait_hub_complete(&state_b, 2).await;
     // Backfill cleared the tip snapshot: restarts would open genesis-anchored.
     assert!(!node_b.dir.join("chain").join("tip.json").exists());
+}
+
+async fn publish_chain_v5_until_ok(node: &TestNode, data: Vec<u8>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match node.handle.publish_chain_v5(data.clone()).await {
+            Ok(_) => break,
+            Err(e) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "v5 chain publish never accepted: {e}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+async fn wait_v5_height(state: &Arc<OperatorState>, height: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if state.chain_hub_height_v5() == Some(height) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v5 hub did not reach height {height}; current {:?}",
+            state.chain_hub_height_v5()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn v5_certificate_propagates_and_commits() {
+    let (node_a, state_a) = boot_node("chain-op-v5-a").await;
+    let (node_b, state_b) = boot_node("chain-op-v5-b").await;
+
+    let signers: Vec<HybridConsensusSigner> = (1..=4u8)
+        .map(|i| HybridConsensusSigner::from_seeds([i; 32], [0x80 + i; 32]))
+        .collect();
+    let set = ValidatorSetV5::new(
+        signers
+            .iter()
+            .map(HybridConsensusSigner::validator_key)
+            .collect(),
+    )
+    .unwrap();
+
+    for (node, state) in [(&node_a, &state_a), (&node_b, &state_b)] {
+        let chain_dir = node.dir.join("chain");
+        std::fs::create_dir_all(&chain_dir).unwrap();
+        let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
+        SovereignLedgerV5::create_genesis(
+            SOVEREIGN_CHAIN_ID_STR,
+            set.clone(),
+            &refs,
+            1_000,
+            Some(chain_dir.clone()),
+        )
+        .unwrap();
+        assert!(
+            SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, chain_dir.clone()).is_ok(),
+            "persisted v5 genesis loads"
+        );
+        node.handle
+            .set_chain_validators_v5(set.clone())
+            .await
+            .unwrap();
+        state.set_chain_validators_v5(set.clone());
+        assert_eq!(state.chain_hub_height_v5(), Some(0));
+    }
+
+    dial_and_wait(&node_a, &node_b).await;
+
+    let ledger =
+        SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, state_a.data_dir.join("chain")).unwrap();
+    let mut block = ledger
+        .propose_block(&signers[0], vec![], 1_001, None)
+        .unwrap();
+    for signer in &signers[1..3] {
+        block
+            .header
+            .hybrid_signatures
+            .push(signer.sign_header_at(&block.header, 1_001).unwrap());
+    }
+    let envelope =
+        ChainSyncEnvelopeV5::seal(&signers[0], ChainSyncMsgV5::CertifiedBlock(block.clone()))
+            .unwrap();
+    let raw = serde_json::to_vec(&envelope).unwrap();
+    assert!(
+        raw.len() < GOSSIP_MAX_TRANSMIT_SIZE,
+        "4-validator v5 certificate is {} bytes",
+        raw.len()
+    );
+
+    publish_chain_v5_until_ok(&node_a, raw).await;
+    wait_v5_height(&state_b, 1).await;
 }
