@@ -95,8 +95,7 @@ fn recover_interrupted_swap(vault_dir: &Path) -> Result<()> {
     let _ = fs::remove_file(&marker);
     println!(
         "{}",
-        "Recovered an interrupted CV-PQ-1 migration; the legacy database is active again."
-            .yellow()
+        "Recovered an interrupted CV-PQ-1 migration; the legacy database is active again.".yellow()
     );
     Ok(())
 }
@@ -752,10 +751,8 @@ mod tests {
 
     #[test]
     fn interrupted_swap_marker_restores_the_legacy_database() {
-        let root = std::env::temp_dir().join(format!(
-            "cv-pq-swap-test-{:032x}",
-            rand::random::<u128>()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("cv-pq-swap-test-{:032x}", rand::random::<u128>()));
         let vault_dir = root.join(VAULT_DIR);
         fs::create_dir_all(&vault_dir).unwrap();
         let backup_name = "vault.db.pre-pq.20261203-120000";
@@ -764,7 +761,10 @@ mod tests {
 
         recover_interrupted_swap(&vault_dir).unwrap();
 
-        assert_eq!(fs::read(vault_dir.join(DB_FILE)).unwrap(), b"legacy".to_vec());
+        assert_eq!(
+            fs::read(vault_dir.join(DB_FILE)).unwrap(),
+            b"legacy".to_vec()
+        );
         assert!(!pq_swap_marker(&vault_dir).exists());
         let _ = fs::remove_dir_all(&root);
     }

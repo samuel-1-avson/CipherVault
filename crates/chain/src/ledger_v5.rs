@@ -41,7 +41,8 @@ struct InitialStateV5 {
 
 /// Domain-separated commitment to the imported transaction nonce table.
 fn nonce_table_root(nonces: &HashMap<[u8; 32], u64>) -> [u8; 32] {
-    let mut entries: Vec<([u8; 32], u64)> = nonces.iter().map(|(key, nonce)| (*key, *nonce)).collect();
+    let mut entries: Vec<([u8; 32], u64)> =
+        nonces.iter().map(|(key, nonce)| (*key, *nonce)).collect();
     entries.sort_by_key(|(key, _)| *key);
     let mut hasher = Sha256::new();
     hasher.update(b"CIPHERVAULT_V5_ACTIVATION_NONCES:");
@@ -483,9 +484,7 @@ impl SovereignLedgerV5 {
     ) -> Result<CipherChainBlockV5, ChainError> {
         let proposer_id = proposer.validator_id();
         if !self.validator_set.contains_id(&proposer_id) {
-            return Err(ChainError::UnauthorizedValidator(hex::encode(
-                proposer_id,
-            )));
+            return Err(ChainError::UnauthorizedValidator(hex::encode(proposer_id)));
         }
         if let Some(ref keys) = next_validator_keys {
             ValidatorSetV5::new(keys.clone())
@@ -517,7 +516,9 @@ impl SovereignLedgerV5 {
             next_validator_keys,
             hybrid_signatures: Vec::new(),
         };
-        header.hybrid_signatures.push(proposer.sign_header(&header)?);
+        header
+            .hybrid_signatures
+            .push(proposer.sign_header(&header)?);
         Ok(CipherChainBlockV5 {
             header,
             transactions: txs,
@@ -692,11 +693,7 @@ impl SovereignLedgerV5 {
         Ok(())
     }
 
-    fn persist_block(
-        &self,
-        block: &CipherChainBlockV5,
-        base_dir: &Path,
-    ) -> Result<(), ChainError> {
+    fn persist_block(&self, block: &CipherChainBlockV5, base_dir: &Path) -> Result<(), ChainError> {
         let blocks_dir = base_dir.join("blocks");
         fs::create_dir_all(&blocks_dir).map_err(|e| ChainError::Io(e.to_string()))?;
         let path = blocks_dir.join(format!("{:012}.json", block.header.height));
@@ -739,7 +736,10 @@ impl SovereignLedgerV5 {
 
     /// Current height (genesis is 0).
     pub fn height(&self) -> u64 {
-        self.blocks.last().map(|block| block.header.height).unwrap_or(0)
+        self.blocks
+            .last()
+            .map(|block| block.header.height)
+            .unwrap_or(0)
     }
 
     /// Latest committed block.
@@ -754,7 +754,9 @@ impl SovereignLedgerV5 {
 
     /// Block at `height`, if held.
     pub fn block_at_height(&self, height: u64) -> Option<&CipherChainBlockV5> {
-        self.blocks.iter().find(|block| block.header.height == height)
+        self.blocks
+            .iter()
+            .find(|block| block.header.height == height)
     }
 
     /// Active v5 validator set.
@@ -783,10 +785,7 @@ impl SovereignLedgerV5 {
     }
 
     /// Builds a v5 anchor proof for a committed vault commitment.
-    pub fn anchor_proof(
-        &self,
-        commitment: &[u8; 32],
-    ) -> Result<AnchorProofResponseV5, ChainError> {
+    pub fn anchor_proof(&self, commitment: &[u8; 32]) -> Result<AnchorProofResponseV5, ChainError> {
         let record = self
             .commitments_index
             .get(commitment)

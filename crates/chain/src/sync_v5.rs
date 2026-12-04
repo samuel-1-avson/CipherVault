@@ -93,7 +93,11 @@ impl ChainSyncEnvelopeV5 {
         let verifying_key = HybridVerificationKey::from_bytes(&key.key)
             .map_err(|e| ChainError::InvalidSignature(e.to_string()))?;
         verifying_key
-            .verify(SYNC_V5_CONTEXT, &Self::body_bytes(&self.msg), &self.signature)
+            .verify(
+                SYNC_V5_CONTEXT,
+                &Self::body_bytes(&self.msg),
+                &self.signature,
+            )
             .map_err(|e| ChainError::InvalidSignature(e.to_string()))?;
         Ok(&self.msg)
     }
@@ -431,7 +435,10 @@ impl ChainSyncHubV5 {
         if block.header.hybrid_signatures.len() < quorum {
             return None;
         }
-        block.header.hybrid_signatures.sort_by_key(|sig| sig.validator);
+        block
+            .header
+            .hybrid_signatures
+            .sort_by_key(|sig| sig.validator);
         let mut samples: Vec<u64> = block
             .header
             .hybrid_signatures
@@ -523,7 +530,13 @@ mod tests {
 
     const CHAIN_ID: &str = "ciphervault-v5-sync-test";
 
-    fn setup(n: usize) -> (Vec<HybridConsensusSigner>, ValidatorSetV5, Vec<ChainSyncHubV5>) {
+    fn setup(
+        n: usize,
+    ) -> (
+        Vec<HybridConsensusSigner>,
+        ValidatorSetV5,
+        Vec<ChainSyncHubV5>,
+    ) {
         let signers: Vec<HybridConsensusSigner> = (1..=n)
             .map(|i| HybridConsensusSigner::from_seeds([i as u8; 32], [0x80 + i as u8; 32]))
             .collect();
@@ -537,7 +550,9 @@ mod tests {
         let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
         let genesis =
             SovereignLedgerV5::create_genesis(CHAIN_ID, set.clone(), &refs, 1_000, None).unwrap();
-        let hubs = (0..n).map(|_| ChainSyncHubV5::new(genesis.clone())).collect();
+        let hubs = (0..n)
+            .map(|_| ChainSyncHubV5::new(genesis.clone()))
+            .collect();
         (signers, set, hubs)
     }
 
@@ -569,8 +584,7 @@ mod tests {
                 observed_ms: 1_001,
                 endorsement: signer.sign_header_at(&block.header, 1_001).unwrap(),
             };
-            let envelope =
-                ChainSyncEnvelopeV5::seal(signer, ChainSyncMsgV5::Vote(vote)).unwrap();
+            let envelope = ChainSyncEnvelopeV5::seal(signer, ChainSyncMsgV5::Vote(vote)).unwrap();
             let raw = serde_json::to_vec(&envelope).unwrap();
             for hub in hubs.iter_mut() {
                 hub.ingest(&raw);
@@ -692,11 +706,9 @@ mod tests {
             .propose_block(&signers[0], vec![], 1_001, None)
             .unwrap();
         let outsider = HybridConsensusSigner::from_seeds([9u8; 32], [0x99; 32]);
-        let envelope = ChainSyncEnvelopeV5::seal(
-            &outsider,
-            ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }),
-        )
-        .unwrap();
+        let envelope =
+            ChainSyncEnvelopeV5::seal(&outsider, ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }))
+                .unwrap();
         assert!(matches!(
             hubs[0].ingest(&serde_json::to_vec(&envelope).unwrap()),
             IngestOutcome::Rejected(_)
@@ -738,11 +750,9 @@ mod tests {
         let fresh_ledger =
             SovereignLedgerV5::create_genesis(CHAIN_ID, set, &refs, 1_000, None).unwrap();
         let mut fresh = ChainSyncHubV5::new(fresh_ledger);
-        let cert = ChainSyncEnvelopeV5::seal(
-            &signers[0],
-            ChainSyncMsgV5::CertifiedBlock(committed),
-        )
-        .unwrap();
+        let cert =
+            ChainSyncEnvelopeV5::seal(&signers[0], ChainSyncMsgV5::CertifiedBlock(committed))
+                .unwrap();
         assert!(matches!(
             fresh.ingest(&serde_json::to_vec(&cert).unwrap()),
             IngestOutcome::Committed { .. }

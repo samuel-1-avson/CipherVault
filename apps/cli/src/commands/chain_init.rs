@@ -66,8 +66,13 @@ pub(crate) fn cmd_chain_init(
     } else {
         let signer = ConsensusSigner::load_or_create(&dir.join("device.key"))?;
         let set = ValidatorSet::new(vec![signer.public_key()])?;
-        let ledger =
-            SovereignLedger::create_genesis(chain_id, set, &[&signer], timestamp, Some(dir.clone()))?;
+        let ledger = SovereignLedger::create_genesis(
+            chain_id,
+            set,
+            &[&signer],
+            timestamp,
+            Some(dir.clone()),
+        )?;
         write_validators(&dir, "validators.json", &[hex::encode(signer.public_key())])?;
         println!("Initialized CipherChain v4 at {}", dir.display());
         println!("  Chain ID:      {chain_id}");
@@ -81,11 +86,8 @@ pub(crate) fn cmd_chain_init(
 }
 
 fn write_validators(dir: &std::path::Path, file: &str, keys: &[String]) -> Result<()> {
-    std::fs::write(
-        dir.join(file),
-        serde_json::to_string_pretty(&keys)?,
-    )
-    .with_context(|| format!("write {file}"))
+    std::fs::write(dir.join(file), serde_json::to_string_pretty(&keys)?)
+        .with_context(|| format!("write {file}"))
 }
 
 pub(crate) fn cmd_chain_key_export(suite: &str, out: Option<&str>) -> Result<()> {
@@ -154,7 +156,10 @@ pub(crate) fn cmd_chain_activate_pq(
     )?;
     println!("Activated CipherChain v5 at {}", v5_dir.display());
     println!("  Chain ID:      {chain_id}");
-    println!("  Parent:        {parent_height} {}", hex::encode(parent_hash));
+    println!(
+        "  Parent:        {parent_height} {}",
+        hex::encode(parent_hash)
+    );
     println!("  State root:    {}", hex::encode(parent_state_root));
     println!(
         "  Activation:    {} {}",
@@ -188,11 +193,11 @@ mod tests {
     fn init_v4_creates_a_loadable_chain() {
         let dir = temp("v4");
         cmd_chain_init("v4", Some(&dir.to_string_lossy()), "test-v4", Some(1_000)).unwrap();
-        let set = ValidatorSet::new(vec![
-            ConsensusSigner::load_or_create(&dir.join("device.key"))
-                .unwrap()
-                .public_key(),
-        ])
+        let set = ValidatorSet::new(vec![ConsensusSigner::load_or_create(
+            &dir.join("device.key"),
+        )
+        .unwrap()
+        .public_key()])
         .unwrap();
         let loaded = SovereignLedger::open("test-v4", set, &dir).unwrap();
         assert_eq!(loaded.height(), 0);
@@ -211,7 +216,13 @@ mod tests {
     fn activate_pq_links_to_the_v4_tip() {
         let v4 = temp("activate-v4");
         let v5 = temp("activate-v5");
-        cmd_chain_init("v4", Some(&v4.to_string_lossy()), "test-activation", Some(1_000)).unwrap();
+        cmd_chain_init(
+            "v4",
+            Some(&v4.to_string_lossy()),
+            "test-activation",
+            Some(1_000),
+        )
+        .unwrap();
         cmd_chain_activate_pq(
             &v4.to_string_lossy(),
             &v5.to_string_lossy(),
@@ -231,10 +242,7 @@ mod tests {
                 .header
                 .block_hash()
         });
-        assert_eq!(
-            loaded.latest_block().header.state_root,
-            loaded.state_root()
-        );
+        assert_eq!(loaded.latest_block().header.state_root, loaded.state_root());
         std::fs::remove_dir_all(v4).unwrap();
         std::fs::remove_dir_all(v5).unwrap();
     }

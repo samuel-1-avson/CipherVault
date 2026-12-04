@@ -217,9 +217,7 @@ fn unknown_snapshot_version_never_falls_back_to_ed25519() {
     let unsigned = snapshot.unsigned_bytes().unwrap();
     snapshot.signature =
         ciphervault_crypto::sign_with_domain(&device, b"snapshot_record", &unsigned).to_vec();
-    assert!(snapshot
-        .verify(device.verifying_key().as_bytes())
-        .is_err());
+    assert!(snapshot.verify(device.verifying_key().as_bytes()).is_err());
 }
 
 #[test]
@@ -300,7 +298,9 @@ fn expiry_commitment_and_receipt_bind_every_field() {
 
     let mut tampered_snapshot = commitment.clone();
     tampered_snapshot.snapshot_ids[0][0] ^= 1;
-    assert!(tampered_snapshot.verify(&root.to_verifying_bytes()).is_err());
+    assert!(tampered_snapshot
+        .verify(&root.to_verifying_bytes())
+        .is_err());
 
     let mut tampered_object = commitment.clone();
     tampered_object.object_cids[0][0] ^= 1;
@@ -396,9 +396,7 @@ fn expiry_commitment_and_receipt_bind_every_field() {
     // receipt with no explicit PQ suite tag.
     let mut legacy_signed = receipt.clone();
     legacy_signed.signature.clear();
-    assert!(legacy_signed
-        .sign(&generate_signing_key())
-        .is_err());
+    assert!(legacy_signed.sign(&generate_signing_key()).is_err());
     let mut untagged = receipt.clone();
     untagged.suite = None;
     untagged.signature.clear();

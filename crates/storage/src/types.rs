@@ -228,7 +228,10 @@ impl LeaseReceipt {
         ed25519_pk_hex: &str,
         hybrid_pk_hex: &str,
     ) -> Result<(), crate::error::StorageError> {
-        let key = if self.signature_hex.starts_with(signature_blob::HYBRID_PREFIX) {
+        let key = if self
+            .signature_hex
+            .starts_with(signature_blob::HYBRID_PREFIX)
+        {
             hybrid_pk_hex
         } else {
             ed25519_pk_hex
@@ -356,7 +359,10 @@ impl ProofOfStorageReceipt {
         hybrid_pk_hex: &str,
         expected_proof: &[u8; 32],
     ) -> Result<(), crate::error::StorageError> {
-        let key = if self.signature_hex.starts_with(signature_blob::HYBRID_PREFIX) {
+        let key = if self
+            .signature_hex
+            .starts_with(signature_blob::HYBRID_PREFIX)
+        {
             hybrid_pk_hex
         } else {
             ed25519_pk_hex

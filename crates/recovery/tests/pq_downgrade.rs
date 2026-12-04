@@ -132,7 +132,12 @@ fn pq_fixture_verifies_end_to_end() {
         &fixture.records,
         &fixture.snapshot,
         &cert,
-        &fixture.envelope.recipient_fingerprint.clone().try_into().unwrap(),
+        &fixture
+            .envelope
+            .recipient_fingerprint
+            .clone()
+            .try_into()
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(envelope, fixture.envelope);
@@ -187,7 +192,12 @@ fn pq_vault_rejects_v1_head_snapshot_and_envelope_signed_by_ed25519_half() {
         &records,
         &v1_snapshot,
         &cert,
-        &fixture.envelope.recipient_fingerprint.clone().try_into().unwrap(),
+        &fixture
+            .envelope
+            .recipient_fingerprint
+            .clone()
+            .try_into()
+            .unwrap(),
     )
     .is_err());
 
@@ -259,11 +269,6 @@ fn legacy_vault_still_accepts_v1_and_v2_heads() {
             to_canonical_cbor(&cert).unwrap(),
             to_canonical_cbor(&head).unwrap(),
         ];
-        assert!(select_head(
-            &records,
-            &vault_id,
-            &genesis.recovery_signing_pk,
-        )
-        .is_ok());
+        assert!(select_head(&records, &vault_id, &genesis.recovery_signing_pk,).is_ok());
     }
 }

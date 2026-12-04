@@ -37,7 +37,9 @@ fn v5_proposal_and_vote_envelopes_round_trip() {
         None,
     )
     .unwrap();
-    let block = ledger.propose_block(&signers[0], vec![], 1_001, None).unwrap();
+    let block = ledger
+        .propose_block(&signers[0], vec![], 1_001, None)
+        .unwrap();
 
     let proposal = ChainSyncEnvelopeV5::seal(
         &signers[0],
@@ -50,9 +52,7 @@ fn v5_proposal_and_vote_envelopes_round_trip() {
     assert!(matches!(opened, ChainSyncMsgV5::Proposal(_)));
     assert_eq!(proposal.validator, signers[0].validator_id());
 
-    let endorsement = signers[1]
-        .sign_header_at(&block.header, 1_001)
-        .unwrap();
+    let endorsement = signers[1].sign_header_at(&block.header, 1_001).unwrap();
     let vote = ChainSyncEnvelopeV5::seal(
         &signers[1],
         ChainSyncMsgV5::Vote(VoteMsgV5 {
@@ -85,12 +85,12 @@ fn v5_envelopes_reject_non_members_and_tampering() {
         None,
     )
     .unwrap();
-    let block = ledger.propose_block(&signers[0], vec![], 1_001, None).unwrap();
-    let mut envelope = ChainSyncEnvelopeV5::seal(
-        &outsider,
-        ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }),
-    )
-    .unwrap();
+    let block = ledger
+        .propose_block(&signers[0], vec![], 1_001, None)
+        .unwrap();
+    let mut envelope =
+        ChainSyncEnvelopeV5::seal(&outsider, ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }))
+            .unwrap();
     assert!(matches!(
         envelope.open(&set),
         Err(ChainError::UnauthorizedValidator(_))

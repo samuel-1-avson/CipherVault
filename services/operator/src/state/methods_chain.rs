@@ -61,8 +61,10 @@ impl OperatorState {
         fs::create_dir_all(data_dir.join("recovery")).expect("operator data dir must be creatable");
         fs::create_dir_all(data_dir.join("leases")).expect("operator data dir must be creatable");
         let ml_dsa_seed = load_or_create_operator_ml_dsa_seed(&data_dir);
-        let hybrid_signing_key =
-            ciphervault_crypto::pq::HybridSigningKey::from_seeds(signing_key.to_bytes(), ml_dsa_seed);
+        let hybrid_signing_key = ciphervault_crypto::pq::HybridSigningKey::from_seeds(
+            signing_key.to_bytes(),
+            ml_dsa_seed,
+        );
 
         let mut state = Self {
             operator_id,

@@ -331,9 +331,14 @@ mod v5_tests {
         let signer = HybridConsensusSigner::from_seeds([4u8; 32], [0x44; 32]);
         let tx_signer = ConsensusSigner::generate();
         let set = ValidatorSetV5::new(vec![signer.validator_key()]).unwrap();
-        let mut ledger =
-            SovereignLedgerV5::create_genesis("ciphervault-sovereign-1", set, &[&signer], 1_000, Some(dir.clone()))
-                .unwrap();
+        let mut ledger = SovereignLedgerV5::create_genesis(
+            "ciphervault-sovereign-1",
+            set,
+            &[&signer],
+            1_000,
+            Some(dir.clone()),
+        )
+        .unwrap();
         let salt = [0x11; 32];
         let head = [0x22; 32];
         let commitment = CommitmentTx::calculate_commitment(&salt, &head);
@@ -348,15 +353,17 @@ mod v5_tests {
             nonce: 1,
             timestamp_ms: 1_001,
         };
-        tx_signer
-            .sign_tx_v5(&mut tx, "ciphervault-sovereign-1");
-        let block = ledger.propose_block(&signer, vec![tx], 1_001, None).unwrap();
+        tx_signer.sign_tx_v5(&mut tx, "ciphervault-sovereign-1");
+        let block = ledger
+            .propose_block(&signer, vec![tx], 1_001, None)
+            .unwrap();
         ledger.commit_block(block).unwrap();
 
         let by_height = read_chain_explorer_v5_at(&dir, Some("1")).unwrap();
         assert_eq!(by_height.state, "ready");
         assert_eq!(by_height.detail.as_ref().unwrap().block.height, 1);
-        let by_commitment = read_chain_explorer_v5_at(&dir, Some(&hex::encode(commitment))).unwrap();
+        let by_commitment =
+            read_chain_explorer_v5_at(&dir, Some(&hex::encode(commitment))).unwrap();
         assert!(by_commitment.detail.as_ref().unwrap().inclusion.is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }

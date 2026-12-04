@@ -282,8 +282,7 @@ fn open_checkpoint_inner(
         }
     }
 
-    let mut verifiers: Vec<&dyn NoteVerifier> =
-        Vec::with_capacity(2 + witnesses.len());
+    let mut verifiers: Vec<&dyn NoteVerifier> = Vec::with_capacity(2 + witnesses.len());
     verifiers.push(log_key);
     if let Some(pq_log_key) = pq_log_key {
         verifiers.push(pq_log_key);

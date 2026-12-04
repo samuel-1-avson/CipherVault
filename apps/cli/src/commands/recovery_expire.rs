@@ -196,7 +196,10 @@ pub(crate) async fn cmd_recovery_expire(
         match client.expire_recovery(&locator, body.clone()).await {
             Ok(bytes) => match from_canonical_cbor::<ExpiryReceipt>(&bytes) {
                 Ok(receipt) => {
-                    let info = client.get_info().await.context("reading operator identity")?;
+                    let info = client
+                        .get_info()
+                        .await
+                        .context("reading operator identity")?;
                     match suite {
                         Suite::Legacy => receipt
                             .verify(&pin)

@@ -133,7 +133,8 @@ fn verify_record_signature(
             let sig: [u8; 64] = signature.try_into().map_err(|_| {
                 FormatError::MalformedRecord("v1 signature must be 64 bytes".into())
             })?;
-            verify_with_domain(&authority, context, unsigned, &sig).map_err(FormatError::CryptoError)
+            verify_with_domain(&authority, context, unsigned, &sig)
+                .map_err(FormatError::CryptoError)
         }
     }
 }
@@ -509,9 +510,8 @@ impl ExpiryReceipt {
         let signature = <[u8; 64]>::try_from(self.signature.as_slice()).map_err(|_| {
             FormatError::MalformedRecord("Invalid expiry receipt signature length".into())
         })?;
-        verify_with_domain(operator_pk, Self::CONTEXT, &unsigned, &signature).map_err(|_| {
-            FormatError::MalformedRecord("Invalid expiry receipt signature".into())
-        })
+        verify_with_domain(operator_pk, Self::CONTEXT, &unsigned, &signature)
+            .map_err(|_| FormatError::MalformedRecord("Invalid expiry receipt signature".into()))
     }
 
     /// Verifies a CV-PQ-1 receipt against the operator's advertised CVSP key.
@@ -539,11 +539,16 @@ impl ExpiryReceipt {
         commitment.validate_body()?;
         self.expected_suite()?;
 
-        fn cid_set(items: &[Vec<u8>], label: &str) -> Result<std::collections::HashSet<[u8; 32]>, FormatError> {
+        fn cid_set(
+            items: &[Vec<u8>],
+            label: &str,
+        ) -> Result<std::collections::HashSet<[u8; 32]>, FormatError> {
             let mut set = std::collections::HashSet::new();
             for cid in items {
                 let cid: [u8; 32] = cid.as_slice().try_into().map_err(|_| {
-                    FormatError::MalformedRecord(format!("expiry receipt has a malformed {label} CID"))
+                    FormatError::MalformedRecord(format!(
+                        "expiry receipt has a malformed {label} CID"
+                    ))
                 })?;
                 if !set.insert(cid) {
                     return Err(FormatError::MalformedRecord(format!(

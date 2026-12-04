@@ -40,9 +40,7 @@ use ciphervault_translog::checkpoint::Checkpoint;
 use ciphervault_translog::compact::CompactRange;
 use ciphervault_translog::entry::{LogEntry, ENTRY_V1_LEN};
 use ciphervault_translog::hash::{root_from_leaf_hashes, Hash};
-use ciphervault_translog::mldsa65::{
-    MlDsa65NoteSigner, MlDsa65NoteVerifier, MLDSA65_SEED_LEN,
-};
+use ciphervault_translog::mldsa65::{MlDsa65NoteSigner, MlDsa65NoteVerifier, MLDSA65_SEED_LEN};
 use ciphervault_translog::note::Ed25519NoteSigner;
 use ciphervault_translog::proof::{consistency_proof, inclusion_proof, ProofError};
 use ciphervault_translog::tiles::{Tile, TileKind, TILE_WIDTH};
@@ -944,7 +942,8 @@ mod tests {
         let store = LogStore::open(&root, &test_config(0), "op-test").unwrap();
         assert_eq!(store.info().verifier_key, key_before, "key persists");
         assert_eq!(
-            store.info().pq_verifier_key, pq_key_before,
+            store.info().pq_verifier_key,
+            pq_key_before,
             "PQ key persists"
         );
         assert_eq!(store.info().tree_size, 5);
@@ -1049,7 +1048,9 @@ mod tests {
 
         // Removing the PQ line makes hybrid verification fail closed.
         let mut only_ed = Note::new(parsed.text()).unwrap();
-        only_ed.add_signature(parsed.signatures()[0].clone()).unwrap();
+        only_ed
+            .add_signature(parsed.signatures()[0].clone())
+            .unwrap();
         assert!(matches!(
             open_checkpoint_hybrid(
                 only_ed.encode().unwrap().as_bytes(),

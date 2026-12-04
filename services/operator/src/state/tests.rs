@@ -1745,9 +1745,7 @@ fn compact_recovery_log_drops_superseded_records_and_keeps_appends_working() {
 #[test]
 fn expiry_removes_envelopes_and_objects_and_returns_a_verifiable_receipt() {
     use ciphervault_crypto::RecoverySecret;
-    use ciphervault_format::{
-        compute_digest, to_canonical_cbor, EpochEnvelope, ExpiryCommitment,
-    };
+    use ciphervault_format::{compute_digest, to_canonical_cbor, EpochEnvelope, ExpiryCommitment};
 
     let root = std::env::temp_dir().join(format!("cv-pq-expire-{}", rand::random::<u128>()));
     let op_key = ciphervault_crypto::generate_signing_key();
@@ -1980,17 +1978,15 @@ fn operator_advertises_signed_hybrid_key_and_issues_hybrid_vouchers() {
 
     // A correctly signed advertisement whose CVSP Ed25519 half does not match
     // the operator identity key is still rejected.
-    let other_hybrid =
-        ciphervault_crypto::pq::HybridSigningKey::from_seeds([0x91; 32], [0x92; 32]);
+    let other_hybrid = ciphervault_crypto::pq::HybridSigningKey::from_seeds([0x91; 32], [0x92; 32]);
     let mut mismatched = info.clone();
     mismatched.operator_hybrid_signing_pk_hex = hex::encode(other_hybrid.to_verifying_bytes());
-    mismatched.operator_hybrid_key_signature_hex = hex::encode(
-        ciphervault_crypto::signatures::sign_with_domain(
+    mismatched.operator_hybrid_key_signature_hex =
+        hex::encode(ciphervault_crypto::signatures::sign_with_domain(
             &state.signing_key,
             b"operator_hybrid_key",
             &mismatched.hybrid_key_signing_bytes(),
-        ),
-    );
+        ));
     assert!(!mismatched.verify_hybrid_key_signature());
 
     let holder = hex::encode([0x11u8; 32]);
@@ -2019,8 +2015,7 @@ fn operator_advertises_signed_hybrid_key_and_issues_hybrid_vouchers() {
 
     // A voucher from neither issuer is rejected.
     let foreign_key = ciphervault_crypto::generate_signing_key();
-    let foreign =
-        WriteVoucher::issue(&foreign_key, hex::encode([0x12u8; 32]), 1_000, 60).unwrap();
+    let foreign = WriteVoucher::issue(&foreign_key, hex::encode([0x12u8; 32]), 1_000, 60).unwrap();
     assert!(state.authorize_write(Some(&foreign), 100).is_err());
 
     // The independent ML-DSA seed survives restart, so the CVSP identity is stable.
@@ -2052,9 +2047,7 @@ fn v5_operator_slot_loads_and_accepts_a_cvsp_proposal() {
         Some(chain_dir),
     )
     .unwrap();
-    let block = ledger
-        .propose_block(&signer, vec![], 1_001, None)
-        .unwrap();
+    let block = ledger.propose_block(&signer, vec![], 1_001, None).unwrap();
 
     let key = ciphervault_crypto::generate_signing_key();
     let state = legacy_state("test".into(), root.clone(), key);
@@ -2062,11 +2055,9 @@ fn v5_operator_slot_loads_and_accepts_a_cvsp_proposal() {
     assert_eq!(state.chain_hub_height_v5(), Some(0));
     assert!(state.chain_hub_complete_v5());
 
-    let envelope = ChainSyncEnvelopeV5::seal(
-        &signer,
-        ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }),
-    )
-    .unwrap();
+    let envelope =
+        ChainSyncEnvelopeV5::seal(&signer, ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }))
+            .unwrap();
     let admission = state.admit_chain_envelope_v5(&envelope);
     let (sender, msg) = match admission {
         ChainAdmissionV5::Admitted { sender, msg } => (sender, msg),

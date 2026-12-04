@@ -357,9 +357,9 @@ impl ValidatorSetV5 {
                     sig.validator,
                 )));
             }
-            let key = self.key_for_id(&sig.validator).ok_or_else(|| {
-                ChainError::UnauthorizedValidator(hex::encode(sig.validator))
-            })?;
+            let key = self
+                .key_for_id(&sig.validator)
+                .ok_or_else(|| ChainError::UnauthorizedValidator(hex::encode(sig.validator)))?;
             let verifying_key = HybridVerificationKey::from_bytes(&key.key).map_err(|e| {
                 ChainError::InvalidSignature(format!("invalid CVSP validator key: {e}"))
             })?;
