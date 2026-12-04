@@ -182,18 +182,39 @@ pub(crate) async fn cmd_recovery_expire(
 
     let mut failures = Vec::new();
     let mut receipts = Vec::new();
+    let operator_pins = crate::util::configured_operator_pins()
+        .context("loading independently pinned operator identities")?;
     for endpoint in &endpoints {
+        let endpoint_key = endpoint.trim_end_matches('/');
+        let pin = *operator_pins.get(endpoint_key).with_context(|| {
+            format!(
+                "No independently pinned signing key for {endpoint}; configure operator_pins.json"
+            )
+        })?;
         let client = OperatorClient::new(endpoint.clone());
+        client.pin_signing_key(pin);
         match client.expire_recovery(&locator, body.clone()).await {
             Ok(bytes) => match from_canonical_cbor::<ExpiryReceipt>(&bytes) {
                 Ok(receipt) => {
                     let info = client.get_info().await.context("reading operator identity")?;
-                    let pk_bytes = hex::decode(&info.operator_signing_pk_hex)
-                        .context("decoding operator signing key")?;
-                    let pk: [u8; 32] = pk_bytes
-                        .try_into()
-                        .map_err(|_| anyhow::anyhow!("operator signing key is not 32 bytes"))?;
-                    receipt.verify(&pk).context("verifying operator receipt")?;
+                    match suite {
+                        Suite::Legacy => receipt
+                            .verify(&pin)
+                            .context("verifying legacy operator receipt")?,
+                        Suite::Pq1 => {
+                            if info.operator_hybrid_signing_pk_hex.is_empty() {
+                                bail!("PQ operator did not advertise a hybrid signing key");
+                            }
+                            let hybrid_pk = hex::decode(&info.operator_hybrid_signing_pk_hex)
+                                .context("decoding operator hybrid signing key")?;
+                            receipt
+                                .verify_hybrid(&hybrid_pk)
+                                .context("verifying hybrid operator receipt")?;
+                        }
+                    }
+                    receipt
+                        .verify_coverage(&commitment)
+                        .context("verifying operator receipt coverage")?;
                     if receipt.locator != locator.to_vec() {
                         bail!("operator receipt is bound to a different locator");
                     }
