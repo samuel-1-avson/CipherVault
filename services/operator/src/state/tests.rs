@@ -29,6 +29,53 @@ fn lease_persistence_renewal_and_signed_fields() {
 }
 
 #[test]
+fn legacy_lease_is_still_listable_and_renewable_after_cutover() {
+    let root = std::env::temp_dir().join(format!("cv-lease-legacy-{}", rand::random::<u128>()));
+    let key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), key.clone());
+    let vault = "a".repeat(64);
+    let lease_id = "b".repeat(32);
+    let mut receipt = LeaseReceipt {
+        lease_id: lease_id.clone(),
+        operator_id: state.operator_id.clone(),
+        closure_digest_hex: "c".repeat(64),
+        term_days: 30,
+        bytes: 1024,
+        issued_at_utc: 1,
+        expires_at_utc: 2,
+        signature_hex: String::new(),
+    };
+    let signed = ciphervault_crypto::signatures::sign_with_domain(
+        &key,
+        b"operator_lease",
+        &receipt.signing_bytes(),
+    );
+    receipt.signature_hex = hex::encode(signed);
+
+    fs::create_dir_all(root.join("leases")).unwrap();
+    fs::write(
+        root.join("leases").join(format!("{lease_id}.json")),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    state.record_lease_owner(&lease_id, &vault).unwrap();
+
+    let listed = state.list_leases_for_vault(&vault);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].lease_id, lease_id);
+
+    // The public renewal path has no caller-vault argument; ownership was
+    // checked above, so remove the sidecar before exercising renewal.
+    fs::remove_file(root.join("leases").join(format!("{lease_id}.owner"))).unwrap();
+    let renewed = state.renew_lease(&lease_id, 30, 1024).unwrap();
+    assert!(renewed.signature_hex.starts_with("cvpq1:"));
+    assert_eq!(renewed.lease_id, lease_id);
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn lease_listing_is_vault_scoped_and_skips_legacy() {
     let root = std::env::temp_dir().join(format!("cv-leaselist-{}", rand::random::<u128>()));
     let key = ciphervault_crypto::generate_signing_key();

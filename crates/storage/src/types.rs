@@ -219,6 +219,23 @@ impl LeaseReceipt {
         )
     }
 
+    /// Validates a receipt against the operator's legacy Ed25519 identity and
+    /// its advertised CVSP key. The signature tag chooses the key; a hybrid
+    /// signature without a hybrid key, or a legacy signature without an
+    /// Ed25519 key, fails closed.
+    pub fn verify_with_operator_keys(
+        &self,
+        ed25519_pk_hex: &str,
+        hybrid_pk_hex: &str,
+    ) -> Result<(), crate::error::StorageError> {
+        let key = if self.signature_hex.starts_with(signature_blob::HYBRID_PREFIX) {
+            hybrid_pk_hex
+        } else {
+            ed25519_pk_hex
+        };
+        self.verify_with_key_hex(key)
+    }
+
     /// Re-signs this receipt with a CVSP Ed25519+ML-DSA-65 operator key.
     pub fn sign_hybrid(
         &mut self,
@@ -328,6 +345,23 @@ impl ProofOfStorageReceipt {
             b"operator_pos",
             &self.signing_bytes(),
         )
+    }
+
+    /// Validates a PoS receipt against the operator's legacy Ed25519 identity
+    /// and its advertised CVSP key. The signature tag chooses the key; no
+    /// cross-suite fallback is attempted.
+    pub fn verify_with_operator_keys(
+        &self,
+        ed25519_pk_hex: &str,
+        hybrid_pk_hex: &str,
+        expected_proof: &[u8; 32],
+    ) -> Result<(), crate::error::StorageError> {
+        let key = if self.signature_hex.starts_with(signature_blob::HYBRID_PREFIX) {
+            hybrid_pk_hex
+        } else {
+            ed25519_pk_hex
+        };
+        self.verify_with_key_hex(key, expected_proof)
     }
 
     /// Re-signs this receipt with a CVSP Ed25519+ML-DSA-65 operator key.
@@ -580,6 +614,30 @@ mod tests {
             .verify_with_key_hex(&hex::encode(ed.verifying_key().to_bytes()))
             .is_err());
 
+        let ed_hex = hex::encode(ed.verifying_key().to_bytes());
+        assert!(lease.verify_with_operator_keys(&ed_hex, &pk_hex).is_ok());
+        assert!(lease.verify_with_key_hex(&pk_hex).is_ok());
+        assert!(lease.verify_with_operator_keys(&ed_hex, "").is_err());
+
+        let mut legacy_lease = LeaseReceipt {
+            lease_id: "lease-legacy".into(),
+            operator_id: "op-alpha".into(),
+            closure_digest_hex: "bb".repeat(32),
+            term_days: 30,
+            bytes: 2048,
+            issued_at_utc: 3,
+            expires_at_utc: 4,
+            signature_hex: String::new(),
+        };
+        let legacy_msg = legacy_lease.signing_bytes();
+        let legacy_sig =
+            ciphervault_crypto::signatures::sign_with_domain(&ed, b"operator_lease", &legacy_msg);
+        legacy_lease.signature_hex = hex::encode(legacy_sig);
+        assert!(legacy_lease
+            .verify_with_operator_keys(&ed_hex, &pk_hex)
+            .is_ok());
+        assert!(legacy_lease.verify_with_operator_keys("", &pk_hex).is_err());
+
         let cid = [0x42u8; 32];
         let nonce = [0x77u8; 32];
         let data = b"pos";
@@ -594,6 +652,12 @@ mod tests {
         };
         receipt.sign_hybrid(&key).unwrap();
         assert!(receipt.verify_with_key_hex(&pk_hex, &proof).is_ok());
+        assert!(receipt
+            .verify_with_operator_keys(&ed_hex, &pk_hex, &proof)
+            .is_ok());
+        assert!(receipt
+            .verify_with_operator_keys(&ed_hex, "", &proof)
+            .is_err());
         let mut tampered = receipt.clone();
         tampered.size_bytes += 1;
         assert!(tampered.verify_with_key_hex(&pk_hex, &proof).is_err());
