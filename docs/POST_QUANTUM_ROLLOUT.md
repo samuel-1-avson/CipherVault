@@ -50,7 +50,17 @@ v1-v4 blocks until the explicit activation boundary.
 - The vote lock `chain_vote_lock_v5.json` sits beside the seed, outside
   `chain/`. It is written and synced before every endorsement and refuses a
   second block at a height already voted on. An unreadable lock stops voting
-  until an operator repairs it.
+  until an operator repairs it; the next copy of the pending proposal then
+  gets the vote.
+- The vote lock and the seed each have a `.lock` file beside them. Leave
+  them in place; they are empty and only carry an exclusive lock, which
+  stops two processes on one data directory from voting twice or creating
+  two keys.
+- An existing seed is restricted to its owner at every start. On Unix a
+  seed that others could read is reset to `0600` with a warning: rotate
+  that validator key if anyone else had access.
+- The hub refuses a proposal that carries any signature other than its
+  proposer's.
 - `chain activate-pq` is the local single-validator activation path. It links
   the activation block to the v4 parent and reuses the v4 state root.
 - Multi-party v5 activation still requires the signature ceremony; do not
@@ -112,9 +122,11 @@ hash and reuse its state root; otherwise abort and restore the v4 backup.
 - Keep validator CVSP keys and the v5 genesis validator-set file with the
   chain backup. Losing either makes the v5 history unverifiable.
 - Back up an operator's `validator_v5.seed` with its identity keys. Never
-  start two operators from one seed. Never restore an older
-  `chain_vote_lock_v5.json` over a newer one. Either mistake lets the key
-  sign two blocks at one height.
+  start two operators from one seed on different data directories, or on
+  a data directory shared over a network file system (the advisory lock
+  does not cross hosts). Never restore an older `chain_vote_lock_v5.json`
+  over a newer one. Each of these lets the key sign two blocks at one
+  height.
 - Test the restore path on a copy before declaring the backup valid.
 
 ## WebAuthn and libp2p Noise risks

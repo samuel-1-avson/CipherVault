@@ -549,10 +549,10 @@ impl OperatorState {
             return None;
         }
         let header = hub.proposal(height, &block_hash)?.header.clone();
-        let endorsed = header
-            .hybrid_signatures
-            .iter()
-            .any(|sig| sig.validator == id)
+        // A pending proposal carries only its proposer's verified signature
+        // (the hub refuses any other entry), so the proposer has endorsed;
+        // anyone else has endorsed once its own vote is collected.
+        let endorsed = header.proposer == id
             || hub
                 .collector()
                 .votes_for(height, &block_hash)
@@ -565,17 +565,28 @@ impl OperatorState {
             return None;
         }
         let observed_ms = Utc::now().timestamp_millis().max(0) as u64;
-        let endorsement = self
-            .chain_signer_v5
-            .sign_header_at(&header, observed_ms)
-            .ok()?;
+        // The lock is written. If signing fails, a repeated copy of the
+        // proposal retries the vote (`ingest_and_vote_chain_msg_v5`).
+        let endorsement = match self.chain_signer_v5.sign_header_at(&header, observed_ms) {
+            Ok(endorsement) => endorsement,
+            Err(e) => {
+                eprintln!("chain v5: no vote at height {height}: signing failed: {e}");
+                return None;
+            }
+        };
         let msg = ChainSyncMsgV5::Vote(VoteMsgV5 {
             chain_id: header.chain_id.clone(),
             header,
             observed_ms,
             endorsement,
         });
-        let envelope = ChainSyncEnvelopeV5::seal(&self.chain_signer_v5, msg.clone()).ok()?;
+        let envelope = match ChainSyncEnvelopeV5::seal(&self.chain_signer_v5, msg.clone()) {
+            Ok(envelope) => envelope,
+            Err(e) => {
+                eprintln!("chain v5: no vote at height {height}: sealing failed: {e}");
+                return None;
+            }
+        };
         if matches!(hub.ingest_msg(id, &msg), IngestOutcome::Committed { .. }) {
             let set = hub.ledger().validator_set().clone();
             slot.validators = Some(set);
@@ -583,36 +594,92 @@ impl OperatorState {
         Some(envelope)
     }
 
+    /// Applies an admitted v5 message, and votes when it is a proposal that
+    /// is now pending: a new one, or a repeated copy of one this operator
+    /// has not endorsed yet. The repeat retries a vote that failed before,
+    /// for example on an unreadable lock; `chain_vote_v5` still sends at
+    /// most one vote per height. Gossip and the HTTP publish route use it.
+    pub fn ingest_and_vote_chain_msg_v5(
+        &self,
+        sender: [u8; 32],
+        msg: ciphervault_chain::ChainSyncMsgV5,
+    ) -> (
+        ciphervault_chain::sync::IngestOutcome,
+        Option<ciphervault_chain::ChainSyncEnvelopeV5>,
+    ) {
+        use ciphervault_chain::sync::IngestOutcome;
+        use ciphervault_chain::ChainSyncMsgV5;
+        let proposal = match &msg {
+            ChainSyncMsgV5::Proposal(proposal) => Some((
+                proposal.block.header.height,
+                proposal.block.header.block_hash(),
+            )),
+            _ => None,
+        };
+        let outcome = self.ingest_chain_msg_v5(sender, msg);
+        let vote = match (&outcome, proposal) {
+            (
+                IngestOutcome::ProposalAccepted { .. } | IngestOutcome::Duplicate,
+                Some((height, hash)),
+            ) => self.chain_vote_v5(height, hash),
+            _ => None,
+        };
+        (outcome, vote)
+    }
+
     /// Records the v5 vote lock before an endorsement is signed. Allowed:
     /// no lock yet, a lock at a lower height, or the same height and block
-    /// hash. Anything else, and a lock that cannot be read, refuses.
+    /// hash. Anything else, and a lock that cannot be read, refuses. The
+    /// read, check and write hold the lock file's exclusive lock, so two
+    /// operator processes on one data directory cannot both pass.
     fn lock_vote_v5(&self, height: u64, block_hash: &[u8; 32]) -> Result<(), String> {
         let path = self.data_dir.join(V5_VOTE_LOCK_FILE);
         let block_hash = hex::encode(block_hash);
-        match fs::read(&path) {
-            Ok(raw) => {
-                let lock: VoteLockV5 = serde_json::from_slice(&raw)
-                    .map_err(|e| format!("unreadable v5 vote lock: {e}"))?;
-                if lock.height > height {
-                    return Err(format!("already voted at height {}", lock.height));
+        with_lock_file(&path, || {
+            match fs::read(&path) {
+                Ok(raw) => {
+                    let lock: VoteLockV5 = serde_json::from_slice(&raw)
+                        .map_err(|e| format!("unreadable v5 vote lock: {e}"))?;
+                    if lock.height > height {
+                        return Err(format!("already voted at height {}", lock.height));
+                    }
+                    if lock.height == height {
+                        return if lock.block_hash == block_hash {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "already voted for another block at height {height}"
+                            ))
+                        };
+                    }
                 }
-                if lock.height == height {
-                    return if lock.block_hash == block_hash {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "already voted for another block at height {height}"
-                        ))
-                    };
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("unreadable v5 vote lock: {e}")),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("unreadable v5 vote lock: {e}")),
-        }
-        let bytes =
-            serde_json::to_vec(&VoteLockV5 { height, block_hash }).map_err(|e| e.to_string())?;
-        crate::log_store::write_atomic(&path, &bytes).map_err(|e| e.to_string())
+            let bytes = serde_json::to_vec(&VoteLockV5 { height, block_hash })
+                .map_err(|e| e.to_string())?;
+            crate::log_store::write_atomic(&path, &bytes).map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("v5 vote lock file unavailable: {e}"))?
     }
+}
+
+/// Runs `f` while holding an exclusive advisory lock on `<path>.lock`, and
+/// waits for any other holder. Operator processes that share a data
+/// directory, and threads within one, then serialize a read-check-write of
+/// `path`. The lock is released when the file closes, also on a panic.
+fn with_lock_file<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> std::io::Result<T> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(std::path::PathBuf::from(name))?;
+    file.lock()?;
+    let out = f();
+    drop(file);
+    Ok(out)
 }
 
 /// The operator's v5 consensus seed (ADR-018): the Ed25519 seed, then the
@@ -663,15 +730,61 @@ fn load_or_create_chain_signer_v5(
 }
 
 /// Loads a secret seed of exactly `len` bytes, or creates one from fresh
-/// randomness with owner-only permissions (temp file, fsync, rename). A file
-/// of the wrong length stops the operator rather than replacing a key.
+/// randomness with owner-only permissions (temp file, fsync, rename, then a
+/// directory sync). A file of the wrong length stops the operator rather
+/// than replacing a key. The check and the creation hold the seed's lock
+/// file, so processes starting together on an empty data directory end up
+/// with one key: later ones wait and load it.
 fn load_or_create_secret_seed(path: &std::path::Path, len: usize, what: &str) -> Vec<u8> {
-    if path.is_file() {
-        let bytes = fs::read(path).unwrap_or_else(|e| panic!("{what} must be readable: {e}"));
-        assert_eq!(bytes.len(), len, "{what} must be exactly {len} bytes");
-        return bytes;
-    }
+    with_lock_file(path, || {
+        if path.is_file() {
+            restrict_existing_secret(path, what);
+            let bytes = fs::read(path).unwrap_or_else(|e| panic!("{what} must be readable: {e}"));
+            assert_eq!(bytes.len(), len, "{what} must be exactly {len} bytes");
+            return bytes;
+        }
+        create_secret_seed(path, len, what)
+    })
+    .unwrap_or_else(|e| panic!("{what} lock file must be usable: {e}"))
+}
 
+/// Restricts an existing seed to its owner. On Unix a seed that group or
+/// others could read is set to `0600` with a warning, because the key may
+/// already have been copied; the operator stops if that fails. On Windows
+/// the protected owner-only DACL is re-applied, best effort with a warning
+/// like the operator identity key, since some filesystems have no ACLs.
+fn restrict_existing_secret(path: &std::path::Path, what: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path)
+            .unwrap_or_else(|e| panic!("{what} must be readable: {e}"))
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "WARNING: {what} at {} was readable by other users (mode {:o}); \
+                 restricting it to 0600. If anyone else had access, rotate this key.",
+                path.display(),
+                mode & 0o777
+            );
+            ciphervault_file_lock::lock_secret_file(path)
+                .unwrap_or_else(|e| panic!("{what} must be restricted to its owner: {e}"));
+        }
+    }
+    #[cfg(windows)]
+    if let Err(e) = ciphervault_file_lock::lock_secret_file(path) {
+        eprintln!(
+            "WARNING: could not restrict {what} at {} to the current user ({e}); \
+             anyone with disk access may read it.",
+            path.display()
+        );
+    }
+}
+
+/// Writes a new random seed of `len` bytes to `path`. The caller holds the
+/// seed's lock file and has checked that no seed exists.
+fn create_secret_seed(path: &std::path::Path, len: usize, what: &str) -> Vec<u8> {
     let mut seed = Vec::with_capacity(len);
     while seed.len() < len {
         seed.extend_from_slice(&rand::random::<[u8; 32]>());
@@ -699,6 +812,104 @@ fn load_or_create_secret_seed(path: &std::path::Path, len: usize, what: &str) ->
     #[cfg(windows)]
     ciphervault_file_lock::lock_secret_file(&tmp)
         .unwrap_or_else(|e| panic!("{what} ACL must be owner-only: {e:?}"));
-    fs::rename(&tmp, path).unwrap_or_else(|e| panic!("{what} must be persisted: {e}"));
+    // Write-through on Windows; on Unix the directory entry is synced next.
+    ciphervault_file_lock::atomic_replace(&tmp, path)
+        .unwrap_or_else(|e| panic!("{what} must be persisted: {e}"));
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    ciphervault_file_lock::sync_directory(dir)
+        .unwrap_or_else(|e| panic!("{what} directory must be synced: {e}"));
     seed
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cv-seed-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Operator processes starting together on an empty data directory end
+    /// up with one key: the one on disk.
+    #[test]
+    fn concurrent_first_starts_agree_on_one_seed() {
+        let dir = scratch("race");
+        let path = dir.join("race.seed");
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let starts: Vec<_> = (0..8)
+            .map(|_| {
+                let (path, start) = (path.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    load_or_create_secret_seed(&path, 64, "race seed")
+                })
+            })
+            .collect();
+        let seeds: Vec<Vec<u8>> = starts.into_iter().map(|t| t.join().unwrap()).collect();
+        let on_disk = fs::read(&path).unwrap();
+        assert!(seeds.iter().all(|seed| *seed == on_disk));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An existing seed that other users could read is restricted to its
+    /// owner when it is loaded.
+    #[cfg(unix)]
+    #[test]
+    fn an_exposed_seed_is_restricted_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("unix-mode");
+        let path = dir.join("exposed.seed");
+        fs::write(&path, [7u8; 32]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            load_or_create_secret_seed(&path, 32, "exposed seed"),
+            [7u8; 32]
+        );
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// On Windows an existing seed that others can read gets the protected
+    /// owner-only DACL on load: one access entry, the current user's.
+    #[cfg(windows)]
+    #[test]
+    fn an_exposed_seed_gets_the_owner_only_acl_on_load() {
+        fn entries(path: &std::path::Path) -> usize {
+            let query = std::process::Command::new("icacls")
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(query.status.success());
+            String::from_utf8_lossy(&query.stdout).matches(":(").count()
+        }
+        let dir = scratch("win-acl");
+        let path = dir.join("exposed.seed");
+        fs::write(&path, [7u8; 32]).unwrap();
+        // Everyone (S-1-1-0) may read it.
+        let grant = std::process::Command::new("icacls")
+            .arg(&path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(grant.status.success());
+        assert!(entries(&path) > 1);
+        assert_eq!(
+            load_or_create_secret_seed(&path, 32, "exposed seed"),
+            [7u8; 32]
+        );
+        assert_eq!(entries(&path), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

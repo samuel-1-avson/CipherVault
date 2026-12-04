@@ -341,6 +341,16 @@ impl ChainSyncHubV5 {
         if block.header.proposer != sender {
             return IngestOutcome::Rejected("proposal sender is not the proposer".to_string());
         }
+        // A proposal carries exactly its proposer's endorsement. Any other
+        // entry would sit unverified until commit: it could stand in for a
+        // validator's vote, or fill a quorum the ledger then refuses.
+        if block.header.hybrid_signatures.len() != 1
+            || block.header.hybrid_signatures[0].validator != block.header.proposer
+        {
+            return IngestOutcome::Rejected(
+                "a proposal must carry only its proposer's signature".to_string(),
+            );
+        }
         if let Err(e) = self.ledger.check_block(&block) {
             return IngestOutcome::Rejected(format!("proposal failed validation: {e}"));
         }
@@ -653,6 +663,42 @@ mod tests {
             assert_eq!(hub.ledger().height(), 1);
             assert_eq!(hub.ledger().latest_block().header.timestamp_ms, 1_001);
         }
+    }
+
+    /// A proposal carries only its proposer's signature. Any other entry
+    /// would sit unverified until commit, where it could stand in for a
+    /// validator's vote or count toward a quorum the ledger then refuses.
+    #[test]
+    fn proposal_carrying_another_signature_is_rejected() {
+        let (signers, _set, mut hubs) = setup(4);
+        let block = hubs[0]
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        let mut genuine = block.clone();
+        genuine
+            .header
+            .hybrid_signatures
+            .push(signers[1].sign_header_at(&block.header, 1_001).unwrap());
+        let mut forged = block.clone();
+        let mut fake = block.header.hybrid_signatures[0].clone();
+        fake.validator = signers[2].validator_id();
+        forged.header.hybrid_signatures.push(fake);
+        for bad in [genuine, forged] {
+            let outcome = hubs[1].ingest_msg(
+                signers[0].validator_id(),
+                &ChainSyncMsgV5::Proposal(ProposalMsgV5 { block: bad }),
+            );
+            assert!(matches!(outcome, IngestOutcome::Rejected(_)), "{outcome:?}");
+            assert!(hubs[1].proposal(1, &block.header.block_hash()).is_none());
+        }
+        assert!(matches!(
+            hubs[1].ingest_msg(
+                signers[0].validator_id(),
+                &ChainSyncMsgV5::Proposal(ProposalMsgV5 { block }),
+            ),
+            IngestOutcome::ProposalAccepted { height: 1, .. }
+        ));
     }
 
     #[test]

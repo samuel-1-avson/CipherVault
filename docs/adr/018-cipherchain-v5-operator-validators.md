@@ -32,8 +32,16 @@ slices and get their own review.
   `HybridConsensusSigner::from_seeds`.
 - It is created at first start from the OS RNG, written owner-only (mode
   `0600` on Unix, the operator's secret-file ACL on Windows), fsynced and
-  renamed into place. A file of the wrong length stops the operator at
-  startup instead of silently minting a new key.
+  renamed into place. The directory is synced after the rename on Unix; on
+  Windows the rename is write-through. A file of the wrong length stops the
+  operator at startup instead of silently minting a new key.
+- Creation runs under an exclusive lock on `validator_v5.seed.lock`. Two
+  processes starting together on an empty data directory therefore get one
+  key: the second waits and loads the first one's seed.
+- An existing seed is restricted to its owner each time it is loaded. On
+  Unix a seed that group or others could read is set to `0600`, with a
+  warning to rotate the key; the operator stops if that fails. On Windows
+  the owner-only ACL is re-applied, with a warning if that fails.
 - It is **not** derived from the operator identity keys (`signing_key`,
   `hybrid_signing_key`). Consensus and identity keys rotate and are revoked
   independently, and a signature in one domain is never usable in the other.
@@ -51,12 +59,22 @@ if all of these hold:
 3. `height` is exactly its tip + 1;
 4. the proposal is pending in its hub, i.e. it passed the hub's full
    proposal checks (`check_block`, proposer signature, set membership);
-5. it has not already endorsed that proposal (its signature is not in the
-   header and its vote is not in the collector);
+5. it has not already endorsed that proposal (it is not the proposer and
+   its vote is not in the collector);
 6. the vote lock (below) allows it.
 
-The gossip path calls it on every `ProposalAccepted`. The vote is applied to
-the local hub first, where it may complete the certificate, and is then
+The hub accepts a proposal only if its header carries exactly one
+signature, the proposer's. Any other entry would sit unverified until
+commit. A forged entry naming a validator would make that validator believe
+it had already endorsed, and the hub would skip its real vote while
+counting the forged entry. The certificate would then fail at commit, after
+honest validators had locked onto it.
+
+The gossip path calls it for an accepted proposal and for a repeated copy of
+a proposal that is still pending. A vote that failed the first time, for
+example on an unreadable lock, is therefore retried when the proposal
+arrives again. Step 5 keeps that to one vote. The vote is applied to the
+local hub first, where it may complete the certificate, and is then
 published on `ciphervault/chain/5` after the proposal itself is relayed.
 
 ### 3. Vote lock: one height, one hash, across restarts
@@ -70,6 +88,10 @@ published on `ciphervault/chain/5` after the proposal itself is relayed.
   the operator logs why.
 - It lives outside `chain/`, so restoring the chain directory from a backup
   cannot roll it back.
+- The read, check and write run under an exclusive lock on
+  `chain_vote_lock_v5.json.lock`. Two operator processes on one data
+  directory cannot both pass the check for different hashes at one height:
+  the second waits, reads the first one's lock and refuses.
 
 ### 4. Liveness is unchanged
 
@@ -78,7 +100,9 @@ at a height. With no proposer schedule and no view change (ADR-013), two
 concurrent proposals can split the votes below quorum and stall that height.
 This slice does not fix that; it makes it reachable with operators instead of
 only with test code. A lost vote publish is not retried, because the lock is
-already written; the height can still certify with the other validators.
+already written; the height can still certify with the other validators. A
+vote that was never produced is retried when the proposal arrives again
+(section 2).
 
 ## Rejected alternatives
 
@@ -102,8 +126,12 @@ already written; the height can still certify with the other validators.
   accordingly.
 - **Key custody.**
   - Back up `validator_v5.seed` like the operator identity keys.
-  - Never run two operators from the same seed: each has its own lock, so
-    together they can sign two hashes at one height (equivocation).
+  - Never run two operators from the same seed on different data
+    directories: each has its own lock, so together they can sign two
+    hashes at one height (equivocation). Two processes on one data
+    directory share the lock file and its advisory lock, so that case is
+    serialized. The advisory lock does not work across hosts, so a data
+    directory shared over a network file system is not covered.
   - Never restore an older `chain_vote_lock_v5.json` over a newer one. A
     restored lock at a lower height re-opens heights this key already voted
     on.
@@ -131,9 +159,9 @@ already written; the height can still certify with the other validators.
 
 | Area | Change |
 |---|---|
-| `crates/chain/src/sync_v5.rs` | `ChainSyncHubV5::proposal(height, hash)`: read a pending proposal |
-| `services/operator/src/state/methods_chain.rs` | consensus-key load or create; `chain_validator_key_v5`; `chain_vote_v5`; vote lock |
-| `services/operator/src/swarm/mod.rs` | vote on `ProposalAccepted`, publish after the proposal is relayed |
+| `crates/chain/src/sync_v5.rs` | `ChainSyncHubV5::proposal(height, hash)`: read a pending proposal; a proposal must carry only the proposer's signature |
+| `services/operator/src/state/methods_chain.rs` | consensus-key load or create under a lock file; owner-only restriction on load; `chain_validator_key_v5`; `chain_vote_v5`; `ingest_and_vote_chain_msg_v5`; vote lock under a lock file |
+| `services/operator/src/swarm/mod.rs` | vote on an accepted or repeated pending proposal, publish after the proposal is relayed |
 | `services/operator/src/main.rs` | v5 validator id in the startup banner |
 
 ## Test plan
@@ -148,6 +176,15 @@ already written; the height can still certify with the other validators.
    hash is never endorsed.
 4. The consensus key is 64 bytes on disk, survives a restart and differs from
    the operator identity key.
+5. The hub rejects a proposal that carries a second signature, genuine or
+   forged.
+6. A vote refused by an unreadable lock is sent when the same proposal
+   arrives again after the lock is repaired, and only once.
+7. A vote waits while another holder has the vote lock's lock file, and
+   writes nothing until it is released.
+8. Eight threads creating one seed at once all get the seed on disk. An
+   existing seed is restricted on load: the Unix mode test runs only on
+   Unix, the Windows ACL test only on Windows.
 
 ## Rollback
 

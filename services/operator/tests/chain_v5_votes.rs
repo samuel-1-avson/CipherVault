@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use ciphervault_chain::sync::IngestOutcome;
 use ciphervault_chain::{
@@ -181,6 +183,83 @@ fn operator_votes_once_per_height_and_keeps_the_lock_across_restarts() {
     let next = propose(&dir, &signers[2], 1);
     ingest_proposal(&state, &signers[2], &next);
     assert!(state.chain_vote_v5(2, next.header.block_hash()).is_some());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A vote that failed (here, an unreadable lock) is retried when the same
+/// proposal arrives again, and still sent only once.
+#[test]
+fn vote_is_retried_when_a_pending_proposal_arrives_again() {
+    let (seeds, signers) = signers(4);
+    let set = set(&signers);
+    let dir = fresh_dir("retry");
+    let state = open_state(&dir, Some(seeds[0]));
+    persist_genesis(&dir, &signers);
+    state.set_chain_validators_v5(set.clone());
+
+    std::fs::write(dir.join(V5_VOTE_LOCK_FILE), b"not a lock").unwrap();
+    let block = propose(&dir, &signers[1], 1);
+    let msg = ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+        block: block.clone(),
+    });
+    let proposer = signers[1].validator_id();
+    let (outcome, vote) = state.ingest_and_vote_chain_msg_v5(proposer, msg.clone());
+    assert!(matches!(
+        outcome,
+        IngestOutcome::ProposalAccepted { height: 1, .. }
+    ));
+    assert!(vote.is_none(), "an unreadable lock refuses the vote");
+
+    std::fs::remove_file(dir.join(V5_VOTE_LOCK_FILE)).unwrap();
+    let (outcome, vote) = state.ingest_and_vote_chain_msg_v5(proposer, msg.clone());
+    assert!(matches!(outcome, IngestOutcome::Duplicate));
+    let vote = vote.expect("the repeated proposal gets the vote");
+    assert_eq!(
+        opened_vote(&vote, &set).header.block_hash(),
+        block.header.block_hash()
+    );
+    let (_, vote) = state.ingest_and_vote_chain_msg_v5(proposer, msg);
+    assert!(vote.is_none(), "one vote per height");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two operator processes on one data directory must not both pass the
+/// lock check: the read-check-write of the vote lock holds an exclusive
+/// lock on `chain_vote_lock_v5.json.lock`, and waits for another holder.
+#[test]
+fn vote_lock_waits_for_another_holder() {
+    let (seeds, signers) = signers(4);
+    let dir = fresh_dir("sidecar");
+    let state = Arc::new(open_state(&dir, Some(seeds[0])));
+    persist_genesis(&dir, &signers);
+    state.set_chain_validators_v5(set(&signers));
+    let block = propose(&dir, &signers[1], 1);
+    assert!(matches!(
+        ingest_proposal(&state, &signers[1], &block),
+        IngestOutcome::ProposalAccepted { height: 1, .. }
+    ));
+
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("chain_vote_lock_v5.json.lock"))
+        .unwrap();
+    holder.lock().unwrap();
+    let worker = state.clone();
+    let hash = block.header.block_hash();
+    let voting = std::thread::spawn(move || worker.chain_vote_v5(1, hash));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!voting.is_finished(), "the vote waits for the other holder");
+    assert!(!dir.join(V5_VOTE_LOCK_FILE).exists());
+    holder.unlock().unwrap();
+    drop(holder);
+    assert!(voting.join().unwrap().is_some());
+    assert!(dir.join(V5_VOTE_LOCK_FILE).is_file());
 
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);

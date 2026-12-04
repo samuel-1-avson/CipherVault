@@ -1085,26 +1085,22 @@ fn accept_chain_message_v5(
             ..ChainVerdictV5::new(MessageAcceptance::Accept)
         };
     }
-    match state.ingest_chain_msg_v5(sender, msg) {
-        IngestOutcome::ProposalAccepted { height, hash } => {
-            stats.accepted += 1;
-            let vote = hex::decode(&hash)
-                .ok()
-                .and_then(|hash| <[u8; 32]>::try_from(hash).ok())
-                .and_then(|hash| state.chain_vote_v5(height, hash))
-                .and_then(|envelope| serde_json::to_vec(&envelope).ok());
-            ChainVerdictV5 {
-                vote,
-                ..ChainVerdictV5::new(MessageAcceptance::Accept)
-            }
-        }
-        IngestOutcome::Committed { .. }
+    // An accepted proposal, or a repeated copy of one still pending that
+    // this operator has not endorsed, gets its vote (ADR-018).
+    let (outcome, vote) = state.ingest_and_vote_chain_msg_v5(sender, msg);
+    let vote = vote.and_then(|envelope| serde_json::to_vec(&envelope).ok());
+    match outcome {
+        IngestOutcome::ProposalAccepted { .. }
+        | IngestOutcome::Committed { .. }
         | IngestOutcome::VoteCollected { .. }
         | IngestOutcome::Duplicate
         | IngestOutcome::EquivocationDetected(_)
         | IngestOutcome::Stale => {
             stats.accepted += 1;
-            ChainVerdictV5::new(MessageAcceptance::Accept)
+            ChainVerdictV5 {
+                vote,
+                ..ChainVerdictV5::new(MessageAcceptance::Accept)
+            }
         }
         IngestOutcome::NeedCatchup { height, .. } => {
             stats.accepted += 1;
