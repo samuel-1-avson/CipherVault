@@ -3,6 +3,8 @@
 //! Provides the immutable ciphertext object store, lease commitments, challenge-response
 //! authentication, and append-only recovery logs for CipherVault.
 
+pub mod chain_producer_v5;
+pub mod chain_v5_api;
 pub mod handlers;
 pub mod log_api;
 pub mod log_store;
@@ -447,6 +449,14 @@ pub fn create_router(state: Arc<OperatorState>) -> Router {
         // Sovereign chain sync: catch-up reads are public; proposal
         // publication is public too (envelopes self-authenticate).
         .route("/v1/chain/publish", post(handlers::post_chain_publish))
+        // CipherChain v5 (ADR-019): envelopes self-authenticate, so
+        // publication is public; transaction intake needs a vault session,
+        // and the pool caps each device.
+        .route(
+            "/v1/chain/v5/publish",
+            post(chain_v5_api::post_chain_publish_v5),
+        )
+        .route("/v1/chain/v5/tx", post(chain_v5_api::post_chain_tx_v5))
         // Transparency log (ADR-014 Phase 2): submission needs a vault
         // session; tiles, checkpoints and proofs are public verifiable
         // data. Axum matches the concrete routes before the tile

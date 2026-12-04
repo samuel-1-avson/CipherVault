@@ -899,6 +899,12 @@ impl SovereignLedgerV5 {
         self.last_nonce(client_pubkey).saturating_add(1)
     }
 
+    /// Whether a commitment is already anchored here, including the
+    /// commitments imported at activation. A block carrying it is invalid.
+    pub fn has_commitment(&self, commitment: &[u8; 32]) -> bool {
+        self.known_commitments.contains(commitment)
+    }
+
     /// Commitment lookup record.
     pub fn commitment_record(&self, commitment: &[u8; 32]) -> Option<&CommitmentRecord> {
         self.commitments_index.get(commitment)

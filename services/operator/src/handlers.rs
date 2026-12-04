@@ -756,7 +756,6 @@ pub async fn post_chain_publish(
     Json(envelope): Json<ciphervault_chain::ChainSyncEnvelope>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     use crate::state::ChainAdmission;
-    use ciphervault_chain::sync::IngestOutcome;
     let (sender, msg) = match state.admit_chain_envelope(&envelope) {
         ChainAdmission::Admitted { sender, msg } => (sender, msg),
         ChainAdmission::Reject(reason) => {
@@ -773,7 +772,35 @@ pub async fn post_chain_publish(
         }
     };
     let outcome = state.ingest_chain_msg(sender, msg);
-    let (name, detail) = match &outcome {
+    let (name, detail) = chain_outcome_json(&outcome).map_err(|reason| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("chain message rejected: {reason}"),
+        )
+    })?;
+    let raw = serde_json::to_vec(&envelope)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let gossip_published = if let Some(handle) = state.swarm_handle() {
+        handle.publish_chain(raw).await.is_ok()
+    } else {
+        false
+    };
+    Ok(Json(serde_json::json!({
+        "status": "accepted",
+        "outcome": name,
+        "detail": detail,
+        "gossip_published": gossip_published,
+    })))
+}
+
+/// The name and detail a chain publish route reports for a consensus
+/// outcome, shared by the v4 and v5 routes. `Err` carries the reason of a
+/// rejection, which the routes answer with 422.
+pub(crate) fn chain_outcome_json(
+    outcome: &ciphervault_chain::sync::IngestOutcome,
+) -> Result<(&'static str, serde_json::Value), String> {
+    use ciphervault_chain::sync::IngestOutcome;
+    Ok(match outcome {
         IngestOutcome::ProposalAccepted { height, hash } => (
             "proposal_accepted",
             serde_json::json!({ "height": height, "hash": hash }),
@@ -808,26 +835,8 @@ pub async fn post_chain_publish(
             "equivocation_detected",
             serde_json::json!({ "evidence": format!("{equivocation:?}") }),
         ),
-        IngestOutcome::Rejected(reason) => {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("chain message rejected: {reason}"),
-            ));
-        }
-    };
-    let raw = serde_json::to_vec(&envelope)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let gossip_published = if let Some(handle) = state.swarm_handle() {
-        handle.publish_chain(raw).await.is_ok()
-    } else {
-        false
-    };
-    Ok(Json(serde_json::json!({
-        "status": "accepted",
-        "outcome": name,
-        "detail": detail,
-        "gossip_published": gossip_published,
-    })))
+        IngestOutcome::Rejected(reason) => return Err(reason.clone()),
+    })
 }
 
 pub async fn get_peers(

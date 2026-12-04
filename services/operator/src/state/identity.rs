@@ -203,4 +203,30 @@ pub struct ChainSyncSlotV5 {
     /// Admitted proposals that arrived ahead of the replica, replayed once
     /// it reaches their parent (ADR-018).
     pub(crate) deferred_proposals: super::deferred_v5::DeferredProposalsV5,
+    /// Pending vault transactions for this operator's proposals (ADR-019).
+    pub pool: crate::chain_producer_v5::TxPoolV5,
+    /// Producer timing.
+    pub producer: crate::chain_producer_v5::ProducerConfigV5,
+    /// This operator's proposal and vote for the undecided height, re-sent
+    /// until that height is decided.
+    pub own_proposal: Option<crate::chain_producer_v5::OwnMessageV5>,
+    pub own_vote: Option<crate::chain_producer_v5::OwnMessageV5>,
+}
+
+/// Why a v5 transaction was not queued (`POST /v1/chain/v5/tx`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainTxRejectV5 {
+    /// No complete v5 replica to check the transaction against.
+    NoReplica,
+    /// This operator's consensus key is not in the v5 set, so it never
+    /// proposes and would hold the transaction for nothing.
+    NotValidator,
+    /// Bad v5 signature, unsupported version or spent nonce.
+    Invalid(String),
+    /// The commitment is already pending here or already anchored.
+    Duplicate,
+    /// The pool is full.
+    PoolFull,
+    /// This submitter already holds the most pending transactions allowed.
+    SubmitterLimit,
 }

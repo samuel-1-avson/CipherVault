@@ -286,6 +286,12 @@ impl ChainSyncHubV5 {
         self.proposals.get(&(height, *hash))
     }
 
+    /// Whether any proposal for `height` is pending in this hub. A producer
+    /// that follows ADR-019 does not compete with one.
+    pub fn has_proposal_at(&self, height: u64) -> bool {
+        self.proposals.keys().any(|(pending, _)| *pending == height)
+    }
+
     /// Validates and applies one JSON `ChainSyncEnvelopeV5`.
     pub fn ingest(&mut self, raw: &[u8]) -> IngestOutcome {
         let envelope: ChainSyncEnvelopeV5 = match serde_json::from_slice(raw) {
