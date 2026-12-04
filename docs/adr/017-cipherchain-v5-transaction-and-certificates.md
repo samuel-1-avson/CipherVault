@@ -52,7 +52,7 @@ The v5 signing bytes are:
 
 ```text
 TX_SIGNING_DOMAIN_V5 || chain_id || 0x00
-|| tx_version (u16 LE) || tx fields in the existing order
+|| tx_version (u8) || tx fields in the existing order
 ```
 
 The v4 domain and v4 signing bytes are unchanged. A v5 transaction must not
@@ -83,7 +83,8 @@ subset. Define:
 
 - `BlockHeaderV5::block_hash()` covers the signed header fields, including
   version, chain ID, height, previous hash, state root, transaction root,
-  finalized timestamp, proposer ID, validator-set hash and rotation.
+  finalized timestamp, proposer ID, validator-set hash, activation nonce
+  root and rotation.
 - `BlockCertificateV5` carries the quorum `HybridBlockSignature` vector,
   sorted by validator ID; `verify_certificate` rejects an unsorted vector and
   requires the proposer's endorsement.
