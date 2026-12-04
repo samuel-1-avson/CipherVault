@@ -321,6 +321,18 @@ pub fn serve_operator_rpc(
                 blocks: state.chain_block_range_v5(*from_height, *limit),
             }
         }
+        // The v5 bootstrap origin is public chain data too (no auth); the
+        // fetcher verifies it against the set it pinned out of band.
+        OperatorRpcBody::GetChainOriginV5 => match state.chain_origin_v5() {
+            Some((initial_state, blocks)) => OperatorRpcResponse::ChainOriginV5 {
+                initial_state,
+                blocks,
+            },
+            None => fail(
+                axum::http::StatusCode::NOT_FOUND,
+                "no v5 chain replica".to_string(),
+            ),
+        },
         // mirrors get_pending_challenges; the wire mirror converts exactly
         // like the HTTP JSON deserialization does, failing closed on drift
         OperatorRpcBody::GetPendingApprovals => {

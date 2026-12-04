@@ -24,9 +24,13 @@ CipherVault now has two chain suites:
   single-validator path.
 - A v5 anchor producer for multi-validator fleets. `anchor-pq` is local
   solo-chain only; multi-validator anchoring still uses the v4 anchor path.
-- Bootstrapping a v5 replica on an operator with no v5 history (adopt-tip
-  or v4→v5 historical backfill). An operator that already holds v5 history
-  and falls behind catches up from a peer over `GetChainBlocksV5`.
+- Bootstrapping a v5 replica while the operator's `chain/` directory still
+  holds v4 blocks. The v5 replica shares that directory, so the v4 history
+  must be moved to its backup first (see `POST_QUANTUM_ROLLOUT.md`). An
+  operator with an empty chain directory and a pinned
+  `genesis_validators_v5.json` bootstraps from a peer over
+  `GetChainOriginV5`, and one that falls behind catches up over
+  `GetChainBlocksV5`.
 - WebAuthn cannot be made post-quantum; it remains a hardware-bound factor.
   libp2p Noise remains classical and is documented as a session boundary.
 - Historical v1/v2 envelopes and objects remain HNDL-exposed until Phase 3b

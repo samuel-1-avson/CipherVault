@@ -25,6 +25,19 @@ v1-v4 blocks until the explicit activation boundary.
 
 - A v5 operator detects `chain/genesis_validators_v5.json` on boot, opens the
   v5 replica from `chain/blocks`, and serves the `ciphervault/chain/5` topic.
+- A new v5 operator needs only the pinned set: place the chain's first-block
+  validator set (the genesis or activation set, not the current one) in
+  `chain/genesis_validators_v5.json` with an empty `chain/blocks`. On the
+  first admitted v5 gossip it fetches the origin from that peer
+  (`GetChainOriginV5`), verifies the boundary state and every block against
+  the pinned set and the rotations after it, and then catches up over
+  `GetChainBlocksV5`. Admission uses the pinned set until then, so at least
+  one gossiping validator must still belong to it.
+- `chain/` holds either a v4 or a v5 chain, never both. Move the v4 history
+  to the pre-activation backup before pinning a v5 set on that operator. A
+  bootstrap refuses a `chain/blocks` that already holds blocks, and refuses
+  to run while a v4 validator set is installed (the v4 replica backfills
+  into the same directory).
 - V4 and v5 gossip are separate topics; a v4-only operator ignores v5
   envelopes and keeps producing v4 blocks.
 - `chain activate-pq` is the local single-validator activation path. It links

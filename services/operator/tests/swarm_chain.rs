@@ -7,15 +7,16 @@
 //! are ignored without penalty. Consensus decisions stay in
 //! `ciphervault-chain::sync` unit tests; this suite covers the bytes.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ciphervault_chain::sync::{ChainSyncEnvelope, ChainSyncMsg, ProposalMsg, VoteMsg};
 use ciphervault_chain::{
-    BlockHeader, ChainSyncEnvelopeV5, ChainSyncMsgV5, CipherChainBlock, CipherChainBlockV5,
-    CommitmentTx, ConsensusSigner, HybridConsensusSigner, SovereignLedger, SovereignLedgerV5,
-    ValidatorSet, ValidatorSetV5, SOVEREIGN_CHAIN_ID_STR,
+    hash_leaf, BlockHeader, ChainSyncEnvelopeV5, ChainSyncMsgV5, CipherChainBlock,
+    CipherChainBlockV5, CommitmentTx, ConsensusSigner, HybridConsensusSigner, MerkleTree,
+    SovereignLedger, SovereignLedgerV5, ValidatorSet, ValidatorSetV5, SOVEREIGN_CHAIN_ID_STR,
 };
 use ciphervault_crypto::generate_signing_key;
 use ciphervault_operator::state::ChainAdmissionV5;
@@ -561,17 +562,47 @@ fn certify_v5(
     block
 }
 
+/// Extends `ledger` by `steps` certified blocks, one second apart. The
+/// second rotates `signers[3]` out for `signers[4]`, and every block after
+/// it carries `signers[4]`'s endorsement, so it verifies only under the
+/// rotated set. Returns the rotated set.
+fn extend_v5_with_rotation(
+    ledger: &mut SovereignLedgerV5,
+    signers: &[HybridConsensusSigner],
+    steps: u64,
+) -> ValidatorSetV5 {
+    assert!(steps >= 2, "the history must include the rotation block");
+    let rotated_keys: Vec<_> = [&signers[0], &signers[1], &signers[2], &signers[4]]
+        .iter()
+        .map(|signer| signer.validator_key())
+        .collect();
+    let rotated_set = ValidatorSetV5::new(rotated_keys.clone()).unwrap();
+    for step in 1..=steps {
+        let rotation = (step == 2).then(|| rotated_keys.clone());
+        let timestamp = ledger.latest_block().header.timestamp_ms + 1_000;
+        let block = ledger
+            .propose_block(&signers[0], vec![], timestamp, rotation)
+            .unwrap();
+        let quorum = if step <= 2 {
+            [&signers[0], &signers[1], &signers[2]]
+        } else {
+            [&signers[0], &signers[1], &signers[4]]
+        };
+        ledger.commit_block(certify_v5(block, &quorum)).unwrap();
+    }
+    assert_eq!(ledger.validator_set().set_hash(), rotated_set.set_hash());
+    rotated_set
+}
+
 /// Persists a v5 chain in `dir`: genesis under `signers[0..4]`, then blocks
-/// 1..=`tip`. Block 2 rotates `signers[3]` out for `signers[4]`, and every
-/// later block carries `signers[4]`'s endorsement, so it verifies only
-/// under the rotated set. Returns every block and the rotated set.
+/// 1..=`tip` with the rotation of [`extend_v5_with_rotation`] at block 2.
+/// Returns every block and the rotated set.
 fn persist_v5_history_with_rotation(
     dir: &std::path::Path,
     signers: &[HybridConsensusSigner],
     genesis_set: &ValidatorSetV5,
     tip: u64,
 ) -> (Vec<CipherChainBlockV5>, ValidatorSetV5) {
-    assert!(tip >= 2, "the history must include the rotation block");
     std::fs::create_dir_all(dir).unwrap();
     let founders: Vec<&HybridConsensusSigner> = signers[..4].iter().collect();
     let mut ledger = SovereignLedgerV5::create_genesis(
@@ -582,25 +613,52 @@ fn persist_v5_history_with_rotation(
         Some(dir.to_path_buf()),
     )
     .unwrap();
-    let rotated_keys: Vec<_> = [&signers[0], &signers[1], &signers[2], &signers[4]]
-        .iter()
-        .map(|signer| signer.validator_key())
-        .collect();
-    let rotated_set = ValidatorSetV5::new(rotated_keys.clone()).unwrap();
-    for height in 1..=tip {
-        let rotation = (height == 2).then(|| rotated_keys.clone());
-        let block = ledger
-            .propose_block(&signers[0], vec![], 1_000 + height * 1_000, rotation)
-            .unwrap();
-        let quorum = if height <= 2 {
-            [&signers[0], &signers[1], &signers[2]]
-        } else {
-            [&signers[0], &signers[1], &signers[4]]
-        };
-        ledger.commit_block(certify_v5(block, &quorum)).unwrap();
-    }
+    let rotated_set = extend_v5_with_rotation(&mut ledger, signers, tip);
     assert_eq!(ledger.height(), tip);
-    assert_eq!(ledger.validator_set().set_hash(), rotated_set.set_hash());
+    (ledger.blocks().to_vec(), rotated_set)
+}
+
+/// Height of the activation block in [`persist_v5_activation_history`]:
+/// the v4 parent sits at height 7.
+const ACTIVATION_HEIGHT: u64 = 8;
+
+/// Persists an activation-rooted v5 chain in `dir`, as `chain activate-pq`
+/// leaves it: the activation block under `signers[0..4]` links to a v4
+/// parent and imports its commitment leaves, their raw keys and its nonce
+/// table. `steps` blocks follow with the rotation of
+/// [`extend_v5_with_rotation`]. Returns every block and the rotated set.
+fn persist_v5_activation_history(
+    dir: &std::path::Path,
+    signers: &[HybridConsensusSigner],
+    activation_set: &ValidatorSetV5,
+    steps: u64,
+) -> (Vec<CipherChainBlockV5>, ValidatorSetV5) {
+    std::fs::create_dir_all(dir).unwrap();
+    let commitment_keys: Vec<[u8; 32]> = (1..=3u8).map(|k| [k; 32]).collect();
+    let commitments: Vec<[u8; 32]> = commitment_keys
+        .iter()
+        .map(|key| hash_leaf(&key[..]))
+        .collect();
+    let nonces: HashMap<[u8; 32], u64> = [([0x21u8; 32], 5u64), ([0x22u8; 32], 9u64)]
+        .into_iter()
+        .collect();
+    let founders: Vec<&HybridConsensusSigner> = signers[..4].iter().collect();
+    let mut ledger = SovereignLedgerV5::create_activation(
+        SOVEREIGN_CHAIN_ID_STR,
+        activation_set.clone(),
+        &founders,
+        1_000,
+        ACTIVATION_HEIGHT - 1,
+        [0x44; 32],
+        MerkleTree::new(commitments.clone()).root(),
+        commitments,
+        commitment_keys,
+        nonces,
+        Some(dir.to_path_buf()),
+    )
+    .unwrap();
+    assert_eq!(ledger.height(), ACTIVATION_HEIGHT);
+    let rotated_set = extend_v5_with_rotation(&mut ledger, signers, steps);
     (ledger.blocks().to_vec(), rotated_set)
 }
 
@@ -759,4 +817,197 @@ async fn v5_catch_up_spans_multiple_windows() {
         state_b.chain_block_range_v5(TIP, 1)[0].header.block_hash(),
         tip.header.block_hash()
     );
+}
+
+fn v5_signers() -> (Vec<HybridConsensusSigner>, ValidatorSetV5) {
+    let signers: Vec<HybridConsensusSigner> = (1..=5u8)
+        .map(|i| HybridConsensusSigner::from_seeds([i; 32], [0x80 + i; 32]))
+        .collect();
+    let founding_set = ValidatorSetV5::new(
+        signers[..4]
+            .iter()
+            .map(HybridConsensusSigner::validator_key)
+            .collect(),
+    )
+    .unwrap();
+    (signers, founding_set)
+}
+
+/// CHAIN-05 part 2: a new operator holding only the pinned activation set,
+/// with no v5 history, bootstraps the fleet's activation-rooted chain from
+/// a peer. It verifies the served boundary state against the activation
+/// block's state and nonce roots and every block against the pinned set
+/// and the rotations after it, then fetches the rest in catch-up windows.
+#[tokio::test]
+async fn v5_fresh_node_bootstraps_from_its_pinned_activation_set() {
+    // Origin window (32 blocks from the activation block) plus one more.
+    const STEPS: u64 = 40;
+    let tip_height = ACTIVATION_HEIGHT + STEPS;
+    let (signers, activation_set) = v5_signers();
+
+    let (node_a, state_a) = boot_node("chain-op-v5-origin").await;
+    let a_chain = node_a.dir.join("chain");
+    let (history, rotated_set) =
+        persist_v5_activation_history(&a_chain, &signers, &activation_set, STEPS);
+    node_a
+        .handle
+        .set_chain_validators_v5(activation_set.clone())
+        .await
+        .unwrap();
+    state_a.set_chain_validators_v5(activation_set.clone());
+    assert_eq!(state_a.chain_hub_height_v5(), Some(tip_height));
+
+    // The new operator has pinned the activation set out of band and holds
+    // nothing else.
+    let (node_b, state_b) = boot_node("chain-op-v5-fresh").await;
+    node_b
+        .handle
+        .set_chain_validators_v5(activation_set.clone())
+        .await
+        .unwrap();
+    state_b.set_chain_validators_v5(activation_set.clone());
+    assert_eq!(state_b.chain_hub_height_v5(), None);
+
+    dial_and_wait(&node_a, &node_b).await;
+
+    let tip = history.last().unwrap().clone();
+    let tip_raw = serde_json::to_vec(
+        &ChainSyncEnvelopeV5::seal(&signers[0], ChainSyncMsgV5::CertifiedBlock(tip.clone()))
+            .unwrap(),
+    )
+    .unwrap();
+    publish_chain_v5_until_ok(&node_a, tip_raw).await;
+
+    wait_v5_height(&state_b, tip_height).await;
+    assert!(state_b.chain_hub_complete_v5());
+    assert_eq!(
+        state_b.chain_block_range_v5(tip_height, 1)[0]
+            .header
+            .block_hash(),
+        tip.header.block_hash()
+    );
+
+    // Admission followed the rotation inside the bootstrapped range.
+    let probe = ChainSyncMsgV5::CertifiedBlock(tip.clone());
+    let joined = ChainSyncEnvelopeV5::seal(&signers[4], probe.clone()).unwrap();
+    let removed = ChainSyncEnvelopeV5::seal(&signers[3], probe).unwrap();
+    assert!(matches!(
+        state_b.admit_chain_envelope_v5(&joined),
+        ChainAdmissionV5::Admitted { .. }
+    ));
+    assert!(matches!(
+        state_b.admit_chain_envelope_v5(&removed),
+        ChainAdmissionV5::Reject(_)
+    ));
+
+    // A restart replays from the activation block under the pinned set,
+    // with the imported boundary state.
+    let b_chain = node_b.dir.join("chain");
+    let reloaded = SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, b_chain.clone()).unwrap();
+    assert_eq!(reloaded.height(), tip_height);
+    assert_eq!(reloaded.blocks()[0].header.height, ACTIVATION_HEIGHT);
+    assert_eq!(
+        reloaded.latest_block().header.block_hash(),
+        tip.header.block_hash()
+    );
+    assert_eq!(reloaded.validator_set().set_hash(), rotated_set.set_hash());
+    assert_eq!(reloaded.last_nonce(&[0x22; 32]), 9);
+    assert_eq!(
+        SovereignLedgerV5::read_initial_state(&b_chain).unwrap(),
+        SovereignLedgerV5::read_initial_state(&a_chain).unwrap()
+    );
+}
+
+/// CHAIN-05 part 2: the operator takes its bootstrap trust anchor only from
+/// its pinned set. A forged origin leaves it exactly as it was, a node that
+/// already holds a v5 replica is never bootstrapped again, and a node with
+/// v4 chain sync configured on the same directory is never bootstrapped.
+#[tokio::test]
+async fn v5_bootstrap_requires_a_pinned_set_and_no_replica() {
+    let (signers, activation_set) = v5_signers();
+    let source = std::env::temp_dir().join(format!(
+        "ciphervault-v5-origin-{}-{}",
+        std::process::id(),
+        NODE_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let (history, _) = persist_v5_activation_history(&source, &signers, &activation_set, 3);
+    let origin = SovereignLedgerV5::read_initial_state(&source).unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "ciphervault-v5-bootstrap-{}-{}",
+        std::process::id(),
+        NODE_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let state = legacy_state(
+        "chain-op-v5-boot".to_string(),
+        dir.clone(),
+        generate_signing_key(),
+    );
+    let blocks_dir = dir.join("chain").join("blocks");
+
+    // Nothing pinned: no trust anchor, no bootstrap.
+    assert!(state
+        .chain_bootstrap_v5(origin.clone(), history.clone())
+        .is_err());
+    assert!(!blocks_dir.exists());
+
+    state.set_chain_validators_v5(activation_set.clone());
+
+    // A nonce table that does not match the activation block's nonce root.
+    let mut forged = origin.clone();
+    forged.nonces[0].1 += 1;
+    assert!(state.chain_bootstrap_v5(forged, history.clone()).is_err());
+    assert_eq!(state.chain_hub_height_v5(), None);
+    assert!(!blocks_dir.exists());
+    // Admission is still the pinned set: the validator the history rotates
+    // out is a member.
+    let probe = ChainSyncMsgV5::CertifiedBlock(history.last().unwrap().clone());
+    let removed = ChainSyncEnvelopeV5::seal(&signers[3], probe).unwrap();
+    assert!(matches!(
+        state.admit_chain_envelope_v5(&removed),
+        ChainAdmissionV5::Admitted { .. }
+    ));
+
+    // The genuine origin bootstraps, and admission moves to the rotated set.
+    let tip_height = ACTIVATION_HEIGHT + 3;
+    assert_eq!(
+        state.chain_bootstrap_v5(origin.clone(), history.clone()),
+        Ok(tip_height)
+    );
+    assert_eq!(state.chain_hub_height_v5(), Some(tip_height));
+    assert!(matches!(
+        state.admit_chain_envelope_v5(&removed),
+        ChainAdmissionV5::Reject(_)
+    ));
+
+    // A replica is extended by catch-up, never replaced by a bootstrap.
+    assert!(state
+        .chain_bootstrap_v5(origin.clone(), history.clone())
+        .is_err());
+    assert_eq!(state.chain_hub_height_v5(), Some(tip_height));
+
+    // The v4 replica backfills into the same chain directory: with a v4 set
+    // installed, a v5 bootstrap is refused before anything is written.
+    let dual_dir = std::env::temp_dir().join(format!(
+        "ciphervault-v5-bootstrap-dual-{}-{}",
+        std::process::id(),
+        NODE_COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let dual = legacy_state(
+        "chain-op-v5-dual".to_string(),
+        dual_dir.clone(),
+        generate_signing_key(),
+    );
+    let v4_validators: Vec<ConsensusSigner> = (0..3).map(|_| ConsensusSigner::generate()).collect();
+    dual.set_chain_validators(fleet(&v4_validators));
+    dual.set_chain_validators_v5(activation_set);
+    assert!(dual.chain_bootstrap_v5(origin, history).is_err());
+    assert_eq!(dual.chain_hub_height_v5(), None);
+    assert!(!dual_dir.join("chain").join("blocks").exists());
+
+    drop(state);
+    drop(dual);
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dual_dir);
 }

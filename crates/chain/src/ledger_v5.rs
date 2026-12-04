@@ -26,17 +26,67 @@ pub const V5_GENESIS_VALIDATORS_FILE: &str = "genesis_validators_v5.json";
 /// genesis; seeded from the v4 chain for an activation block.
 pub const V5_INITIAL_STATE_FILE: &str = "initial_state_v5.json";
 
-/// On-disk activation boundary state: commitment leaves plus the imported
-/// v4 nonce table. The nonce table is part of the activation state so a v4
-/// transaction cannot be replayed after the v5 cutover.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct InitialStateV5 {
+/// Activation-boundary state of a v5 chain, as stored in
+/// [`V5_INITIAL_STATE_FILE`] and served to a bootstrapping peer: the
+/// commitment leaves and raw commitment keys imported from the v4 chain,
+/// plus its nonce table, so a v4 transaction cannot be replayed after the
+/// v5 cutover. Empty for a height-0 genesis.
+///
+/// The first block binds `commitments` (state root) and `nonces`
+/// (activation nonce root). No header field binds `commitment_keys`, which
+/// feed duplicate-commitment rejection; [`SovereignLedgerV5::bootstrap`]
+/// requires them to hash to exactly the set of leaves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitialStateV5 {
+    /// Commitment leaf hashes in state-tree order.
     #[serde(default)]
-    commitments: Vec<[u8; 32]>,
+    pub commitments: Vec<[u8; 32]>,
+    /// Raw commitment keys already used before the boundary.
     #[serde(default)]
-    commitment_keys: Vec<[u8; 32]>,
+    pub commitment_keys: Vec<[u8; 32]>,
+    /// Last committed nonce per client key.
     #[serde(default)]
-    nonces: Vec<([u8; 32], u64)>,
+    pub nonces: Vec<([u8; 32], u64)>,
+}
+
+impl InitialStateV5 {
+    /// The stored form: commitment keys sorted and deduplicated, nonces
+    /// sorted by client key. Commitment order is the tree order and stays.
+    fn canonicalize(mut self) -> Self {
+        self.commitment_keys.sort();
+        self.commitment_keys.dedup();
+        self.nonces.sort_by_key(|(client, _)| *client);
+        self
+    }
+}
+
+fn write_initial_state(dir: &Path, state: &InitialStateV5) -> Result<(), ChainError> {
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| ChainError::Serialization(e.to_string()))?;
+    write_atomic(&dir.join(V5_INITIAL_STATE_FILE), json.as_bytes())
+}
+
+fn write_genesis_validators(dir: &Path, set: &ValidatorSetV5) -> Result<(), ChainError> {
+    let json = serde_json::to_string_pretty(set.keys())
+        .map_err(|e| ChainError::Serialization(e.to_string()))?;
+    write_atomic(&dir.join(V5_GENESIS_VALIDATORS_FILE), json.as_bytes())
+}
+
+/// Whether `dir/blocks` holds any block file, v4 or v5 (both ledgers write
+/// `blocks/<height>.json`).
+fn dir_holds_blocks(dir: &Path) -> Result<bool, ChainError> {
+    let entries = match fs::read_dir(dir.join("blocks")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(ChainError::Io(e.to_string())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| ChainError::Io(e.to_string()))?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("json") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Domain-separated commitment to the imported transaction nonce table.
@@ -329,12 +379,7 @@ impl SovereignLedgerV5 {
         )
         .map_err(|e| ChainError::Serialization(e.to_string()))?;
         let validator_set = ValidatorSetV5::new(keys)?;
-        let initial_state = match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
-            Ok(raw) => serde_json::from_str::<InitialStateV5>(&raw)
-                .map_err(|e| ChainError::Serialization(e.to_string()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => InitialStateV5::default(),
-            Err(e) => return Err(ChainError::Io(e.to_string())),
-        };
+        let initial_state = Self::read_initial_state(&dir)?;
         let initial_commitments = initial_state.commitments;
         let initial_commitment_keys = initial_state.commitment_keys;
         let initial_nonces: HashMap<[u8; 32], u64> = initial_state.nonces.into_iter().collect();
@@ -365,6 +410,89 @@ impl SovereignLedgerV5 {
             initial_commitment_keys,
             initial_nonces,
         )?;
+        ledger.storage_path = Some(dir);
+        Ok(ledger)
+    }
+
+    /// Reads a v5 chain directory's activation-boundary state. A missing
+    /// file is the empty state of a height-0 genesis.
+    pub fn read_initial_state(dir: &Path) -> Result<InitialStateV5, ChainError> {
+        match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
+            Ok(raw) => {
+                serde_json::from_str(&raw).map_err(|e| ChainError::Serialization(e.to_string()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(InitialStateV5::default()),
+            Err(e) => Err(ChainError::Io(e.to_string())),
+        }
+    }
+
+    /// Builds the v5 replica of an operator that holds no v5 history from a
+    /// peer's origin: the activation-boundary state and the chain's first
+    /// blocks, in height order (CHAIN-05).
+    ///
+    /// The trust anchor is `pinned_set`, the set the operator pinned out of
+    /// band for the chain's first block. The whole origin is verified
+    /// before anything is written, exactly as [`Self::load`] verifies a
+    /// directory: the first block's quorum under the pinned set, the
+    /// boundary commitments against its state root, the nonce table against
+    /// its activation nonce root, and every later block against the set
+    /// derived from the blocks before it. A nonce table that lists a client
+    /// twice is refused, and the raw commitment keys must hash to exactly
+    /// the set of boundary leaves (see [`InitialStateV5`]).
+    ///
+    /// Refuses a directory that already holds blocks: the chain directory
+    /// is shared with the v4 ledger, and existing history is never
+    /// overwritten. Writes the boundary state, then the pinned set, then the
+    /// blocks in height order, so an interrupted bootstrap leaves a prefix
+    /// that [`Self::load`] still verifies.
+    pub fn bootstrap(
+        chain_id: &str,
+        pinned_set: ValidatorSetV5,
+        initial_state: InitialStateV5,
+        blocks: Vec<CipherChainBlockV5>,
+        dir: PathBuf,
+    ) -> Result<Self, ChainError> {
+        if dir_holds_blocks(&dir)? {
+            return Err(ChainError::InvalidGenesis(format!(
+                "{} already holds chain blocks; a v5 bootstrap never overwrites history",
+                dir.join("blocks").display()
+            )));
+        }
+        let nonces: HashMap<[u8; 32], u64> = initial_state.nonces.iter().copied().collect();
+        if nonces.len() != initial_state.nonces.len() {
+            return Err(ChainError::InvalidGenesis(
+                "the v5 boundary nonce table lists a client more than once".to_string(),
+            ));
+        }
+        let mut ledger = Self::replay_history(
+            chain_id,
+            pinned_set.clone(),
+            blocks,
+            initial_state.commitments.clone(),
+            initial_state.commitment_keys.clone(),
+            nonces,
+        )?;
+        // No header binds the raw commitment keys, but the replay has just
+        // checked the leaves against the first block's state root, and every
+        // leaf is the hash of its key.
+        let leaves: HashSet<[u8; 32]> = initial_state.commitments.iter().copied().collect();
+        let keyed: HashSet<[u8; 32]> = initial_state
+            .commitment_keys
+            .iter()
+            .map(|key| hash_leaf(&key[..]))
+            .collect();
+        if keyed != leaves {
+            return Err(ChainError::InvalidGenesis(
+                "the v5 boundary commitment keys do not match its commitment leaves".to_string(),
+            ));
+        }
+
+        fs::create_dir_all(&dir).map_err(|e| ChainError::Io(e.to_string()))?;
+        write_initial_state(&dir, &initial_state.canonicalize())?;
+        write_genesis_validators(&dir, &pinned_set)?;
+        for block in ledger.blocks() {
+            ledger.persist_block(block, &dir)?;
+        }
         ledger.storage_path = Some(dir);
         Ok(ledger)
     }
@@ -705,28 +833,20 @@ impl SovereignLedgerV5 {
     }
 
     fn persist_genesis_validators(&self, dir: &Path) -> Result<(), ChainError> {
-        let json = serde_json::to_string_pretty(self.validator_set.keys())
-            .map_err(|e| ChainError::Serialization(e.to_string()))?;
-        write_atomic(&dir.join(V5_GENESIS_VALIDATORS_FILE), json.as_bytes())
+        write_genesis_validators(dir, &self.validator_set)
     }
 
     fn persist_initial_state(&self, dir: &Path) -> Result<(), ChainError> {
-        let mut nonces: Vec<([u8; 32], u64)> = self
-            .nonces
-            .iter()
-            .map(|(client, nonce)| (*client, *nonce))
-            .collect();
-        nonces.sort_by_key(|(client, _)| *client);
-        let mut commitment_keys: Vec<[u8; 32]> = self.known_commitments.iter().copied().collect();
-        commitment_keys.sort();
         let state = InitialStateV5 {
             commitments: self.cumulative_commitments.clone(),
-            commitment_keys,
-            nonces,
+            commitment_keys: self.known_commitments.iter().copied().collect(),
+            nonces: self
+                .nonces
+                .iter()
+                .map(|(client, nonce)| (*client, *nonce))
+                .collect(),
         };
-        let json = serde_json::to_string_pretty(&state)
-            .map_err(|e| ChainError::Serialization(e.to_string()))?;
-        write_atomic(&dir.join(V5_INITIAL_STATE_FILE), json.as_bytes())
+        write_initial_state(dir, &state.canonicalize())
     }
 
     /// Chain ID.
