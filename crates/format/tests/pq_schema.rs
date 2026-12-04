@@ -342,6 +342,7 @@ fn expiry_commitment_and_receipt_bind_every_field() {
 
     let mut receipt = ExpiryReceipt {
         version: PROTOCOL_VERSION_PQ,
+        suite: None,
         operator_id: "operator-test".into(),
         locator: vec![3u8; 32],
         commitment_cid: vec![7u8; 32],
@@ -351,20 +352,57 @@ fn expiry_commitment_and_receipt_bind_every_field() {
         created_at_utc: 1,
         signature: Vec::new(),
     };
-    let operator_key = generate_signing_key();
-    receipt.sign(&operator_key).unwrap();
+    let operator_key = HybridSigningKey::from_ed25519(generate_signing_key());
+    receipt.sign_pq(&operator_key).unwrap();
     assert!(receipt
-        .verify(&operator_key.verifying_key().to_bytes())
+        .verify_hybrid(&operator_key.to_verifying_bytes())
         .is_ok());
+    assert!(receipt
+        .verify(&generate_signing_key().verifying_key().to_bytes())
+        .is_err());
+    receipt.verify_coverage(&commitment).unwrap();
+
+    let mut no_op = receipt.clone();
+    no_op.deleted_envelopes.clear();
+    no_op.deleted_objects.clear();
+    no_op.already_absent.clear();
+    assert!(no_op.verify_coverage(&commitment).is_err());
+
+    let mut missing = receipt.clone();
+    missing.deleted_envelopes.clear();
+    assert!(missing.verify_coverage(&commitment).is_err());
+
+    let mut extra = receipt.clone();
+    extra.deleted_objects.push(vec![9u8; 32]);
+    assert!(extra.verify_coverage(&commitment).is_err());
+
+    let mut absent = receipt.clone();
+    absent.deleted_objects.clear();
+    absent.already_absent.push(vec![6u8; 32]);
+    assert!(absent.verify_coverage(&commitment).is_ok());
 
     let mut tampered_receipt = receipt.clone();
     tampered_receipt.deleted_objects[0][0] ^= 1;
     assert!(tampered_receipt
-        .verify(&operator_key.verifying_key().to_bytes())
+        .verify_hybrid(&operator_key.to_verifying_bytes())
         .is_err());
 
-    let other_operator = generate_signing_key();
+    let other_operator = HybridSigningKey::from_ed25519(generate_signing_key());
     assert!(receipt
-        .verify(&other_operator.verifying_key().to_bytes())
+        .verify_hybrid(&other_operator.to_verifying_bytes())
+        .is_err());
+
+    // A PQ receipt must reject the legacy Ed25519 signing helper and a
+    // receipt with no explicit PQ suite tag.
+    let mut legacy_signed = receipt.clone();
+    legacy_signed.signature.clear();
+    assert!(legacy_signed
+        .sign(&generate_signing_key())
+        .is_err());
+    let mut untagged = receipt.clone();
+    untagged.suite = None;
+    untagged.signature.clear();
+    assert!(untagged
+        .verify_hybrid(&operator_key.to_verifying_bytes())
         .is_err());
 }

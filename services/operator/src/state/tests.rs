@@ -1904,6 +1904,67 @@ fn expiry_removes_envelopes_and_objects_and_returns_a_verifiable_receipt() {
 }
 
 #[test]
+fn pq_expiry_receipt_is_hybrid_and_covers_the_commitment() {
+    use ciphervault_format::{
+        compute_digest, to_canonical_cbor, ExpiryCommitment, GenesisRecord, PROTOCOL_VERSION_PQ,
+    };
+
+    let root = std::env::temp_dir().join(format!("cv-pq-expire-{}", rand::random::<u128>()));
+    let op_key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), op_key);
+    let vault_id = vec![0x62u8; 32];
+    let locator_hex = "e".repeat(64);
+    let locator = hex::decode(&locator_hex).unwrap();
+
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: state.hybrid_signing_key.to_verifying_bytes(),
+        recovery_encryption_pk: vec![0x22u8; 32],
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![1u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign_pq(&state.hybrid_signing_key).unwrap();
+    state
+        .append_recovery_record(&locator_hex, &to_canonical_cbor(&genesis).unwrap())
+        .unwrap();
+
+    let payload = b"pq expiry object";
+    let object_cid = compute_digest(payload);
+    let object_hex = hex::encode(object_cid);
+    state.put_object(&object_hex, payload).unwrap();
+
+    let mut commitment = ExpiryCommitment {
+        version: PROTOCOL_VERSION_PQ,
+        vault_id,
+        locator,
+        snapshot_ids: vec![vec![1u8; 32]],
+        epochs: Vec::new(),
+        envelope_cids: Vec::new(),
+        object_cids: vec![object_cid.to_vec()],
+        created_at_utc: 10,
+        signature: Vec::new(),
+    };
+    commitment.sign_pq(&state.hybrid_signing_key).unwrap();
+
+    let receipt = state
+        .expire_recovery_records(&locator_hex, &to_canonical_cbor(&commitment).unwrap())
+        .unwrap();
+    assert_eq!(receipt.suite, Some(PROTOCOL_VERSION_PQ));
+    receipt
+        .verify_hybrid(&state.hybrid_signing_key.to_verifying_bytes())
+        .unwrap();
+    receipt.verify_coverage(&commitment).unwrap();
+    assert_eq!(receipt.deleted_objects, vec![object_cid.to_vec()]);
+    assert!(state.get_object(&object_hex).is_none());
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn operator_advertises_signed_hybrid_key_and_issues_hybrid_vouchers() {
     use ciphervault_storage::vouchers::WriteVoucher;
 

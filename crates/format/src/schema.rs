@@ -414,6 +414,10 @@ impl ExpiryCommitment {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ExpiryReceipt {
     pub version: u32,
+    /// Explicit signature suite. Absent on legacy receipts issued before the
+    /// suite tag existed; new receipts set `PROTOCOL_VERSION_PQ` for CV-PQ-1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suite: Option<u32>,
     pub operator_id: String,
     #[serde(with = "serde_bytes")]
     pub locator: Vec<u8>,
@@ -429,6 +433,17 @@ pub struct ExpiryReceipt {
 
 impl ExpiryReceipt {
     const CONTEXT: &'static [u8] = b"expiry_receipt";
+
+    fn expected_suite(&self) -> Result<Suite, FormatError> {
+        match (self.version, self.suite) {
+            (PROTOCOL_VERSION, None | Some(PROTOCOL_VERSION)) => Ok(Suite::Legacy),
+            (PROTOCOL_VERSION_PQ, Some(PROTOCOL_VERSION_PQ)) => Ok(Suite::Pq1),
+            _ => Err(FormatError::MalformedRecord(format!(
+                "expiry receipt version {} / suite {:?} is not a supported pair",
+                self.version, self.suite
+            ))),
+        }
+    }
 
     pub fn signing_bytes(&self) -> Result<Vec<u8>, FormatError> {
         if self.locator.len() != 32 || self.commitment_cid.len() != 32 {
@@ -452,13 +467,44 @@ impl ExpiryReceipt {
         to_canonical_cbor(&unsigned)
     }
 
+    /// Signs a legacy Ed25519 receipt. PQ receipts must use [`Self::sign_pq`].
     pub fn sign(&mut self, operator_sk: &SigningKey) -> Result<(), FormatError> {
+        if self.expected_suite()? != Suite::Legacy {
+            return Err(FormatError::MalformedRecord(
+                "v1 signing helper requires a legacy expiry receipt".into(),
+            ));
+        }
         let unsigned = self.signing_bytes()?;
         self.signature = sign_with_domain(operator_sk, Self::CONTEXT, &unsigned).to_vec();
         Ok(())
     }
 
+    /// Signs a CV-PQ-1 receipt with the operator's hybrid key.
+    pub fn sign_pq(&mut self, operator_key: &HybridSigningKey) -> Result<(), FormatError> {
+        if self.version != PROTOCOL_VERSION_PQ {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper requires a v2 expiry receipt".into(),
+            ));
+        }
+        if self.suite.is_some() && self.suite != Some(PROTOCOL_VERSION_PQ) {
+            return Err(FormatError::MalformedRecord(
+                "hybrid signing helper found a non-PQ receipt suite".into(),
+            ));
+        }
+        self.suite = Some(PROTOCOL_VERSION_PQ);
+        let unsigned = self.signing_bytes()?;
+        self.signature = operator_key.sign(Self::CONTEXT, &unsigned)?;
+        Ok(())
+    }
+
+    /// Verifies a legacy Ed25519 receipt. PQ receipts must use
+    /// [`Self::verify_hybrid`].
     pub fn verify(&self, operator_pk: &[u8; 32]) -> Result<(), FormatError> {
+        if self.expected_suite()? != Suite::Legacy {
+            return Err(FormatError::MalformedRecord(
+                "legacy verifier requires a legacy expiry receipt".into(),
+            ));
+        }
         let unsigned = self.signing_bytes()?;
         let signature = <[u8; 64]>::try_from(self.signature.as_slice()).map_err(|_| {
             FormatError::MalformedRecord("Invalid expiry receipt signature length".into())
@@ -466,6 +512,87 @@ impl ExpiryReceipt {
         verify_with_domain(operator_pk, Self::CONTEXT, &unsigned, &signature).map_err(|_| {
             FormatError::MalformedRecord("Invalid expiry receipt signature".into())
         })
+    }
+
+    /// Verifies a CV-PQ-1 receipt against the operator's advertised CVSP key.
+    pub fn verify_hybrid(&self, operator_pk: &[u8]) -> Result<(), FormatError> {
+        if self.expected_suite()? != Suite::Pq1 {
+            return Err(FormatError::MalformedRecord(
+                "hybrid verifier requires a PQ expiry receipt".into(),
+            ));
+        }
+        let unsigned = self.signing_bytes()?;
+        let key = HybridVerificationKey::from_bytes(operator_pk)?;
+        key.verify(Self::CONTEXT, &unsigned, &self.signature)
+            .map_err(FormatError::CryptoError)
+    }
+
+    /// Proves that a receipt covers exactly the targets named by `commitment`.
+    /// Every requested envelope/object must be deleted or already absent, and
+    /// the receipt may not name anything outside the commitment.
+    pub fn verify_coverage(&self, commitment: &ExpiryCommitment) -> Result<(), FormatError> {
+        if self.version != commitment.version {
+            return Err(FormatError::MalformedRecord(
+                "expiry receipt version does not match the commitment".into(),
+            ));
+        }
+        commitment.validate_body()?;
+        self.expected_suite()?;
+
+        fn cid_set(items: &[Vec<u8>], label: &str) -> Result<std::collections::HashSet<[u8; 32]>, FormatError> {
+            let mut set = std::collections::HashSet::new();
+            for cid in items {
+                let cid: [u8; 32] = cid.as_slice().try_into().map_err(|_| {
+                    FormatError::MalformedRecord(format!("expiry receipt has a malformed {label} CID"))
+                })?;
+                if !set.insert(cid) {
+                    return Err(FormatError::MalformedRecord(format!(
+                        "expiry receipt repeats a {label} CID"
+                    )));
+                }
+            }
+            Ok(set)
+        }
+
+        let envelopes = cid_set(&commitment.envelope_cids, "requested envelope")?;
+        let objects = cid_set(&commitment.object_cids, "requested object")?;
+        let deleted_envelopes = cid_set(&self.deleted_envelopes, "deleted envelope")?;
+        let deleted_objects = cid_set(&self.deleted_objects, "deleted object")?;
+        let absent = cid_set(&self.already_absent, "already-absent")?;
+
+        if deleted_envelopes.iter().any(|cid| !envelopes.contains(cid))
+            || deleted_objects.iter().any(|cid| !objects.contains(cid))
+            || absent
+                .iter()
+                .any(|cid| !envelopes.contains(cid) && !objects.contains(cid))
+        {
+            return Err(FormatError::MalformedRecord(
+                "expiry receipt covers CIDs outside the commitment".into(),
+            ));
+        }
+        if deleted_envelopes.iter().any(|cid| absent.contains(cid))
+            || deleted_objects.iter().any(|cid| absent.contains(cid))
+        {
+            return Err(FormatError::MalformedRecord(
+                "expiry receipt reports a CID as both deleted and absent".into(),
+            ));
+        }
+
+        for cid in &envelopes {
+            if !deleted_envelopes.contains(cid) && !absent.contains(cid) {
+                return Err(FormatError::MalformedRecord(
+                    "expiry receipt does not cover a requested envelope".into(),
+                ));
+            }
+        }
+        for cid in &objects {
+            if !deleted_objects.contains(cid) && !absent.contains(cid) {
+                return Err(FormatError::MalformedRecord(
+                    "expiry receipt does not cover a requested object".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

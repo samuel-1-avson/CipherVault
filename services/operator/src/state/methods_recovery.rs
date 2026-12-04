@@ -687,6 +687,7 @@ impl OperatorState {
 
         let mut receipt = ExpiryReceipt {
             version: commitment.version,
+            suite: None,
             operator_id: self.operator_id.clone(),
             locator: commitment.locator.clone(),
             commitment_cid: commitment_cid.to_vec(),
@@ -699,9 +700,15 @@ impl OperatorState {
                 .as_secs(),
             signature: Vec::new(),
         };
-        receipt
-            .sign(&self.signing_key)
-            .map_err(|e| format!("signing expiry receipt: {e}"))?;
+        if suite.is_pq() {
+            receipt
+                .sign_pq(&self.hybrid_signing_key)
+                .map_err(|e| format!("signing expiry receipt: {e}"))?;
+        } else {
+            receipt
+                .sign(&self.signing_key)
+                .map_err(|e| format!("signing expiry receipt: {e}"))?;
+        }
         Ok(receipt)
     }
 
