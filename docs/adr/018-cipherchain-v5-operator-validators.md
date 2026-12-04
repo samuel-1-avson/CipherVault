@@ -129,9 +129,12 @@ this section, the operator then had nothing to vote on at that height.
 Not covered: the hub rejects votes above tip + 1, so a lagging operator
 drops the other validators' votes for the height it later votes on. Its
 vote still reaches them and can complete their certificate. Its own
-replica commits that height only through a later catch-up. Gossipsub also
-scores those rejected votes against the honest peer that relayed them;
-that predates this ADR.
+replica commits that height only through a later catch-up. The swarm
+answers gossipsub with `Reject` for such a vote. The operator does not
+enable gossipsub peer scoring, so `Reject` acts as `Ignore` does: the vote
+is dropped and not forwarded, and no peer is scored. If peer scoring is
+enabled later, a vote that is only ahead must return `Ignore`, or honest
+relays would be penalised.
 
 ## Rejected alternatives
 
