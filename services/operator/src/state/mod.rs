@@ -210,6 +210,7 @@ pub enum ChainAdmission {
 /// v5 admission outcome; kept separate so v4 callers do not have to handle
 /// a message type they cannot verify.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // The admitted message is the hot path; boxing it would add an allocation per v5 envelope.
 pub enum ChainAdmissionV5 {
     Admitted {
         sender: [u8; 32],

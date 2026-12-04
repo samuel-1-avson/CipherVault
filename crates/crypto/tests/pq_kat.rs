@@ -120,6 +120,7 @@ fn ml_kem_768_decapsulation_matches_nist_acvp() {
 }
 
 #[test]
+#[allow(deprecated)] // ACVP publishes the expanded key form; the replacement seed API cannot reproduce it.
 fn ml_dsa_65_keygen_matches_nist_acvp() {
     let fixture = fixture("pq_kat_dsa_65.json");
     for case in fixture["keygen"].as_array().expect("keygen cases") {
@@ -141,6 +142,7 @@ fn ml_dsa_65_keygen_matches_nist_acvp() {
 }
 
 #[test]
+#[allow(deprecated)] // ACVP publishes the expanded key form; parse it to verify the published signature.
 fn ml_dsa_65_deterministic_signing_matches_nist_acvp() {
     let fixture = fixture("pq_kat_dsa_65.json");
     for case in fixture["siggen"].as_array().expect("siggen cases") {

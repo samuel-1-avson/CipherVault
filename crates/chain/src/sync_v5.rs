@@ -647,7 +647,7 @@ mod tests {
         )
         .unwrap();
         hub.ingest(&serde_json::to_vec(&proposal).unwrap());
-        let mut observed = vec![1_002u64, 1_004, 1_006];
+        let observed = [1_002u64, 1_004, 1_006];
         for (signer, observed_ms) in signers[1..].iter().zip(observed.iter().copied()) {
             let vote = VoteMsgV5 {
                 chain_id: CHAIN_ID.to_string(),

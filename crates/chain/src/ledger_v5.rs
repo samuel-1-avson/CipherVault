@@ -328,25 +328,15 @@ impl SovereignLedgerV5 {
         )
         .map_err(|e| ChainError::Serialization(e.to_string()))?;
         let validator_set = ValidatorSetV5::new(keys)?;
-        let (initial_commitments, initial_commitment_keys, initial_nonces): (
-            Vec<[u8; 32]>,
-            Vec<[u8; 32]>,
-            HashMap<[u8; 32], u64>,
-        ) = match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
-            Ok(raw) => {
-                let state: InitialStateV5 = serde_json::from_str(&raw)
-                    .map_err(|e| ChainError::Serialization(e.to_string()))?;
-                (
-                    state.commitments,
-                    state.commitment_keys,
-                    state.nonces.into_iter().collect(),
-                )
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (Vec::new(), Vec::new(), HashMap::new())
-            }
+        let initial_state = match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
+            Ok(raw) => serde_json::from_str::<InitialStateV5>(&raw)
+                .map_err(|e| ChainError::Serialization(e.to_string()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => InitialStateV5::default(),
             Err(e) => return Err(ChainError::Io(e.to_string())),
         };
+        let initial_commitments = initial_state.commitments;
+        let initial_commitment_keys = initial_state.commitment_keys;
+        let initial_nonces: HashMap<[u8; 32], u64> = initial_state.nonces.into_iter().collect();
 
         let mut blocks = Vec::new();
         let blocks_dir = dir.join("blocks");
