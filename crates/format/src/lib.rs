@@ -15,9 +15,9 @@ pub use error::FormatError;
 pub use schema::{
     protocol_version_supported, CheckpointEvidence, ChunkWireObject, CompactedRecoveryLog,
     DeviceCertificate, EpochEnvelope, ExpiryCommitment, ExpiryReceipt, GenesisRecord, HeadRecord,
-    ManifestFileEntry, PlacementUpdate, RecoveryClosure, RecoverySet, SnapshotManifest,
-    SnapshotRecord, Suite, CHUNK_WIRE_VERSION_V2, HEAD_RECORD_VERSION_PQ, HEAD_RECORD_VERSION_V2,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
+    LegacyCiphertextInventory, ManifestFileEntry, PlacementUpdate, RecoveryClosure, RecoverySet,
+    SnapshotManifest, SnapshotRecord, Suite, CHUNK_WIRE_VERSION_V2, HEAD_RECORD_VERSION_PQ,
+    HEAD_RECORD_VERSION_V2, PROTOCOL_VERSION, PROTOCOL_VERSION_PQ,
 };
 pub use scope::{
     validate_description, validate_external_repo_id, validate_secret_name, validate_slug,
