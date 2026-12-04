@@ -65,10 +65,13 @@ Activation imports the v4 state needed to reject replay:
 - the last committed nonce for every client key in the v4 ledger.
 
 `initial_state_v5.json` carries the nonce table alongside the commitment
-leaves. `SovereignLedgerV5::create_activation` requires the nonce table,
-`replay_history` reconstructs it, and `commit_block`/`load` use it. A v5
-transaction whose commitment already exists in the imported history is
-rejected even if its nonce is otherwise valid.
+leaves and the raw commitment keys. `SovereignLedgerV5::create_activation`
+requires both the imported nonce table and the raw commitment set;
+`replay_history` reconstructs them, and `commit_block`/`load` use them. The
+activation header also commits to a domain-separated `activation_nonce_root`
+over the sorted nonce entries, so an activation cannot silently import a
+different nonce table. A v5 transaction whose commitment already exists in
+the imported history is rejected even if its nonce is otherwise valid.
 
 This is a v5-only rule. v4 nonce state and v4 transaction bytes stay
 untouched.
@@ -81,8 +84,9 @@ subset. Define:
 - `BlockHeaderV5::block_hash()` covers the signed header fields, including
   version, chain ID, height, previous hash, state root, transaction root,
   finalized timestamp, proposer ID, validator-set hash and rotation.
-- `BlockCertificateV5` (or an equivalent certificate object) carries the
-  quorum `HybridBlockSignature` vector.
+- `BlockCertificateV5` carries the quorum `HybridBlockSignature` vector,
+  sorted by validator ID; `verify_certificate` rejects an unsorted vector and
+  requires the proposer's endorsement.
 - A block is committed with a deterministic header/block hash and a
   certificate proving quorum.
 
@@ -95,8 +99,9 @@ block at the same height is a fork rejection.
 The certificate is what gossip carries alongside the block. The existing
 `hybrid_signatures` field may remain for wire compatibility during the
 development cutover, but it MUST NOT be an input to the canonical block hash.
-The implementation may instead introduce an explicit certificate field; the
-invariant is what matters.
+The implementation uses `BlockCertificateV5` as a view over the sorted
+`hybrid_signatures` vector; a separate wire field can be added without
+changing the block hash. The invariant is what matters.
 
 **Rejected alternative:** waiting for every validator to vote. It makes block
 production depend on all validators being online and does not solve the
