@@ -74,6 +74,9 @@ impl SovereignLedgerV5 {
                 header.hybrid_signatures.push(signer.sign_header(&header)?);
             }
         }
+        header
+            .hybrid_signatures
+            .sort_by_key(|signature| signature.validator);
         validator_set.verify_header_signatures(&header)?;
         validator_set.verify_proposer_signature(&header)?;
 
@@ -121,6 +124,32 @@ impl SovereignLedgerV5 {
                 min: BLOCK_VERSION_V5,
                 max: BLOCK_VERSION_V5,
             });
+        }
+        if header.chain_id != chain_id {
+            return Err(ChainError::InvalidGenesis(format!(
+                "v5 genesis chain ID '{}' does not match the requested chain '{chain_id}'",
+                header.chain_id
+            )));
+        }
+        if header.prev_block_hash != [0u8; 32] {
+            return Err(ChainError::InvalidGenesis(
+                "v5 genesis must have a zero previous block hash".to_string(),
+            ));
+        }
+        if header.tx_root != EMPTY_TREE_ROOT {
+            return Err(ChainError::InvalidGenesis(
+                "v5 genesis must have an empty transaction root".to_string(),
+            ));
+        }
+        if header.state_root != EMPTY_TREE_ROOT {
+            return Err(ChainError::InvalidGenesis(
+                "v5 genesis must have an empty state root".to_string(),
+            ));
+        }
+        if header.next_validator_keys.is_some() {
+            return Err(ChainError::InvalidGenesis(
+                "v5 genesis must not carry a validator rotation".to_string(),
+            ));
         }
         if header.validator_set_hash != validator_set.set_hash() {
             return Err(ChainError::InvalidSignature(
@@ -187,6 +216,11 @@ impl SovereignLedgerV5 {
                 found: hex::encode(parent_state_root),
             });
         }
+        if parent_hash == [0u8; 32] {
+            return Err(ChainError::InvalidGenesis(
+                "v5 activation requires a non-zero parent hash".to_string(),
+            ));
+        }
         let proposer = signers[0].validator_id();
         if !validator_set.contains_id(&proposer) {
             return Err(ChainError::InvalidProposer(hex::encode(proposer)));
@@ -209,6 +243,9 @@ impl SovereignLedgerV5 {
                 header.hybrid_signatures.push(signer.sign_header(&header)?);
             }
         }
+        header
+            .hybrid_signatures
+            .sort_by_key(|signature| signature.validator);
         validator_set.verify_header_signatures(&header)?;
         validator_set.verify_proposer_signature(&header)?;
 
@@ -292,9 +329,36 @@ impl SovereignLedgerV5 {
         initial_commitments: Vec<[u8; 32]>,
     ) -> Result<Self, ChainError> {
         let genesis = blocks.first().ok_or(ChainError::BlockNotFound(0))?;
+        if genesis.header.chain_id != chain_id {
+            return Err(ChainError::InvalidGenesis(format!(
+                "v5 first block chain ID '{}' does not match the requested chain '{chain_id}'",
+                genesis.header.chain_id
+            )));
+        }
         if !genesis.transactions.is_empty() {
             return Err(ChainError::InvalidGenesis(
                 "the first v5 block must carry no transactions".to_string(),
+            ));
+        }
+        if genesis.header.tx_root != EMPTY_TREE_ROOT {
+            return Err(ChainError::InvalidGenesis(
+                "the first v5 block must have an empty transaction root".to_string(),
+            ));
+        }
+        if genesis.header.next_validator_keys.is_some() {
+            return Err(ChainError::InvalidGenesis(
+                "the first v5 block must not carry a validator rotation".to_string(),
+            ));
+        }
+        if genesis.header.height == 0 {
+            if genesis.header.prev_block_hash != [0u8; 32] {
+                return Err(ChainError::InvalidGenesis(
+                    "v5 genesis must have a zero previous block hash".to_string(),
+                ));
+            }
+        } else if genesis.header.prev_block_hash == [0u8; 32] {
+            return Err(ChainError::InvalidGenesis(
+                "a v5 activation block must link to a non-zero parent".to_string(),
             ));
         }
         let state_merkle_tree = MerkleTree::new(initial_commitments.clone());
@@ -377,6 +441,12 @@ impl SovereignLedgerV5 {
     /// state. Rotation is structurally checked here; quorum authorization
     /// comes from the endorsements checked at commit time.
     pub fn check_block(&self, block: &CipherChainBlockV5) -> Result<(), ChainError> {
+        if block.header.chain_id != self.chain_id {
+            return Err(ChainError::InvalidGenesis(format!(
+                "v5 block chain ID '{}' does not match the ledger chain '{}'",
+                block.header.chain_id, self.chain_id
+            )));
+        }
         let latest = self.latest_block();
         let expected_height = latest.header.height + 1;
         if block.header.height != expected_height {
