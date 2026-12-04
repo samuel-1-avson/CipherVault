@@ -1,8 +1,8 @@
 //! CipherChain block v5: algorithm-tagged CVSP validators.
 
 use ciphervault_chain::{
-    BlockHeaderV5, ChainError, HybridBlockSignature, HybridConsensusSigner, ValidatorKey,
-    ValidatorSetV5, BLOCK_VERSION_V5,
+    BlockCertificateV5, BlockHeaderV5, ChainError, HybridBlockSignature, HybridConsensusSigner,
+    ValidatorKey, ValidatorSetV5, BLOCK_VERSION_V5,
 };
 
 fn signer(i: u8) -> HybridConsensusSigner {
@@ -171,7 +171,7 @@ fn validator_keys_are_deduplicated_and_set_hash_is_stable() {
 }
 
 #[test]
-fn block_hash_changes_with_the_signed_time_and_signatures() {
+fn block_hash_binds_time_but_not_the_signature_subset() {
     let signers: Vec<_> = (1..=4).map(signer).collect();
     let set = validator_set(&signers);
     let header = signed_header(&set, &signers);
@@ -183,26 +183,49 @@ fn block_hash_changes_with_the_signed_time_and_signatures() {
 
     other = header.clone();
     other.hybrid_signatures[0].observed_ms = Some(999);
-    assert_ne!(hash, other.block_hash());
+    assert_eq!(hash, other.block_hash());
+
+    other = header.clone();
+    other.hybrid_signatures.reverse();
+    assert_eq!(hash, other.block_hash());
+
+    assert!(BlockCertificateV5::from_signatures(other.hybrid_signatures).is_canonical());
 }
 
 #[test]
-fn proposer_signature_must_be_present_and_use_the_suggested_time() {
+fn proposer_endorsement_is_mandatory_but_need_not_equal_the_median() {
     let signers: Vec<_> = (1..=4).map(signer).collect();
     let set = validator_set(&signers);
     let mut header = header(&set, &signers[0]);
-    header.hybrid_signatures.push(
-        signers[0]
-            .sign_header_at(&header, header.timestamp_ms)
-            .unwrap(),
-    );
-    set.verify_proposer_signature(&header).unwrap();
 
-    header.hybrid_signatures[0].observed_ms = Some(header.timestamp_ms + 1);
-    assert!(matches!(
-        set.verify_proposer_signature(&header),
-        Err(ChainError::InvalidSignature(_))
-    ));
+    // Proposer observes 100 ms, the rest observe 102 ms; finalized timestamp
+    // is 102 ms. The proposer endorsement is over its own sample.
+    header.timestamp_ms = 102;
+    header
+        .hybrid_signatures
+        .push(signers[0].sign_header_at(&header, 100).unwrap());
+    for signer in &signers[1..] {
+        header
+            .hybrid_signatures
+            .push(signer.sign_header_at(&header, 102).unwrap());
+    }
+    set.verify_header_signatures(&header).unwrap();
+    set.verify_certificate(&header, &header.certificate()).unwrap();
+    let mut unsorted = header.certificate();
+    unsorted.signatures.reverse();
+    assert!(set.verify_certificate(&header, &unsorted).is_err());
+
+    let mut no_proposer = header.clone();
+    no_proposer.hybrid_signatures.retain(|sig| sig.validator != no_proposer.proposer);
+    assert!(set.verify_header_signatures(&no_proposer).is_err());
+
+    let mut bad = header.clone();
+    bad.hybrid_signatures
+        .iter_mut()
+        .find(|sig| sig.validator == bad.proposer)
+        .unwrap()
+        .observed_ms = Some(101);
+    assert!(set.verify_proposer_signature(&bad).is_err());
 }
 
 #[test]

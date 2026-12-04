@@ -34,6 +34,8 @@ struct InitialStateV5 {
     #[serde(default)]
     commitments: Vec<[u8; 32]>,
     #[serde(default)]
+    commitment_keys: Vec<[u8; 32]>,
+    #[serde(default)]
     nonces: Vec<([u8; 32], u64)>,
 }
 
@@ -63,6 +65,7 @@ pub struct SovereignLedgerV5 {
     cumulative_commitments: Vec<[u8; 32]>,
     commitments_index: HashMap<[u8; 32], CommitmentRecord>,
     cid_to_commitment: HashMap<[u8; 32], [u8; 32]>,
+    known_commitments: HashSet<[u8; 32]>,
     nonces: HashMap<[u8; 32], u64>,
     state_merkle_tree: MerkleTree,
     storage_path: Option<PathBuf>,
@@ -123,6 +126,7 @@ impl SovereignLedgerV5 {
             cumulative_commitments: Vec::new(),
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
+            known_commitments: HashSet::new(),
             nonces: HashMap::new(),
             state_merkle_tree: MerkleTree::new(Vec::new()),
             storage_path,
@@ -211,6 +215,7 @@ impl SovereignLedgerV5 {
             cumulative_commitments: Vec::new(),
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
+            known_commitments: HashSet::new(),
             nonces: HashMap::new(),
             state_merkle_tree: MerkleTree::new(Vec::new()),
             storage_path,
@@ -239,6 +244,7 @@ impl SovereignLedgerV5 {
         parent_hash: [u8; 32],
         parent_state_root: [u8; 32],
         initial_commitments: Vec<[u8; 32]>,
+        initial_commitment_keys: Vec<[u8; 32]>,
         initial_nonces: HashMap<[u8; 32], u64>,
         storage_path: Option<PathBuf>,
     ) -> Result<Self, ChainError> {
@@ -300,6 +306,7 @@ impl SovereignLedgerV5 {
             cumulative_commitments: initial_commitments.clone(),
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
+            known_commitments: initial_commitment_keys.into_iter().collect(),
             nonces: initial_nonces,
             state_merkle_tree: state_tree,
             storage_path,
@@ -321,17 +328,22 @@ impl SovereignLedgerV5 {
         )
         .map_err(|e| ChainError::Serialization(e.to_string()))?;
         let validator_set = ValidatorSetV5::new(keys)?;
-        let (initial_commitments, initial_nonces): (
+        let (initial_commitments, initial_commitment_keys, initial_nonces): (
+            Vec<[u8; 32]>,
             Vec<[u8; 32]>,
             HashMap<[u8; 32], u64>,
         ) = match fs::read_to_string(dir.join(V5_INITIAL_STATE_FILE)) {
             Ok(raw) => {
                 let state: InitialStateV5 = serde_json::from_str(&raw)
                     .map_err(|e| ChainError::Serialization(e.to_string()))?;
-                (state.commitments, state.nonces.into_iter().collect())
+                (
+                    state.commitments,
+                    state.commitment_keys,
+                    state.nonces.into_iter().collect(),
+                )
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (Vec::new(), HashMap::new())
+                (Vec::new(), Vec::new(), HashMap::new())
             }
             Err(e) => return Err(ChainError::Io(e.to_string())),
         };
@@ -359,6 +371,7 @@ impl SovereignLedgerV5 {
             validator_set,
             blocks,
             initial_commitments,
+            initial_commitment_keys,
             initial_nonces,
         )?;
         ledger.storage_path = Some(dir);
@@ -371,6 +384,7 @@ impl SovereignLedgerV5 {
         validator_set: ValidatorSetV5,
         blocks: Vec<CipherChainBlockV5>,
         initial_commitments: Vec<[u8; 32]>,
+        initial_commitment_keys: Vec<[u8; 32]>,
         initial_nonces: HashMap<[u8; 32], u64>,
     ) -> Result<Self, ChainError> {
         Self::replay_history(
@@ -378,6 +392,7 @@ impl SovereignLedgerV5 {
             validator_set,
             blocks,
             initial_commitments,
+            initial_commitment_keys,
             initial_nonces,
         )
     }
@@ -387,6 +402,7 @@ impl SovereignLedgerV5 {
         validator_set: ValidatorSetV5,
         blocks: Vec<CipherChainBlockV5>,
         initial_commitments: Vec<[u8; 32]>,
+        initial_commitment_keys: Vec<[u8; 32]>,
         initial_nonces: HashMap<[u8; 32], u64>,
     ) -> Result<Self, ChainError> {
         let genesis = blocks.first().ok_or(ChainError::BlockNotFound(0))?;
@@ -455,6 +471,7 @@ impl SovereignLedgerV5 {
             cumulative_commitments: initial_commitments,
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
+            known_commitments: initial_commitment_keys.into_iter().collect(),
             nonces: initial_nonces,
             state_merkle_tree,
             storage_path: None,
@@ -625,6 +642,7 @@ impl SovereignLedgerV5 {
         let mut prospective_commitments = self.cumulative_commitments.clone();
         for (idx, tx) in block.transactions.iter().enumerate() {
             prospective_commitments.push(hash_leaf(&tx.commitment));
+            self.known_commitments.insert(tx.commitment);
             self.commitments_index.insert(
                 tx.commitment,
                 CommitmentRecord {
@@ -656,9 +674,16 @@ impl SovereignLedgerV5 {
 
     fn validate_transactions(&self, txs: &[CommitmentTx]) -> Result<(), ChainError> {
         let mut leaves = HashSet::with_capacity(txs.len());
+        let mut commitments = HashSet::with_capacity(txs.len());
         let mut in_block: HashMap<[u8; 32], u64> = HashMap::new();
         for tx in txs {
             tx.verify_signature_v5(&self.chain_id)?;
+            if self.known_commitments.contains(&tx.commitment) {
+                return Err(ChainError::DuplicateCommitment(hex::encode(tx.commitment)));
+            }
+            if !commitments.insert(tx.commitment) {
+                return Err(ChainError::DuplicateCommitment(hex::encode(tx.commitment)));
+            }
             if !leaves.insert(tx.tx_leaf_hash()) {
                 return Err(ChainError::DuplicateTransaction(hex::encode(tx.commitment)));
             }
@@ -705,8 +730,11 @@ impl SovereignLedgerV5 {
             .map(|(client, nonce)| (*client, *nonce))
             .collect();
         nonces.sort_by_key(|(client, _)| *client);
+        let mut commitment_keys: Vec<[u8; 32]> = self.known_commitments.iter().copied().collect();
+        commitment_keys.sort();
         let state = InitialStateV5 {
             commitments: self.cumulative_commitments.clone(),
+            commitment_keys,
             nonces,
         };
         let json = serde_json::to_string_pretty(&state)

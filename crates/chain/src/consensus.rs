@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ChainError;
 use crate::types::{
-    verify_signed_median, BlockHeader, BlockHeaderV5, BlockSignature, CommitmentTx,
-    HybridBlockSignature, ValidatorKey, BLOCK_V5_SIGNING_CONTEXT, BLOCK_VERSION_V5,
+    verify_signed_median, BlockCertificateV5, BlockHeader, BlockHeaderV5, BlockSignature,
+    CommitmentTx, HybridBlockSignature, ValidatorKey, BLOCK_V5_SIGNING_CONTEXT, BLOCK_VERSION_V5,
     SIGNED_TIME_VERSION, VALIDATOR_KEY_CVSP,
 };
 
@@ -288,8 +288,35 @@ impl ValidatorSetV5 {
     }
 
     /// Verifies a fully assembled v5 header: set commitment, proposer,
-    /// quorum, duplicate IDs, both signature halves and the median time.
+    /// quorum, duplicate IDs, both signature halves, the median time and a
+    /// mandatory proposer endorsement.
     pub fn verify_header_signatures(&self, header: &BlockHeaderV5) -> Result<(), ChainError> {
+        self.verify_signature_set(header, &header.hybrid_signatures)?;
+        self.verify_proposer_signature(header)
+    }
+
+    /// Verifies a standalone quorum certificate against a header. The
+    /// certificate is canonicalized by validator ID and must include the
+    /// proposer's endorsement.
+    pub fn verify_certificate(
+        &self,
+        header: &BlockHeaderV5,
+        certificate: &BlockCertificateV5,
+    ) -> Result<(), ChainError> {
+        if !certificate.is_canonical() {
+            return Err(ChainError::InvalidSignature(
+                "quorum certificate signatures are not in validator order".to_string(),
+            ));
+        }
+        self.verify_signature_set(header, &certificate.signatures)?;
+        self.verify_proposer_signature_in(header, &certificate.signatures)
+    }
+
+    fn verify_signature_set(
+        &self,
+        header: &BlockHeaderV5,
+        signatures: &[HybridBlockSignature],
+    ) -> Result<(), ChainError> {
         if header.version != BLOCK_VERSION_V5 {
             return Err(ChainError::InvalidVersion {
                 found: header.version,
@@ -310,16 +337,16 @@ impl ValidatorSetV5 {
         }
 
         let required = self.quorum_threshold();
-        if header.hybrid_signatures.len() < required {
+        if signatures.len() < required {
             return Err(ChainError::InsufficientQuorum {
                 required,
-                actual: header.hybrid_signatures.len(),
+                actual: signatures.len(),
             });
         }
 
         let mut seen = HashSet::new();
-        let mut observed = Vec::with_capacity(header.hybrid_signatures.len());
-        for sig in &header.hybrid_signatures {
+        let mut observed = Vec::with_capacity(signatures.len());
+        for sig in signatures {
             if !self.contains_id(&sig.validator) {
                 return Err(ChainError::UnauthorizedValidator(hex::encode(
                     sig.validator,
@@ -357,8 +384,17 @@ impl ValidatorSetV5 {
     }
 
     /// Verifies a pre-quorum v5 proposal: the proposer must be in the set and
-    /// have endorsed the header at its suggested timestamp.
+    /// have endorsed the header at its own observed time. The proposer's
+    /// sample need not equal the finalized median.
     pub fn verify_proposer_signature(&self, header: &BlockHeaderV5) -> Result<(), ChainError> {
+        self.verify_proposer_signature_in(header, &header.hybrid_signatures)
+    }
+
+    fn verify_proposer_signature_in(
+        &self,
+        header: &BlockHeaderV5,
+        signatures: &[HybridBlockSignature],
+    ) -> Result<(), ChainError> {
         if !self.contains_id(&header.proposer) {
             return Err(ChainError::InvalidProposer(format!(
                 "proposer {} is not in the active validator set",
@@ -371,12 +407,12 @@ impl ValidatorSetV5 {
         let verifying_key = HybridVerificationKey::from_bytes(&key.key)
             .map_err(|e| ChainError::InvalidSignature(format!("invalid CVSP proposer key: {e}")))?;
         let mut saw = false;
-        for sig in &header.hybrid_signatures {
+        for sig in signatures {
             if sig.validator != header.proposer {
                 continue;
             }
             saw = true;
-            if sig.observed_ms != Some(header.timestamp_ms) {
+            if sig.observed_ms.is_none() {
                 continue;
             }
             let Ok(payload) = header.payload_for_signature(sig) else {

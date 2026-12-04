@@ -36,9 +36,10 @@ pub use sync_v5::{
 };
 pub use types::{
     median_timestamp_ms, proposal_time_acceptable, verify_signed_median, vote_observed_ms,
-    AnchorProofResponse, AnchorProofResponseV5, BlockHeader, BlockHeaderV5, BlockSignature,
-    CipherChainBlock, CipherChainBlockV5, CommitmentTx, HybridBlockSignature, ValidatorKey,
-    BLOCK_SIGNING_DOMAIN, BLOCK_VERSION_V5, BLOCK_V5_SIGNING_CONTEXT, BLOCK_V5_SIGNING_DOMAIN,
-    MAX_PROPOSAL_CLOCK_SKEW_MS, PROOF_FORMAT_VERSION, PROTOCOL_VERSION, SIGNED_TIME_VERSION,
-    SOVEREIGN_CHAIN_ID_NUM, SOVEREIGN_CHAIN_ID_STR, TX_SIGNING_DOMAIN, VALIDATOR_KEY_CVSP,
+    AnchorProofResponse, AnchorProofResponseV5, BlockCertificateV5, BlockHeader, BlockHeaderV5,
+    BlockSignature, CipherChainBlock, CipherChainBlockV5, CommitmentTx, HybridBlockSignature,
+    ValidatorKey, BLOCK_SIGNING_DOMAIN, BLOCK_VERSION_V5, BLOCK_V5_SIGNING_CONTEXT,
+    BLOCK_V5_SIGNING_DOMAIN, MAX_PROPOSAL_CLOCK_SKEW_MS, PROOF_FORMAT_VERSION, PROTOCOL_VERSION,
+    SIGNED_TIME_VERSION, SOVEREIGN_CHAIN_ID_NUM, SOVEREIGN_CHAIN_ID_STR, TX_SIGNING_DOMAIN,
+    TX_SIGNING_DOMAIN_V5, VALIDATOR_KEY_CVSP,
 };

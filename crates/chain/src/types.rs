@@ -213,6 +213,34 @@ pub struct BlockHeaderV5 {
     pub hybrid_signatures: Vec<HybridBlockSignature>,
 }
 
+/// Quorum evidence for a v5 block. The canonical block hash does not include
+/// this vector; signatures are sorted by validator ID so the same set of
+/// votes always produces the same certificate bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BlockCertificateV5 {
+    pub signatures: Vec<HybridBlockSignature>,
+}
+
+impl BlockCertificateV5 {
+    /// Builds a certificate in canonical validator-ID order.
+    pub fn from_signatures(mut signatures: Vec<HybridBlockSignature>) -> Self {
+        signatures.sort_by_key(|sig| sig.validator);
+        Self { signatures }
+    }
+
+    /// Whether the signature vector is already in canonical order.
+    pub fn is_canonical(&self) -> bool {
+        self.signatures
+            .windows(2)
+            .all(|pair| pair[0].validator < pair[1].validator)
+    }
+
+    /// Signers in canonical order.
+    pub fn validators(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.signatures.iter().map(|sig| sig.validator)
+    }
+}
+
 impl BlockHeaderV5 {
     /// Canonical v5 vote payload, excluding the finalized timestamp.
     pub fn vote_bytes(&self, observed_ms: u64) -> Vec<u8> {
@@ -265,29 +293,22 @@ impl BlockHeaderV5 {
         Ok(self.vote_bytes(observed))
     }
 
-    /// Block identifier: the v5 vote payload, the finalized timestamp, then
-    /// each id and length-prefixed signature with its observed time.
+    /// Block identifier: the signed header fields and finalized timestamp.
+    /// The quorum signature subset is deliberately excluded; it is carried
+    /// separately in [`BlockCertificateV5`] and verified independently.
     pub fn block_hash(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(self.vote_bytes(0));
         hasher.update(self.timestamp_ms.to_le_bytes());
-        hasher.update((self.hybrid_signatures.len() as u32).to_le_bytes());
-        for sig in &self.hybrid_signatures {
-            hasher.update(sig.validator);
-            hasher.update((sig.signature.len() as u32).to_le_bytes());
-            hasher.update(&sig.signature);
-            match sig.observed_ms {
-                Some(observed) => {
-                    hasher.update([0x01]);
-                    hasher.update(observed.to_le_bytes());
-                }
-                None => hasher.update([0x00]),
-            }
-        }
         let digest = hasher.finalize();
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&digest);
         hash
+    }
+
+    /// Deterministic, validator-sorted certificate for this header.
+    pub fn certificate(&self) -> BlockCertificateV5 {
+        BlockCertificateV5::from_signatures(self.hybrid_signatures.clone())
     }
 
     /// Version 5 always signs every timestamp sample.

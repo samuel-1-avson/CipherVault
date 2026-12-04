@@ -73,6 +73,9 @@ pub enum ChainError {
     #[error("Duplicate transaction in block (commitment {0})")]
     DuplicateTransaction(String),
 
+    #[error("Commitment {0} already exists in the chain")]
+    DuplicateCommitment(String),
+
     #[error(
         "Transaction nonce {nonce} for {pubkey} does not exceed {previous} from an earlier transaction in the same block"
     )]
