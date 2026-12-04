@@ -62,7 +62,7 @@ The plan does not treat the merged PR list as evidence that the migration is com
 | PQ-HARD-01 | P2 | Smaller hardening items | Retention, vote-cap, object namespace, constructors, rotation policy | 3-5 d | P0 work |
 | PQ-DOC-01 | P2 | Documentation and assurance | Canonical docs match the code; external review package is ready | 2-3 d | all |
 
-**Calendar estimate:** 6-8 weeks for one senior engineer plus a reviewer. With two parallel streams, 4-6 weeks is possible, but **PQ-CHAIN-01/02/03 must stay with one owner** because they change the same consensus invariants. Do not parallelize those three across agents.
+**Calendar estimate:** The work-package estimates sum to roughly 47-75 developer-days, with a realistic midpoint around 60. That is **9-11 calendar weeks for one senior engineer plus a reviewer** once review, rebases and drill setup are included. A second engineer can run the security/expiry and v5 streams in parallel and reduce this to **6-7 weeks**, but **PQ-CHAIN-01/02/03 must stay with one owner** because they change the same consensus invariants. The stage schedule below assumes the one-engineer case; do not compress it into one-week stages without adding capacity.
 
 ---
 
@@ -484,41 +484,45 @@ The plan does not treat the merged PR list as evidence that the migration is com
 - Open the plan PR (this document).
 - No source change until the plan is reviewed.
 
-### Stage 1 — Fail-closed security and broken consumers (week 1)
+### Stage 1 — Fail-closed security and broken consumers (weeks 1-2)
 
 1. PQ-REC-01 recovery suite.
 2. PQ-OPS-01 hybrid receipt consumers.
 3. PQ-CHAIN-03 chain/genesis binding (small, independent).
 4. Start PQ-HYG-01 dependency inventory and fixture fixes in parallel.
 5. Write ADR-017 for v5 transaction/certificate decisions.
+6. Start the PQ-EXP-01 format/suite decision; do not code the receipt format until that decision is recorded.
 
-### Stage 2 — Expiry and v5 safety (week 2)
+### Stage 2 — Expiry and v5 safety (weeks 3-4)
 
 1. PQ-EXP-01 receipt integrity.
-2. PQ-CHAIN-01 transaction domain and activation nonces.
-3. PQ-CHAIN-02 certificate determinism/proposer/median.
-4. PQ-CHAIN-04 wire encoding and size.
-5. Finish PQ-HYG-01 test fixes.
+2. PQ-CHAIN-01 transaction domain and activation nonces (after ADR-017).
+3. PQ-CHAIN-02 certificate determinism/proposer/median (after CHAIN-01).
+4. PQ-CHAIN-04 wire encoding and size (after CHAIN-02 to avoid hash churn).
+5. Finish PQ-HYG-01 dependency and test fixes; leave repo-wide formatting for Stage 5.
 
-### Stage 3 — HNDL and rollout surface (week 3)
+### Stage 3 — HNDL and rollout slices (weeks 5-6)
 
-1. PQ-EXP-02 legacy inventory/purge/recovery audit.
-2. PQ-ROLL-01 `init --suite`, status, recovery audit, v5 paths.
-3. Begin PQ-CHAIN-05 backfill.
+1. PQ-EXP-02 legacy inventory and receipt-gated purge.
+2. PQ-ROLL-01A `init --suite` and suite/device-seed status (no dependency on expiry).
+3. PQ-CHAIN-05 backfill/adopt-tip.
+4. PQ-CHAIN-07A solo v5 anchor evidence and `verify-anchor` path (can start after CHAIN-02; fleet integration waits for CHAIN-06).
+5. Start the PQ-EXP-02 three-operator harness.
 
-### Stage 4 — Fleet v5 (weeks 4-5)
+### Stage 4 — Fleet v5 and rollout completion (weeks 7-8)
 
-1. PQ-CHAIN-05 catch-up.
-2. PQ-CHAIN-06 producer/voter/multi-party activation.
-3. PQ-CHAIN-07 anchor evidence.
-4. Decide PQ-CHAIN-08 client transaction suite.
+1. PQ-CHAIN-06 producer/voter/multi-party activation.
+2. PQ-CHAIN-07B fleet anchor integration.
+3. PQ-ROLL-01B `recovery audit` and `--purge-legacy` (after EXP-02), and PQ-ROLL-01C `verify-anchor --suite pq` (after CHAIN-07).
+4. Decide PQ-CHAIN-08 client transaction suite before CHAIN-06 ships.
+5. Run the first four-validator devnet and the real three-operator withholding drill.
 
-### Stage 5 — Hardening and release candidate (week 5-6)
+### Stage 5 — Hardening and release candidate (weeks 9-10)
 
 1. PQ-HARD-01 smaller items.
-2. Three-operator expiry drill.
-3. v5 four-validator devnet: activation, proposal, vote, commit, restart, catch-up, rotation, anchor.
-4. Full local gate, release build, docs.
+2. Finish the three-operator expiry/recovery drill and the four-validator v5 devnet: activation, proposal, vote, commit, restart, catch-up, rotation, anchor.
+3. Full local gate, dependency audit, release build.
+4. PQ-HYG-01 repo-wide formatting and clippy cleanup after all behavior changes.
 5. PQ-DOC-01 and external review package.
 
 ---
@@ -538,17 +542,19 @@ The plan does not treat the merged PR list as evidence that the migration is com
 | 8 | `perf(chain): compact v5 key and signature wire encoding` | #7 | Wire format |
 | 9 | `feat(expiry): preserve a legacy ciphertext inventory` | #3 | HNDL |
 | 10 | `feat(expiry): gate purge and add recovery audit` | #9 | HNDL + CLI |
-| 11 | `feat(cli): expose PQ suite, recovery audit and v5 chain paths` | #10, #5 | Rollout |
+| 11 | `feat(cli): expose PQ suite, recovery audit and v5 chain paths` | #10, #5 | Rollout; split into 11A init/status, 11B recovery audit/purge, 11C v5 verify |
 | 12 | `feat(chain): add v5 catch-up and adopt-tip` | #8 | Fleet |
 | 13 | `feat(chain): v5 producer and votes` | #12 | Fleet |
 | 14 | `feat(chain): multi-party activation` | #13 | Fleet |
-| 15 | `feat(cli): persist and verify v5 anchor evidence` | #14 | Fleet |
+| 15 | `feat(cli): persist and verify v5 anchor evidence` | #14 | Fleet; split 15A solo evidence, 15B fleet integration |
 | 16 | `chore(deps): remediate audit advisories` | `main` | In parallel; isolate |
 | 17 | `test(hygiene): repair stale fixtures and full-suite gate` | #1-#15 | After behavior changes |
 | 18 | `style(fmt): apply rustfmt to the workspace` | #17 | Mechanical only |
 | 19 | `docs(pq): sync status, guarantees and release notes` | #18 | Last |
 
 If the user wants a shorter review surface, stack only the consensus PRs (#4-#8) and keep all other PRs main-based. Never combine #6/#7 with rollout or formatting.
+
+ROLL-01 and CHAIN-07 are one work-package ID each in the summary table, but they are intentionally released in dependency-safe slices: 11A/11B/11C and 15A/15B. Do not merge a slice that depends on an unreleased slice just to keep the numbering tidy.
 
 ---
 
