@@ -104,6 +104,35 @@ already written; the height can still certify with the other validators. A
 vote that was never produced is retried when the proposal arrives again
 (section 2).
 
+### 5. Proposals ahead of the replica
+
+A proposal above tip + 1 cannot be checked yet: its parent, and perhaps the
+validator set at its height, are missing. The hub answers `NeedCatchup` and
+the swarm fetches the missing blocks from the peer that relayed it. Before
+this section, the operator then had nothing to vote on at that height.
+
+- The operator keeps the admitted proposal, unverified and in memory
+  (`state/deferred_v5.rs`). It does the same while it has no replica yet
+  and bootstraps.
+- It replays the kept proposals for tip + 1 after each catch-up window or
+  bootstrap it applies, and after every v5 message it ingests. A replay
+  runs the hub's full checks against the replica as it is then, and votes
+  under section 2. A proposal for a height already decided is dropped
+  without signing anything.
+- It keeps one entry per proposer: the newest height, and at one height the
+  first proposal, as the hub does. The sender must be the proposer, and
+  only admitted members get this far. At most 64 entries; a full store gives
+  way only to a proposal above its lowest entry. A Byzantine member can
+  displace only its own entry.
+- A restart drops the kept proposals.
+
+Not covered: the hub rejects votes above tip + 1, so a lagging operator
+drops the other validators' votes for the height it later votes on. Its
+vote still reaches them and can complete their certificate. Its own
+replica commits that height only through a later catch-up. Gossipsub also
+scores those rejected votes against the honest peer that relayed them;
+that predates this ADR.
+
 ## Rejected alternatives
 
 - **Derive the consensus key from the operator identity key.** Couples two
@@ -160,8 +189,9 @@ vote that was never produced is retried when the proposal arrives again
 | Area | Change |
 |---|---|
 | `crates/chain/src/sync_v5.rs` | `ChainSyncHubV5::proposal(height, hash)`: read a pending proposal; a proposal must carry only the proposer's signature |
-| `services/operator/src/state/methods_chain.rs` | consensus-key load or create under a lock file; owner-only restriction on load; `chain_validator_key_v5`; `chain_vote_v5`; `ingest_and_vote_chain_msg_v5`; vote lock under a lock file |
-| `services/operator/src/swarm/mod.rs` | vote on an accepted or repeated pending proposal, publish after the proposal is relayed |
+| `services/operator/src/state/methods_chain.rs` | consensus-key load or create under a lock file; owner-only restriction on load; `chain_validator_key_v5`; `chain_vote_v5`; `ingest_and_vote_chain_msg_v5`; `replay_deferred_chain_v5`; vote lock under a lock file |
+| `services/operator/src/state/deferred_v5.rs` | proposals kept while the replica is behind (section 5) |
+| `services/operator/src/swarm/mod.rs` | vote on an accepted or repeated pending proposal, publish after the proposal is relayed; replay kept proposals after each catch-up window or bootstrap |
 | `services/operator/src/main.rs` | v5 validator id in the startup banner |
 
 ## Test plan
@@ -185,6 +215,17 @@ vote that was never produced is retried when the proposal arrives again
 8. Eight threads creating one seed at once all get the seed on disk. An
    existing seed is restricted on load: the Unix mode test runs only on
    Unix, the Windows ACL test only on Windows.
+9. A proposal that arrives ahead of the tip, or before a bootstrap, gets the
+   vote once the replica reaches its parent. One for a height that was
+   decided otherwise is dropped, and nothing is signed or locked
+   (`chain_v5_votes`).
+10. A validator one block behind catches up from the relaying peer, replays
+    the proposal and votes; height 2 certifies only with that vote
+    (`swarm_chain::v5_operator_behind_votes_after_catching_up`).
+11. The store keeps only proposals ahead of the tip from their proposer,
+    one per proposer at its newest height; it drops decided heights, keeps
+    arrival order, and when full gives way only to a higher proposal
+    (`state::deferred_v5` unit tests).
 
 ## Rollback
 

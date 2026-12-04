@@ -205,26 +205,182 @@ fn vote_is_retried_when_a_pending_proposal_arrives_again() {
         block: block.clone(),
     });
     let proposer = signers[1].validator_id();
-    let (outcome, vote) = state.ingest_and_vote_chain_msg_v5(proposer, msg.clone());
+    let (outcome, votes) = state.ingest_and_vote_chain_msg_v5(proposer, msg.clone());
     assert!(matches!(
         outcome,
         IngestOutcome::ProposalAccepted { height: 1, .. }
     ));
-    assert!(vote.is_none(), "an unreadable lock refuses the vote");
+    assert!(votes.is_empty(), "an unreadable lock refuses the vote");
 
     std::fs::remove_file(dir.join(V5_VOTE_LOCK_FILE)).unwrap();
-    let (outcome, vote) = state.ingest_and_vote_chain_msg_v5(proposer, msg.clone());
+    let (outcome, votes) = state.ingest_and_vote_chain_msg_v5(proposer, msg.clone());
     assert!(matches!(outcome, IngestOutcome::Duplicate));
-    let vote = vote.expect("the repeated proposal gets the vote");
+    assert_eq!(votes.len(), 1, "the repeated proposal gets the vote");
     assert_eq!(
-        opened_vote(&vote, &set).header.block_hash(),
+        opened_vote(&votes[0], &set).header.block_hash(),
         block.header.block_hash()
     );
-    let (_, vote) = state.ingest_and_vote_chain_msg_v5(proposer, msg);
-    assert!(vote.is_none(), "one vote per height");
+    let (_, votes) = state.ingest_and_vote_chain_msg_v5(proposer, msg);
+    assert!(votes.is_empty(), "one vote per height");
 
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A second replica of the same chain in its own directory, so a test can
+/// build certified blocks and later proposals without touching the
+/// operator's.
+fn scratch_ledger(signers: &[HybridConsensusSigner]) -> (PathBuf, SovereignLedgerV5) {
+    let dir = fresh_dir("scratch");
+    persist_genesis(&dir, signers);
+    let ledger = SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, dir.join("chain")).unwrap();
+    (dir, ledger)
+}
+
+/// Extends `ledger` by one block from `proposer`, endorsed by `endorsers`
+/// at the header time, and returns the certified block.
+fn certify_next(
+    ledger: &mut SovereignLedgerV5,
+    proposer: &HybridConsensusSigner,
+    endorsers: &[&HybridConsensusSigner],
+) -> CipherChainBlockV5 {
+    let mut block = next_proposal(ledger, proposer);
+    for signer in endorsers {
+        let sig = signer.sign_header(&block.header).unwrap();
+        block.header.hybrid_signatures.push(sig);
+    }
+    block
+        .header
+        .hybrid_signatures
+        .sort_by_key(|sig| sig.validator);
+    ledger.commit_block(block.clone()).unwrap();
+    block
+}
+
+fn next_proposal(
+    ledger: &SovereignLedgerV5,
+    proposer: &HybridConsensusSigner,
+) -> CipherChainBlockV5 {
+    let parent_ms = ledger.latest_block().header.timestamp_ms;
+    ledger
+        .propose_block(proposer, vec![], parent_ms + 1, None)
+        .unwrap()
+}
+
+fn proposal_msg(block: &CipherChainBlockV5) -> ChainSyncMsgV5 {
+    ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+        block: block.clone(),
+    })
+}
+
+/// Review finding 9 on #118: a proposal that arrives while the operator is
+/// behind is kept, and gets the vote once catch-up reaches its parent.
+#[test]
+fn proposal_ahead_of_the_tip_gets_the_vote_after_catch_up() {
+    let (seeds, signers) = signers(4);
+    let set = set(&signers);
+    let dir = fresh_dir("ahead");
+    let state = open_state(&dir, Some(seeds[0]));
+    persist_genesis(&dir, &signers);
+    state.set_chain_validators_v5(set.clone());
+    let (scratch, mut ledger) = scratch_ledger(&signers);
+    let first = certify_next(&mut ledger, &signers[1], &[&signers[2], &signers[3]]);
+    let second = next_proposal(&ledger, &signers[2]);
+
+    let (outcome, votes) =
+        state.ingest_and_vote_chain_msg_v5(signers[2].validator_id(), proposal_msg(&second));
+    assert!(matches!(
+        outcome,
+        IngestOutcome::NeedCatchup {
+            height: 2,
+            latest: 0
+        }
+    ));
+    assert!(votes.is_empty());
+    assert!(state.replay_deferred_chain_v5().is_empty(), "still behind");
+
+    assert_eq!(state.chain_catchup_v5(vec![first]), Ok(1));
+    let votes = state.replay_deferred_chain_v5();
+    assert_eq!(votes.len(), 1, "the kept proposal gets the vote");
+    assert_eq!(
+        opened_vote(&votes[0], &set).header.block_hash(),
+        second.header.block_hash()
+    );
+    assert!(state.replay_deferred_chain_v5().is_empty(), "replayed once");
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// A kept proposal for a height that catch-up shows was decided otherwise
+/// is dropped, and nothing is signed or locked for it.
+#[test]
+fn kept_proposal_is_dropped_once_its_height_is_decided() {
+    let (seeds, signers) = signers(4);
+    let dir = fresh_dir("decided");
+    let state = open_state(&dir, Some(seeds[0]));
+    persist_genesis(&dir, &signers);
+    state.set_chain_validators_v5(set(&signers));
+    let (scratch, mut ledger) = scratch_ledger(&signers);
+    let first = certify_next(&mut ledger, &signers[1], &[&signers[2], &signers[3]]);
+    let losing = next_proposal(&ledger, &signers[2]);
+    let decided = certify_next(&mut ledger, &signers[3], &[&signers[1], &signers[2]]);
+    assert_ne!(losing.header.block_hash(), decided.header.block_hash());
+
+    let (outcome, _) =
+        state.ingest_and_vote_chain_msg_v5(signers[2].validator_id(), proposal_msg(&losing));
+    assert!(matches!(outcome, IngestOutcome::NeedCatchup { .. }));
+    assert_eq!(state.chain_catchup_v5(vec![first, decided]), Ok(2));
+    assert!(state.replay_deferred_chain_v5().is_empty());
+    assert!(!dir.join(V5_VOTE_LOCK_FILE).exists());
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// An operator with no replica yet keeps the proposal that makes it
+/// bootstrap, and votes on it once the bootstrap reaches its parent.
+#[test]
+fn proposal_received_before_bootstrap_gets_the_vote_after_it() {
+    let (seeds, signers) = signers(4);
+    let set = set(&signers);
+    let (scratch, mut ledger) = scratch_ledger(&signers);
+    let first = certify_next(&mut ledger, &signers[1], &[&signers[2], &signers[3]]);
+    let second = next_proposal(&ledger, &signers[2]);
+
+    // A peer that holds block 1 serves the origin.
+    let peer_dir = fresh_dir("origin");
+    let peer = open_state(&peer_dir, None);
+    persist_genesis(&peer_dir, &signers);
+    peer.set_chain_validators_v5(set.clone());
+    assert_eq!(peer.chain_catchup_v5(vec![first]), Ok(1));
+
+    // The operator holds only the pinned set.
+    let dir = fresh_dir("fresh");
+    let state = open_state(&dir, Some(seeds[0]));
+    state.set_chain_validators_v5(set.clone());
+    assert_eq!(state.chain_hub_height_v5(), None);
+    let (outcome, votes) =
+        state.ingest_and_vote_chain_msg_v5(signers[2].validator_id(), proposal_msg(&second));
+    assert!(matches!(outcome, IngestOutcome::Rejected(_)), "no replica");
+    assert!(votes.is_empty());
+
+    let (initial_state, blocks) = peer.chain_origin_v5().expect("peer serves its origin");
+    assert_eq!(state.chain_bootstrap_v5(initial_state, blocks), Ok(1));
+    let votes = state.replay_deferred_chain_v5();
+    assert_eq!(votes.len(), 1, "the kept proposal gets the vote");
+    assert_eq!(
+        opened_vote(&votes[0], &set).header.block_hash(),
+        second.header.block_hash()
+    );
+
+    drop(state);
+    drop(peer);
+    for dir in [dir, peer_dir, scratch] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Two operator processes on one data directory must not both pass the

@@ -1031,9 +1031,10 @@ struct ChainVerdictV5 {
     /// Fetch target: the claimed height when the v5 replica is behind
     /// (`NeedCatchup`) or does not exist yet (bootstrap).
     catchup: Option<u64>,
-    /// This operator's sealed vote for the proposal just accepted, to
-    /// publish on the v5 topic (CHAIN-06).
-    vote: Option<Vec<u8>>,
+    /// This operator's sealed votes to publish on the v5 topic (CHAIN-06):
+    /// for the proposal just accepted, and for any kept proposal that the
+    /// message let it replay.
+    votes: Vec<ciphervault_chain::ChainSyncEnvelopeV5>,
 }
 
 impl ChainVerdictV5 {
@@ -1041,7 +1042,7 @@ impl ChainVerdictV5 {
         Self {
             acceptance,
             catchup: None,
-            vote: None,
+            votes: Vec::new(),
         }
     }
 }
@@ -1077,18 +1078,22 @@ fn accept_chain_message_v5(
     };
     // No replica yet: relay well-formed v5 traffic without consensus effect,
     // and report the claimed height so the node bootstraps (CHAIN-05). The
-    // envelope already passed admission under the pinned set.
+    // envelope already passed admission under the pinned set. Ingest keeps
+    // a proposal for replay after the bootstrap (ADR-018) and refuses the
+    // rest.
     if state.chain_hub_height_v5().is_none() {
         stats.accepted += 1;
+        let height = msg.height();
+        let _ = state.ingest_chain_msg_v5(sender, msg);
         return ChainVerdictV5 {
-            catchup: Some(msg.height()),
+            catchup: Some(height),
             ..ChainVerdictV5::new(MessageAcceptance::Accept)
         };
     }
     // An accepted proposal, or a repeated copy of one still pending that
-    // this operator has not endorsed, gets its vote (ADR-018).
-    let (outcome, vote) = state.ingest_and_vote_chain_msg_v5(sender, msg);
-    let vote = vote.and_then(|envelope| serde_json::to_vec(&envelope).ok());
+    // this operator has not endorsed, gets its vote (ADR-018). So does a
+    // kept proposal that this message lets the replica reach.
+    let (outcome, votes) = state.ingest_and_vote_chain_msg_v5(sender, msg);
     match outcome {
         IngestOutcome::ProposalAccepted { .. }
         | IngestOutcome::Committed { .. }
@@ -1098,7 +1103,7 @@ fn accept_chain_message_v5(
         | IngestOutcome::Stale => {
             stats.accepted += 1;
             ChainVerdictV5 {
-                vote,
+                votes,
                 ..ChainVerdictV5::new(MessageAcceptance::Accept)
             }
         }
@@ -1106,12 +1111,34 @@ fn accept_chain_message_v5(
             stats.accepted += 1;
             ChainVerdictV5 {
                 catchup: Some(height),
+                votes,
                 ..ChainVerdictV5::new(MessageAcceptance::Accept)
             }
         }
         IngestOutcome::ForkRejected { .. } | IngestOutcome::Rejected(_) => {
             stats.rejected += 1;
-            ChainVerdictV5::new(MessageAcceptance::Reject)
+            ChainVerdictV5 {
+                votes,
+                ..ChainVerdictV5::new(MessageAcceptance::Reject)
+            }
+        }
+    }
+}
+
+/// Publishes this operator's sealed v5 votes on the v5 topic. A failed
+/// publish loses that endorsement (the lock stays); the height can still
+/// certify with the other validators.
+fn publish_chain_votes_v5(
+    swarm: &mut Swarm<Behaviour>,
+    votes: Vec<ciphervault_chain::ChainSyncEnvelopeV5>,
+) {
+    let topic = libp2p::gossipsub::IdentTopic::new(ciphervault_chain::CHAIN_SYNC_V5_TOPIC);
+    for vote in votes {
+        let Ok(raw) = serde_json::to_vec(&vote) else {
+            continue;
+        };
+        if let Err(e) = swarm.behaviour_mut().gossipsub.publish(topic.clone(), raw) {
+            eprintln!("swarm: v5 vote publish failed: {e}");
         }
     }
 }
@@ -1214,6 +1241,9 @@ fn handle_chain_catchup_v5_response(
         }
         _ => return,
     };
+    // A proposal that arrived ahead of the replica may now extend its tip
+    // (ADR-018): replay it and publish the vote.
+    publish_chain_votes_v5(swarm, state.replay_deferred_chain_v5());
     if window == behaviour::CHAIN_BLOCKS_V5_WINDOW && height < fetch.target {
         fetch.origin = false;
         fetch.from_height = height + 1;
@@ -1967,13 +1997,13 @@ async fn handle_swarm_event(
                     libp2p::gossipsub::IdentTopic::new(ciphervault_chain::CHAIN_SYNC_V5_TOPIC)
                         .hash();
                 let mut catchup_v5_target = None;
-                let mut vote_v5 = None;
+                let mut votes_v5 = Vec::new();
                 let (acceptance, backfill_target) = if message.topic == chain_hash {
                     accept_chain_message(state, loop_state, &message.data)
                 } else if message.topic == chain_v5_hash {
                     let verdict = accept_chain_message_v5(state, loop_state, &message.data);
                     catchup_v5_target = verdict.catchup;
-                    vote_v5 = verdict.vote;
+                    votes_v5 = verdict.votes;
                     (verdict.acceptance, None)
                 } else {
                     (
@@ -1992,16 +2022,8 @@ async fn handle_swarm_event(
                     .behaviour_mut()
                     .gossipsub
                     .report_message_validation_result(&message_id, &propagation_source, acceptance);
-                // Our vote leaves after the proposal it endorses is relayed.
-                // A failed publish loses this endorsement (the lock stays);
-                // the height can still certify with the other validators.
-                if let Some(vote) = vote_v5 {
-                    let topic =
-                        libp2p::gossipsub::IdentTopic::new(ciphervault_chain::CHAIN_SYNC_V5_TOPIC);
-                    if let Err(e) = swarm.behaviour_mut().gossipsub.publish(topic, vote) {
-                        eprintln!("swarm: v5 vote publish failed: {e}");
-                    }
-                }
+                // Our votes leave after the proposal they endorse is relayed.
+                publish_chain_votes_v5(swarm, votes_v5);
             }
         }
         SwarmEvent::Behaviour(behaviour::BehaviourEvent::Mdns(mdns_event)) => {

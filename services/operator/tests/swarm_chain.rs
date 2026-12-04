@@ -1123,3 +1123,80 @@ async fn v5_operators_vote_proposals_into_blocks() {
         assert_eq!(tip(&state_a), tip(&state_r));
     }
 }
+
+/// ADR-018, review finding 9 on #118: a validator one block behind gets a
+/// proposal it cannot check yet. It catches up from the peer that relayed
+/// it, then replays the proposal and votes.
+///
+/// Four validators, quorum 3: operators A and B, a third validator that is
+/// offline, and a device key that proposes. Block 1 is already on B and the
+/// relay, not on A. Height 2 then certifies only with A's vote: the
+/// device's endorsement and B's make two.
+#[tokio::test]
+async fn v5_operator_behind_votes_after_catching_up() {
+    let seeds = v5_vote_seeds(4);
+    let signers: Vec<HybridConsensusSigner> = seeds
+        .iter()
+        .map(|(ed, ml)| HybridConsensusSigner::from_seeds(*ed, *ml))
+        .collect();
+    let set = ValidatorSetV5::new(
+        signers
+            .iter()
+            .map(HybridConsensusSigner::validator_key)
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(set.quorum_threshold(), 3);
+    let device = &signers[3];
+
+    let (node_a, state_a) = boot_node_with("chain-op-v5-behind-a", Some(seeds[0])).await;
+    let (node_b, state_b) = boot_node_with("chain-op-v5-behind-b", Some(seeds[1])).await;
+    let (relay, state_r) = boot_node("chain-op-v5-behind-relay").await;
+    for (node, state) in [(&node_a, &state_a), (&node_b, &state_b), (&relay, &state_r)] {
+        install_v5_genesis(node, state, &signers, &set).await;
+    }
+
+    let ledger =
+        SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, state_r.data_dir.join("chain")).unwrap();
+    let parent_ms = ledger.latest_block().header.timestamp_ms;
+    let first = certify_v5(
+        ledger
+            .propose_block(device, vec![], parent_ms + 1, None)
+            .unwrap(),
+        &[&signers[1], &signers[2]],
+    );
+    for state in [&state_b, &state_r] {
+        assert_eq!(state.chain_catchup_v5(vec![first.clone()]), Ok(1));
+    }
+    assert_eq!(state_a.chain_hub_height_v5(), Some(0));
+
+    dial_and_wait(&relay, &node_a).await;
+    dial_and_wait(&relay, &node_b).await;
+    dial_and_wait(&node_a, &node_b).await;
+
+    let ledger =
+        SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, state_r.data_dir.join("chain")).unwrap();
+    assert_eq!(ledger.height(), 1);
+    let parent_ms = ledger.latest_block().header.timestamp_ms;
+    let block = ledger
+        .propose_block(device, vec![], parent_ms + 1, None)
+        .unwrap();
+    let msg = ChainSyncMsgV5::Proposal(ProposalMsgV5 { block });
+    state_r.ingest_chain_msg_v5(device.validator_id(), msg.clone());
+    let raw = serde_json::to_vec(&ChainSyncEnvelopeV5::seal(device, msg).unwrap()).unwrap();
+    publish_chain_v5_until_ok(&relay, raw).await;
+
+    for state in [&state_b, &state_r] {
+        wait_v5_height(state, 2).await;
+        let decided = &state.chain_block_range_v5(2, 1)[0];
+        assert!(
+            decided
+                .header
+                .hybrid_signatures
+                .iter()
+                .any(|sig| sig.validator == signers[0].validator_id()),
+            "height 2 carries A's endorsement"
+        );
+    }
+    assert!(state_a.chain_hub_height_v5() >= Some(1), "A caught up");
+}

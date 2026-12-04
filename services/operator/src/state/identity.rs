@@ -200,4 +200,7 @@ pub struct ChainSyncSlot {
 pub struct ChainSyncSlotV5 {
     pub validators: Option<ValidatorSetV5>,
     pub hub: Option<ChainSyncHubV5>,
+    /// Admitted proposals that arrived ahead of the replica, replayed once
+    /// it reaches their parent (ADR-018).
+    pub(crate) deferred_proposals: super::deferred_v5::DeferredProposalsV5,
 }

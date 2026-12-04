@@ -61,6 +61,9 @@ v1-v4 blocks until the explicit activation boundary.
   that validator key if anyone else had access.
 - The hub refuses a proposal that carries any signature other than its
   proposer's.
+- An operator that is behind keeps an admitted proposal it cannot check
+  yet, in memory and at most one per proposer. It votes on it once
+  catch-up or bootstrap reaches its parent. A restart drops it.
 - `chain activate-pq` is the local single-validator activation path. It links
   the activation block to the v4 parent and reuses the v4 state root.
 - Multi-party v5 activation still requires the signature ceremony; do not

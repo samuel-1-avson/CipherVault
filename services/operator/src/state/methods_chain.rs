@@ -357,22 +357,36 @@ impl OperatorState {
         }
     }
 
-    /// Feeds an admitted v5 message to the v5 hub.
+    /// Feeds an admitted v5 message to the v5 hub. A proposal the replica
+    /// cannot check yet, because it is ahead of the tip or there is no
+    /// replica, is kept for `replay_deferred_chain_v5` (ADR-018).
     pub fn ingest_chain_msg_v5(
         &self,
         sender: [u8; 32],
         msg: ciphervault_chain::ChainSyncMsgV5,
     ) -> ciphervault_chain::sync::IngestOutcome {
         use ciphervault_chain::sync::IngestOutcome;
-        let mut slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        use ciphervault_chain::ChainSyncMsgV5;
+        let mut guard = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        let slot = &mut *guard;
         let Some(hub) = slot.hub.as_mut() else {
+            if let ChainSyncMsgV5::Proposal(proposal) = msg {
+                slot.deferred_proposals.defer(None, sender, proposal.block);
+            }
             return IngestOutcome::Rejected(
                 "no v5 chain replica: initialize the v5 chain first".to_string(),
             );
         };
+        let tip = hub.ledger().height();
         let outcome = hub.ingest_msg(sender, &msg);
         if matches!(outcome, IngestOutcome::Committed { .. }) {
             slot.validators = Some(hub.ledger().validator_set().clone());
+        }
+        if let (IngestOutcome::NeedCatchup { .. }, ChainSyncMsgV5::Proposal(proposal)) =
+            (&outcome, msg)
+        {
+            slot.deferred_proposals
+                .defer(Some(tip), sender, proposal.block);
         }
         outcome
     }
@@ -598,8 +612,60 @@ impl OperatorState {
     /// is now pending: a new one, or a repeated copy of one this operator
     /// has not endorsed yet. The repeat retries a vote that failed before,
     /// for example on an unreadable lock; `chain_vote_v5` still sends at
-    /// most one vote per height. Gossip and the HTTP publish route use it.
+    /// most one vote per height. Then replays any proposal kept while the
+    /// replica was behind (`replay_deferred_chain_v5`). Returns the outcome
+    /// for `msg` and every vote to publish. Gossip and the HTTP publish
+    /// route use it.
     pub fn ingest_and_vote_chain_msg_v5(
+        &self,
+        sender: [u8; 32],
+        msg: ciphervault_chain::ChainSyncMsgV5,
+    ) -> (
+        ciphervault_chain::sync::IngestOutcome,
+        Vec<ciphervault_chain::ChainSyncEnvelopeV5>,
+    ) {
+        let (outcome, vote) = self.ingest_and_vote_one_chain_msg_v5(sender, msg);
+        let mut votes: Vec<_> = vote.into_iter().collect();
+        votes.extend(self.replay_deferred_chain_v5());
+        (outcome, votes)
+    }
+
+    /// Replays the proposals this operator kept because they arrived ahead
+    /// of its replica (ADR-018), once the replica has reached their parent
+    /// by catch-up, bootstrap or commit. Each one goes through the hub's
+    /// full checks against the replica as it is now, and gets a vote under
+    /// the usual rules. Proposals for decided heights are dropped. Returns
+    /// the votes to publish.
+    pub fn replay_deferred_chain_v5(&self) -> Vec<ciphervault_chain::ChainSyncEnvelopeV5> {
+        use ciphervault_chain::{ChainSyncMsgV5, ProposalMsgV5};
+        let mut votes = Vec::new();
+        loop {
+            let (tip, ready) = {
+                let mut guard = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+                let slot = &mut *guard;
+                let Some(hub) = slot.hub.as_ref() else {
+                    return votes;
+                };
+                let tip = hub.ledger().height();
+                (tip, slot.deferred_proposals.take_ready(tip))
+            };
+            if ready.is_empty() {
+                return votes;
+            }
+            for kept in ready {
+                let msg = ChainSyncMsgV5::Proposal(ProposalMsgV5 { block: kept.block });
+                let (_, vote) = self.ingest_and_vote_one_chain_msg_v5(kept.sender, msg);
+                votes.extend(vote);
+            }
+            // A replayed proposal can commit at once (its votes were already
+            // collected), which may make the next kept height ready.
+            if self.chain_hub_height_v5() == Some(tip) {
+                return votes;
+            }
+        }
+    }
+
+    fn ingest_and_vote_one_chain_msg_v5(
         &self,
         sender: [u8; 32],
         msg: ciphervault_chain::ChainSyncMsgV5,

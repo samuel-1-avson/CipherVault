@@ -30,6 +30,7 @@ use ciphervault_storage::vouchers::{VoucherLedger, WriteVoucher};
 use ciphervault_storage::StorageError;
 use sha2::{Digest, Sha256};
 
+mod deferred_v5;
 mod identity;
 mod limits;
 mod methods_chain;
