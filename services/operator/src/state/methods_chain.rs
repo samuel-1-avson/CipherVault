@@ -398,6 +398,45 @@ impl OperatorState {
         slot.hub.as_ref().map(|hub| hub.ledger().height())
     }
 
+    /// Serves a v5 catch-up window: committed blocks from `from_height` in
+    /// height order, at most `limit` and at most
+    /// [`crate::swarm::behaviour::CHAIN_BLOCKS_V5_WINDOW`]. Empty without a
+    /// v5 replica.
+    pub fn chain_block_range_v5(
+        &self,
+        from_height: u64,
+        limit: u64,
+    ) -> Vec<ciphervault_chain::CipherChainBlockV5> {
+        let slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        let Some(hub) = slot.hub.as_ref() else {
+            return Vec::new();
+        };
+        let limit = limit.min(crate::swarm::behaviour::CHAIN_BLOCKS_V5_WINDOW) as usize;
+        let blocks = hub.ledger().blocks();
+        let start = blocks.partition_point(|block| block.header.height < from_height);
+        blocks[start..].iter().take(limit).cloned().collect()
+    }
+
+    /// Applies a v5 catch-up window fetched from a peer (CHAIN-05). The
+    /// blocks are untrusted: the hub commits only blocks that extend its tip
+    /// under a quorum of the set derived from local history, and persists
+    /// each one. Progress before a failing block is kept, since each block
+    /// was certified on its own. Admission follows any rotation the window
+    /// committed. Returns the new height.
+    pub fn chain_catchup_v5(
+        &self,
+        blocks: Vec<ciphervault_chain::CipherChainBlockV5>,
+    ) -> Result<u64, String> {
+        let mut slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        let Some(hub) = slot.hub.as_mut() else {
+            return Err("no v5 chain replica".to_string());
+        };
+        let result = hub.catch_up(blocks).map_err(|e| e.to_string());
+        let set = hub.ledger().validator_set().clone();
+        slot.validators = Some(set);
+        result
+    }
+
     /// Whether the v5 hub holds a complete replica.
     pub fn chain_hub_complete_v5(&self) -> bool {
         let slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");

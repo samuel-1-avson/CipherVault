@@ -348,6 +348,19 @@ struct ChainBackfillFetch {
     genesis: Option<Vec<[u8; 32]>>,
 }
 
+/// In-flight v5 catch-up (CHAIN-05): sequential `GetChainBlocksV5` windows
+/// from one peer, each applied as it arrives. One fetch at a time; a failed
+/// or rejected window ends the fetch and the next `NeedCatchup` retries.
+#[derive(Debug)]
+struct ChainCatchupV5Fetch {
+    peer: PeerId,
+    /// Height the triggering message claimed. It is unverified: it only
+    /// bounds how far this fetch keeps asking.
+    target: u64,
+    /// First height of the window in flight.
+    from_height: u64,
+}
+
 /// Mutable event-loop state, bundled so the swarm event handler stays under
 /// the argument-count lint as behaviours keep landing.
 struct LoopState {
@@ -367,6 +380,8 @@ struct LoopState {
     chain_stats: ChainStats,
     /// In-flight chain backfill fetch keyed by outbound request id.
     pending_chain_backfill: HashMap<OutboundRequestId, ChainBackfillFetch>,
+    /// In-flight v5 catch-up fetch keyed by outbound request id.
+    pending_chain_catchup_v5: HashMap<OutboundRequestId, ChainCatchupV5Fetch>,
 }
 
 impl Default for LoopState {
@@ -391,6 +406,7 @@ impl Default for LoopState {
             repair: RepairState::new(RepairConfig::default()),
             chain_stats: ChainStats::default(),
             pending_chain_backfill: HashMap::new(),
+            pending_chain_catchup_v5: HashMap::new(),
         }
     }
 }
@@ -1006,11 +1022,13 @@ fn accept_chain_message(
 }
 
 /// Classifies one inbound v5 chain-sync payload and feeds the v5 hub.
+/// Returns the gossipsub verdict plus a catch-up target when the v5
+/// replica is behind (`NeedCatchup`).
 fn accept_chain_message_v5(
     state: &OperatorState,
     loop_state: &mut LoopState,
     data: &[u8],
-) -> libp2p::gossipsub::MessageAcceptance {
+) -> (libp2p::gossipsub::MessageAcceptance, Option<u64>) {
     use crate::state::ChainAdmissionV5;
     use ciphervault_chain::sync::IngestOutcome;
     use libp2p::gossipsub::MessageAcceptance;
@@ -1019,24 +1037,24 @@ fn accept_chain_message_v5(
         Ok(envelope) => envelope,
         Err(_) => {
             stats.rejected += 1;
-            return MessageAcceptance::Reject;
+            return (MessageAcceptance::Reject, None);
         }
     };
     let (sender, msg) = match state.admit_chain_envelope_v5(&envelope) {
         ChainAdmissionV5::Admitted { sender, msg } => (sender, msg),
         ChainAdmissionV5::Reject(_) => {
             stats.rejected += 1;
-            return MessageAcceptance::Reject;
+            return (MessageAcceptance::Reject, None);
         }
         ChainAdmissionV5::Ignore => {
             stats.ignored += 1;
-            return MessageAcceptance::Ignore;
+            return (MessageAcceptance::Ignore, None);
         }
     };
     // No replica yet: relay well-formed v5 traffic without consensus effect.
     if state.chain_hub_height_v5().is_none() {
         stats.accepted += 1;
-        return MessageAcceptance::Accept;
+        return (MessageAcceptance::Accept, None);
     }
     match state.ingest_chain_msg_v5(sender, msg) {
         IngestOutcome::Committed { .. }
@@ -1044,15 +1062,100 @@ fn accept_chain_message_v5(
         | IngestOutcome::VoteCollected { .. }
         | IngestOutcome::Duplicate
         | IngestOutcome::EquivocationDetected(_)
-        | IngestOutcome::Stale
-        | IngestOutcome::NeedCatchup { .. } => {
+        | IngestOutcome::Stale => {
             stats.accepted += 1;
-            MessageAcceptance::Accept
+            (MessageAcceptance::Accept, None)
+        }
+        IngestOutcome::NeedCatchup { height, .. } => {
+            stats.accepted += 1;
+            (MessageAcceptance::Accept, Some(height))
         }
         IngestOutcome::ForkRejected { .. } | IngestOutcome::Rejected(_) => {
             stats.rejected += 1;
-            MessageAcceptance::Reject
+            (MessageAcceptance::Reject, None)
         }
+    }
+}
+
+/// Starts a v5 catch-up from one peer unless one is in flight: asks for the
+/// window after the local tip. Single-peer, single-flight.
+fn start_chain_catchup_v5(
+    swarm: &mut Swarm<Behaviour>,
+    state: &OperatorState,
+    loop_state: &mut LoopState,
+    peer: PeerId,
+    target: u64,
+) {
+    if !loop_state.pending_chain_catchup_v5.is_empty() {
+        return;
+    }
+    let Some(height) = state.chain_hub_height_v5() else {
+        return;
+    };
+    if height >= target {
+        return;
+    }
+    request_chain_catchup_v5_window(
+        swarm,
+        loop_state,
+        ChainCatchupV5Fetch {
+            peer,
+            target,
+            from_height: height + 1,
+        },
+    );
+}
+
+fn request_chain_catchup_v5_window(
+    swarm: &mut Swarm<Behaviour>,
+    loop_state: &mut LoopState,
+    fetch: ChainCatchupV5Fetch,
+) {
+    let request = OperatorRpcRequest {
+        auth: P2pAuth::default(),
+        body: OperatorRpcBody::GetChainBlocksV5 {
+            from_height: fetch.from_height,
+            limit: behaviour::CHAIN_BLOCKS_V5_WINDOW,
+        },
+    };
+    let request_id = swarm.behaviour_mut().rpc.send_request(&fetch.peer, request);
+    loop_state
+        .pending_chain_catchup_v5
+        .insert(request_id, fetch);
+}
+
+/// Applies one v5 catch-up window, then asks for the next one while the
+/// peer keeps serving full windows below the target. The hub verifies
+/// every block. The fetch ends, and the next `NeedCatchup` retries, on an
+/// oversized, empty or rejected window, on a window that did not reach the
+/// requested height, and after a short final window.
+fn handle_chain_catchup_v5_response(
+    swarm: &mut Swarm<Behaviour>,
+    state: &OperatorState,
+    loop_state: &mut LoopState,
+    request_id: OutboundRequestId,
+    response: OperatorRpcResponse,
+) {
+    let Some(mut fetch) = loop_state.pending_chain_catchup_v5.remove(&request_id) else {
+        return;
+    };
+    let OperatorRpcResponse::ChainBlocksV5 { blocks } = response else {
+        return;
+    };
+    let window = blocks.len() as u64;
+    if window == 0 || window > behaviour::CHAIN_BLOCKS_V5_WINDOW {
+        return;
+    }
+    let Ok(height) = state.chain_catchup_v5(blocks) else {
+        return;
+    };
+    // No progress means the peer ignored `from_height`: stop asking it.
+    if height < fetch.from_height {
+        return;
+    }
+    if window == behaviour::CHAIN_BLOCKS_V5_WINDOW && height < fetch.target {
+        fetch.from_height = height + 1;
+        request_chain_catchup_v5_window(swarm, loop_state, fetch);
     }
 }
 
@@ -1743,6 +1846,15 @@ async fn handle_swarm_event(
                             );
                             return;
                         }
+                        if loop_state
+                            .pending_chain_catchup_v5
+                            .contains_key(&request_id)
+                        {
+                            handle_chain_catchup_v5_response(
+                                swarm, state, loop_state, request_id, response,
+                            );
+                            return;
+                        }
                         if let Some(cid) = loop_state.repair.inflight.remove(&request_id) {
                             handle_repair_response(state, loop_state, cid, &response);
                             return;
@@ -1755,8 +1867,10 @@ async fn handle_swarm_event(
                 ReqEvent::OutboundFailure {
                     request_id, error, ..
                 } => {
-                    // Dropped backfill fetches retry on the next NeedCatchup.
+                    // Dropped backfill and v5 catch-up fetches retry on the
+                    // next NeedCatchup.
                     loop_state.pending_chain_backfill.remove(&request_id);
+                    loop_state.pending_chain_catchup_v5.remove(&request_id);
                     if let Some(cid) = loop_state.repair.inflight.remove(&request_id) {
                         // Transport failure (peer gone mid-push): paced
                         // retry; the next assessment sees new membership.
@@ -1790,13 +1904,14 @@ async fn handle_swarm_event(
                 let chain_v5_hash =
                     libp2p::gossipsub::IdentTopic::new(ciphervault_chain::CHAIN_SYNC_V5_TOPIC)
                         .hash();
+                let mut catchup_v5_target = None;
                 let (acceptance, backfill_target) = if message.topic == chain_hash {
                     accept_chain_message(state, loop_state, &message.data)
                 } else if message.topic == chain_v5_hash {
-                    (
-                        accept_chain_message_v5(state, loop_state, &message.data),
-                        None,
-                    )
+                    let (acceptance, target) =
+                        accept_chain_message_v5(state, loop_state, &message.data);
+                    catchup_v5_target = target;
+                    (acceptance, None)
                 } else {
                     (
                         accept_control_message(state, loop_state, &message.data),
@@ -1806,6 +1921,9 @@ async fn handle_swarm_event(
                 let fetch = backfill_target.or_else(|| state.chain_needs_backfill());
                 if let Some(target) = fetch {
                     start_chain_backfill(swarm, loop_state, propagation_source, target);
+                }
+                if let Some(target) = catchup_v5_target {
+                    start_chain_catchup_v5(swarm, state, loop_state, propagation_source, target);
                 }
                 swarm
                     .behaviour_mut()

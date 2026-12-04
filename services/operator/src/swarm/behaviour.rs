@@ -19,7 +19,7 @@ use libp2p::{
 use serde::{Deserialize, Serialize};
 
 use ciphervault_chain::sync::CHAIN_SYNC_TOPIC;
-use ciphervault_chain::{CipherChainBlock, CHAIN_SYNC_V5_TOPIC};
+use ciphervault_chain::{CipherChainBlock, CipherChainBlockV5, CHAIN_SYNC_V5_TOPIC};
 use ciphervault_storage::types::{
     ChallengeRequest, ChallengeResponse, LeaseReceipt, OperatorInfo, PeerDescriptor,
     PendingApprovalChallenge, ProofOfStorageReceipt, SessionRequest, SessionResponse,
@@ -33,6 +33,11 @@ pub const OPERATOR_PROTOCOL: &str = "/ciphervault/operator/1.0.0";
 pub const RPC_REQUEST_SIZE_MAXIMUM: u64 = 8 * 1024 * 1024;
 /// Response size cap: 16 MiB recovery readbacks plus envelope headroom.
 pub const RPC_RESPONSE_SIZE_MAXIMUM: u64 = 32 * 1024 * 1024;
+/// Most v5 blocks served per `GetChainBlocksV5` window. A certified v5
+/// block is about 65 KB at most (10-validator rotation), so a window stays
+/// near 2 MiB, far below [`RPC_RESPONSE_SIZE_MAXIMUM`], and applying one
+/// keeps the event loop's verification burst short.
+pub const CHAIN_BLOCKS_V5_WINDOW: u64 = 32;
 /// Kademlia DHT protocol version (isolated from the IPFS DHT).
 pub const KAD_PROTOCOL: &str = "/ciphervault/kad/1.0.0";
 /// Gossipsub control topic for operator coordination.
@@ -142,6 +147,14 @@ pub enum OperatorRpcBody {
         from_height: u64,
         limit: u64,
     },
+    /// v5 chain catch-up (CHAIN-05). P2P-only and unauthenticated like
+    /// `GetChainBlocks`: committed blocks are public gossip data, and the
+    /// fetching node verifies every block against the validator set it
+    /// derived from its own history.
+    GetChainBlocksV5 {
+        from_height: u64,
+        limit: u64,
+    },
 }
 
 /// One success variant per operation plus a status-carrying error that maps
@@ -195,6 +208,11 @@ pub enum OperatorRpcResponse {
         /// block 0 against it and derives every later set by replaying
         /// in-band rotations.
         genesis_validators: Option<Vec<[u8; 32]>>,
+    },
+    /// Committed v5 blocks from the requested height in height order, at
+    /// most [`CHAIN_BLOCKS_V5_WINDOW`]. Empty when the server holds none.
+    ChainBlocksV5 {
+        blocks: Vec<CipherChainBlockV5>,
     },
     Err {
         status: u16,

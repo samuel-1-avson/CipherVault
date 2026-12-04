@@ -509,11 +509,7 @@ impl ChainSyncHubV5 {
         }
         match self.ledger.commit_block(block) {
             Ok(()) => {
-                let set = self.ledger.validator_set().clone();
-                self.collector.set_validator_set(set);
-                self.collector.mark_certified(height, hash);
-                self.proposals.retain(|(h, _), _| *h > height);
-                self.equivocating_proposers.retain(|(h, _)| *h > height);
+                self.record_certified_commit(height, hash);
                 IngestOutcome::Committed {
                     height,
                     hash: hex::encode(hash),
@@ -521,6 +517,52 @@ impl ChainSyncHubV5 {
             }
             Err(e) => IngestOutcome::Rejected(format!("certified commit failed: {e}")),
         }
+    }
+
+    /// Bookkeeping after a certified block commits: votes follow a rotation
+    /// the block applied, and state for decided heights is dropped.
+    fn record_certified_commit(&mut self, height: u64, hash: [u8; 32]) {
+        let set = self.ledger.validator_set().clone();
+        self.collector.set_validator_set(set);
+        self.collector.mark_certified(height, hash);
+        self.proposals.retain(|(h, _), _| *h > height);
+        self.equivocating_proposers.retain(|(h, _)| *h > height);
+    }
+
+    /// Applies certified blocks fetched from an untrusted peer (v5
+    /// catch-up), in height order. Each block is checked like a gossiped
+    /// certificate: it must extend the local tip and carry a quorum of the
+    /// validator set derived from local history. A peer therefore cannot
+    /// inject a fork or a foreign set, and a rotation inside the range
+    /// moves verification to the rotated set for the blocks after it. A
+    /// block the replica already holds must have the same hash.
+    ///
+    /// Stops at the first block that fails. The blocks before it stay
+    /// committed, because each one was certified on its own. Returns the
+    /// new height.
+    pub fn catch_up(&mut self, blocks: Vec<CipherChainBlockV5>) -> Result<u64, ChainError> {
+        for block in blocks {
+            let height = block.header.height;
+            let hash = block.header.block_hash();
+            if height <= self.ledger.height() {
+                match self.ledger.block_at_height(height) {
+                    Some(existing) if existing.header.block_hash() == hash => continue,
+                    Some(existing) => {
+                        return Err(ChainError::ForkDetected {
+                            height,
+                            existing: hex::encode(existing.header.block_hash()),
+                            incoming: hex::encode(hash),
+                        })
+                    }
+                    None => return Err(ChainError::BlockNotFound(height)),
+                }
+            }
+            // `commit_block` runs `check_block` (height, parent, set hash,
+            // transactions, roots) and the quorum check before persisting.
+            self.ledger.commit_block(block)?;
+            self.record_certified_commit(height, hash);
+        }
+        Ok(self.ledger.height())
     }
 }
 
@@ -780,5 +822,187 @@ mod tests {
             hubs[0].ingest(&serde_json::to_vec(&envelope).unwrap()),
             IngestOutcome::Rejected(_)
         ));
+    }
+
+    /// Adds endorsements at the header time, so the median equals it.
+    fn certify(
+        mut block: CipherChainBlockV5,
+        signers: &[&HybridConsensusSigner],
+    ) -> CipherChainBlockV5 {
+        for signer in signers {
+            let id = signer.validator_id();
+            if block
+                .header
+                .hybrid_signatures
+                .iter()
+                .any(|sig| sig.validator == id)
+            {
+                continue;
+            }
+            let sig = signer.sign_header(&block.header).unwrap();
+            block.header.hybrid_signatures.push(sig);
+        }
+        block
+            .header
+            .hybrid_signatures
+            .sort_by_key(|sig| sig.validator);
+        block
+    }
+
+    /// Fleet history on `genesis`: blocks 1..=4. Block 2 rotates
+    /// `signers[3]` out for `joiner`, and blocks 3 and 4 carry the joiner's
+    /// endorsement, so they verify only under the rotated set.
+    fn history_with_rotation(
+        genesis: &SovereignLedgerV5,
+        signers: &[HybridConsensusSigner],
+        joiner: &HybridConsensusSigner,
+    ) -> (Vec<CipherChainBlockV5>, ValidatorSetV5) {
+        let mut fleet = genesis.clone();
+        let rotated_keys = vec![
+            signers[0].validator_key(),
+            signers[1].validator_key(),
+            signers[2].validator_key(),
+            joiner.validator_key(),
+        ];
+        let rotated = ValidatorSetV5::new(rotated_keys.clone()).unwrap();
+        for height in 1..=4u64 {
+            let rotation = (height == 2).then(|| rotated_keys.clone());
+            let block = fleet
+                .propose_block(&signers[0], vec![], 1_000 + height, rotation)
+                .unwrap();
+            let quorum = if height <= 2 {
+                [&signers[0], &signers[1], &signers[2]]
+            } else {
+                [&signers[0], &signers[1], joiner]
+            };
+            fleet.commit_block(certify(block, &quorum)).unwrap();
+        }
+        (fleet.blocks()[1..].to_vec(), rotated)
+    }
+
+    #[test]
+    fn late_hub_catches_up_across_a_rotation() {
+        let (signers, _set, mut hubs) = setup(4);
+        let joiner = HybridConsensusSigner::from_seeds([5u8; 32], [0x85; 32]);
+        let genesis = hubs[0].ledger().clone();
+        let (blocks, rotated) = history_with_rotation(&genesis, &signers, &joiner);
+        let late = &mut hubs[1];
+
+        // The certified tip alone is out of reach.
+        let tip = ChainSyncEnvelopeV5::seal(
+            &signers[0],
+            ChainSyncMsgV5::CertifiedBlock(blocks[3].clone()),
+        )
+        .unwrap();
+        assert!(matches!(
+            late.ingest(&serde_json::to_vec(&tip).unwrap()),
+            IngestOutcome::NeedCatchup {
+                height: 4,
+                latest: 0
+            }
+        ));
+
+        assert_eq!(late.catch_up(blocks.clone()).unwrap(), 4);
+        assert_eq!(
+            late.ledger().latest_block().header.block_hash(),
+            blocks[3].header.block_hash()
+        );
+        assert_eq!(late.ledger().validator_set().set_hash(), rotated.set_hash());
+        // A repeated window is a no-op.
+        assert_eq!(late.catch_up(blocks).unwrap(), 4);
+
+        // Live consensus continues under the rotated set: the joiner's vote
+        // completes the quorum for height 5.
+        let next = late
+            .ledger()
+            .propose_block(&signers[0], vec![], 2_000, None)
+            .unwrap();
+        let proposal = ChainSyncEnvelopeV5::seal(
+            &signers[0],
+            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+                block: next.clone(),
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            late.ingest(&serde_json::to_vec(&proposal).unwrap()),
+            IngestOutcome::ProposalAccepted { .. }
+        ));
+        let mut last = None;
+        for signer in [&signers[1], &joiner] {
+            let vote = VoteMsgV5 {
+                chain_id: CHAIN_ID.to_string(),
+                header: next.header.clone(),
+                observed_ms: 2_000,
+                endorsement: signer.sign_header_at(&next.header, 2_000).unwrap(),
+            };
+            let envelope = ChainSyncEnvelopeV5::seal(signer, ChainSyncMsgV5::Vote(vote)).unwrap();
+            last = Some(late.ingest(&serde_json::to_vec(&envelope).unwrap()));
+        }
+        assert!(matches!(
+            last,
+            Some(IngestOutcome::Committed { height: 5, .. })
+        ));
+    }
+
+    #[test]
+    fn catch_up_rejects_gaps_missing_quorum_and_forks() {
+        let (signers, _set, mut hubs) = setup(4);
+        let joiner = HybridConsensusSigner::from_seeds([5u8; 32], [0x85; 32]);
+        let outsider = HybridConsensusSigner::from_seeds([6u8; 32], [0x86; 32]);
+        let genesis = hubs[0].ledger().clone();
+        let (blocks, _rotated) = history_with_rotation(&genesis, &signers, &joiner);
+        let late = &mut hubs[1];
+
+        // A gap: block 2 without block 1.
+        assert!(matches!(
+            late.catch_up(blocks[1..].to_vec()),
+            Err(ChainError::InvalidHeight {
+                expected: 1,
+                found: 2
+            })
+        ));
+        assert_eq!(late.ledger().height(), 0);
+
+        // Endorsements from keys outside the derived set do not count.
+        let mut foreign = blocks[0].clone();
+        let proposer = foreign.header.proposer;
+        foreign
+            .header
+            .hybrid_signatures
+            .retain(|sig| sig.validator == proposer);
+        let foreign = certify(foreign, &[&joiner, &outsider]);
+        assert!(late.catch_up(vec![foreign]).is_err());
+        assert_eq!(late.ledger().height(), 0);
+
+        // Partial progress is kept: block 1 commits, and block 2 with only
+        // the proposer's endorsement stops the run.
+        let mut below_quorum = blocks[1].clone();
+        below_quorum
+            .header
+            .hybrid_signatures
+            .retain(|sig| sig.validator == proposer);
+        assert!(matches!(
+            late.catch_up(vec![blocks[0].clone(), below_quorum]),
+            Err(ChainError::InsufficientQuorum { .. })
+        ));
+        assert_eq!(late.ledger().height(), 1);
+
+        // A different certified block at a held height is a fork.
+        let fork = certify(
+            genesis
+                .propose_block(&signers[0], vec![], 1_500, None)
+                .unwrap(),
+            &[&signers[0], &signers[1], &signers[2]],
+        );
+        assert_ne!(fork.header.block_hash(), blocks[0].header.block_hash());
+        assert!(matches!(
+            late.catch_up(vec![fork]),
+            Err(ChainError::ForkDetected { height: 1, .. })
+        ));
+        assert_eq!(
+            late.ledger().latest_block().header.block_hash(),
+            blocks[0].header.block_hash()
+        );
     }
 }

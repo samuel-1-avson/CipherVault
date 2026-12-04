@@ -314,6 +314,13 @@ pub fn serve_operator_rpc(
                 genesis_validators,
             }
         }
+        // v5 catch-up serves public gossip data too (no auth). The window
+        // is capped server-side; the fetcher verifies every block.
+        OperatorRpcBody::GetChainBlocksV5 { from_height, limit } => {
+            OperatorRpcResponse::ChainBlocksV5 {
+                blocks: state.chain_block_range_v5(*from_height, *limit),
+            }
+        }
         // mirrors get_pending_challenges; the wire mirror converts exactly
         // like the HTTP JSON deserialization does, failing closed on drift
         OperatorRpcBody::GetPendingApprovals => {
