@@ -49,15 +49,39 @@ async fn probe_operator_reachability(endpoints: &[String]) -> Vec<(String, bool)
     .await
 }
 
+/// Resolves the requested vault suite before anything is written.
+///
+/// Returns `true` for the legacy Ed25519/X25519 suite. A software key
+/// defaults to CV-PQ-1; a PIV token implies legacy because it cannot produce
+/// the ML-DSA-65 half, and an explicit `--suite pq` with a token is refused
+/// rather than silently downgraded.
+fn resolve_legacy_suite(suite: Option<&str>, hardware_token: bool) -> Result<bool> {
+    match (suite, hardware_token) {
+        (Some("pq"), true) => bail!(
+            "--suite pq cannot be combined with --hardware-token: PIV tokens cannot sign ML-DSA-65. \
+             Use --suite legacy for a hardware-bound vault, or drop --hardware-token for a CV-PQ-1 vault."
+        ),
+        (Some("pq"), false) | (None, false) => Ok(false),
+        (Some("legacy"), _) | (None, true) => Ok(true),
+        (Some(other), _) => bail!("unsupported --suite '{other}' (expected 'pq' or 'legacy')"),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Mirrors the init CLI flags one to one"
+)]
 pub(crate) async fn cmd_init(
     force: bool,
     custom_operators: Option<Vec<String>>,
     save_kit: Option<PathBuf>,
     hardware_token: bool,
+    suite: Option<String>,
     import_gitignore: bool,
     reader: Option<String>,
     pin: Option<String>,
 ) -> Result<()> {
+    let legacy_suite = resolve_legacy_suite(suite.as_deref(), hardware_token)?;
     let vault_dir = Path::new(VAULT_DIR);
     if vault_dir.exists() && !force {
         bail!("A CipherVault already exists in this directory. Use '--force' to re-initialize.");
@@ -74,12 +98,12 @@ pub(crate) async fn cmd_init(
     let recovery_secret = RecoverySecret::generate();
     let recovery_sk = recovery_secret.derive_recovery_signing_key()?;
     let recovery_locator = recovery_secret.derive_recovery_locator()?;
-    let recovery_pq_signing = if hardware_token {
+    let recovery_pq_signing = if legacy_suite {
         None
     } else {
         Some(recovery_secret.derive_recovery_pq_signing_key()?)
     };
-    let recovery_pq_encryption = if hardware_token {
+    let recovery_pq_encryption = if legacy_suite {
         None
     } else {
         Some(recovery_secret.derive_recovery_pq_encryption_keys()?.1)
@@ -258,7 +282,7 @@ pub(crate) async fn cmd_init(
         &vault_id,
         &recovery_secret,
         operator_endpoints,
-        if hardware_token { 1 } else { 2 },
+        if legacy_suite { 1 } else { 2 },
     )?;
     let printable_kit = kit.format_printable();
     if hardware_token {
@@ -266,6 +290,16 @@ pub(crate) async fn cmd_init(
             "{}",
             "NOTE: PIV tokens cannot sign ML-DSA; this vault keeps the legacy v1 suite. Use a software-key vault for CV-PQ-1."
                 .yellow()
+        );
+    }
+    if legacy_suite {
+        eprintln!(
+            "{}",
+            "WARNING: this vault uses the legacy Ed25519/X25519 suite and is NOT post-quantum. \
+             Its epoch envelopes are exposed to harvest-now-decrypt-later; re-root it later with \
+             'ciphervault migrate pq'."
+                .yellow()
+                .bold()
         );
     } else {
         println!(
@@ -450,6 +484,17 @@ pub(crate) async fn cmd_init(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suite_resolution_never_downgrades_silently() {
+        assert!(!resolve_legacy_suite(None, false).unwrap());
+        assert!(!resolve_legacy_suite(Some("pq"), false).unwrap());
+        assert!(resolve_legacy_suite(Some("legacy"), false).unwrap());
+        assert!(resolve_legacy_suite(None, true).unwrap());
+        assert!(resolve_legacy_suite(Some("legacy"), true).unwrap());
+        assert!(resolve_legacy_suite(Some("pq"), true).is_err());
+        assert!(resolve_legacy_suite(Some("ml-dsa-44"), false).is_err());
+    }
 
     #[tokio::test]
     async fn probe_reports_dead_endpoints_without_failing() {
