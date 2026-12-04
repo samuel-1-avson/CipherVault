@@ -320,6 +320,10 @@ async fn rpc_flows_over_relayed_circuit() {
         .is_empty());
 }
 
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "DCUtR direct upgrade is not observable on Windows loopback; run the NAT harness on a UDP-capable Linux host"
+)]
 #[tokio::test]
 async fn dcutr_upgrades_relayed_connection() {
     let _serial = NAT_SERIAL.lock().await;

@@ -175,7 +175,6 @@ async fn test_proof_of_storage_readback_bandwidth_reduction() {
     use std::sync::Arc;
 
     let op_sk = generate_signing_key();
-    let op_pk: [u8; 32] = op_sk.verifying_key().to_bytes();
     let temp_dir = std::env::temp_dir().join(format!("cv-pos-bench-{}", rand::random::<u128>()));
     let state = Arc::new(OperatorState::new_with_security(
         "bench_op".into(),
@@ -196,6 +195,12 @@ async fn test_proof_of_storage_readback_bandwidth_reduction() {
     let dev_sk = generate_signing_key();
     let vault_id = [0x42u8; 32];
     let token = client.authenticate(&vault_id, &dev_sk).await.unwrap();
+
+    let info = client.get_info().await.unwrap();
+    assert!(
+        !info.operator_hybrid_signing_pk_hex.is_empty(),
+        "operator advertises a CVSP key"
+    );
 
     // 1 MiB chunk of simulated ciphertext
     let chunk_size = 1024 * 1024;
@@ -232,7 +237,11 @@ async fn test_proof_of_storage_readback_bandwidth_reduction() {
 
     // Receipt cryptographic verification
     receipt
-        .verify(&op_pk, &expected_proof)
+        .verify_with_operator_keys(
+            &info.operator_signing_pk_hex,
+            &info.operator_hybrid_signing_pk_hex,
+            &expected_proof,
+        )
         .expect("Valid PoS receipt should verify");
 
     // Serialize receipt to measure wire size
@@ -267,28 +276,40 @@ async fn test_proof_of_storage_readback_bandwidth_reduction() {
         pos_elapsed.as_secs_f64() * 1000.0
     );
 
-    // Assertions
+    // Assertions. A CVSP receipt carries an ML-DSA-65 signature (and the
+    // operator's hybrid key), so the old sub-500-byte Ed25519 ceiling no
+    // longer applies; the readback must still save >99% of a 1 MiB object.
+    let max_pos_wire_bytes = 16 * 1024;
     assert!(
-        bandwidth_savings > 99.95,
-        "Bandwidth savings must be > 99.95%, got {:.4}%",
+        bandwidth_savings > 99.0,
+        "Bandwidth savings must be > 99%, got {:.4}%",
         bandwidth_savings
     );
     assert!(
-        pos_bytes_transferred < 500,
-        "PoS wire overhead must be under 500 bytes, got {}",
+        pos_bytes_transferred < max_pos_wire_bytes,
+        "PoS wire overhead must be under {} bytes, got {}",
+        max_pos_wire_bytes,
         pos_bytes_transferred
     );
 
     // Negative tests: Tampered data or nonce must fail verification
     let bad_proof = [0x55u8; 32];
     assert!(
-        receipt.verify(&op_pk, &bad_proof).is_err(),
+        receipt
+            .verify_with_operator_keys(
+                &info.operator_signing_pk_hex,
+                &info.operator_hybrid_signing_pk_hex,
+                &bad_proof,
+            )
+            .is_err(),
         "Tampered proof must fail"
     );
 
-    let bad_pk = [0x99u8; 32];
+    let bad_pk = "99".repeat(32);
     assert!(
-        receipt.verify(&bad_pk, &expected_proof).is_err(),
+        receipt
+            .verify_with_key_hex(&bad_pk, &expected_proof)
+            .is_err(),
         "Invalid operator key must fail"
     );
 
