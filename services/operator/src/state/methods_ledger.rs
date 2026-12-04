@@ -45,7 +45,7 @@ impl OperatorState {
         )
     }
 
-    fn issuer_pk_hex(&self) -> String {
+    pub(crate) fn issuer_pk_hex(&self) -> String {
         hex::encode(self.signing_key.verifying_key().to_bytes())
     }
 

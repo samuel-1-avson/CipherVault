@@ -140,7 +140,7 @@ impl OperatorState {
             serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         receipt
-            .verify_with_key_hex(&self.operator_hybrid_pk_hex())
+            .verify_with_operator_keys(&self.issuer_pk_hex(), &self.operator_hybrid_pk_hex())
             .map_err(|e| e.to_string())?;
         if receipt.bytes != bytes {
             return Err("Lease byte count mismatch".into());
@@ -242,7 +242,7 @@ impl OperatorState {
                 continue;
             };
             if receipt
-                .verify_with_key_hex(&self.operator_hybrid_pk_hex())
+                .verify_with_operator_keys(&self.issuer_pk_hex(), &self.operator_hybrid_pk_hex())
                 .is_err()
             {
                 continue;

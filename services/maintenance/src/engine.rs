@@ -7,7 +7,7 @@ use tokio::task::JoinSet;
 
 use ciphervault_crypto::signatures::sign_with_domain;
 use ciphervault_format::{compute_digest, PlacementUpdate, RecoveryClosure, PROTOCOL_VERSION};
-use ciphervault_storage::{LeaseReceipt, OperatorClient};
+use ciphervault_storage::{LeaseReceipt, OperatorClient, OperatorInfo};
 
 /// Detailed replica presence for an individual ciphertext object.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -86,33 +86,29 @@ impl MaintenanceEngine {
                     }
                     Err(_) => false,
                 };
-                let pk = if discovery_ok {
-                    client.get_info().await.ok().and_then(|info| {
-                        hex::decode(info.operator_signing_pk_hex)
-                            .ok()
-                            .filter(|key| key.len() == 32)
-                    })
+                let info = if discovery_ok {
+                    client.get_info().await.ok()
                 } else {
                     None
                 };
-                (endpoint, discovery_ok, pk)
+                (endpoint, discovery_ok, info)
             });
         }
-        let mut outcomes: HashMap<String, (bool, Option<Vec<u8>>)> = HashMap::new();
+        let mut outcomes: HashMap<String, (bool, Option<OperatorInfo>)> = HashMap::new();
         while let Some(joined) = tasks.join_next().await {
-            if let Ok((endpoint, discovery_ok, pk)) = joined {
-                outcomes.insert(endpoint, (discovery_ok, pk));
+            if let Ok((endpoint, discovery_ok, info)) = joined {
+                outcomes.insert(endpoint, (discovery_ok, info));
             }
         }
         for endpoint in &self.endpoints {
-            let (discovery_ok, pk) = outcomes.remove(endpoint).unwrap_or((false, None));
+            let (discovery_ok, info) = outcomes.remove(endpoint).unwrap_or((false, None));
             if !discovery_ok {
                 discovery_missing.push(endpoint.clone());
             }
             if discovery_ok && objects.operator_counts.get(endpoint) == Some(&objects.total_objects)
             {
-                if let Some(key) = pk {
-                    if verified_keys.insert(key) {
+                if let Some(info) = info {
+                    if verified_keys.insert(info.operator_signing_pk_hex) {
                         recoverable_operators.push(endpoint.clone());
                     }
                 }
@@ -261,26 +257,14 @@ impl MaintenanceEngine {
             let client = client.clone();
             pk_tasks.spawn(async move {
                 let endpoint = client.endpoint().to_string();
-                let pk = client.get_info().await.ok().and_then(|info| {
-                    hex::decode(&info.operator_signing_pk_hex)
-                        .ok()
-                        .and_then(|bytes| {
-                            if bytes.len() == 32 {
-                                let mut pk = [0u8; 32];
-                                pk.copy_from_slice(&bytes);
-                                Some(pk)
-                            } else {
-                                None
-                            }
-                        })
-                });
-                (endpoint, pk)
+                let info = client.get_info().await.ok();
+                (endpoint, info)
             });
         }
-        let mut operator_pks: HashMap<String, [u8; 32]> = HashMap::new();
+        let mut operator_pks: HashMap<String, OperatorInfo> = HashMap::new();
         while let Some(joined) = pk_tasks.join_next().await {
-            if let Ok((endpoint, Some(pk))) = joined {
-                operator_pks.insert(endpoint, pk);
+            if let Ok((endpoint, Some(info))) = joined {
+                operator_pks.insert(endpoint, info);
             }
         }
 
@@ -311,7 +295,7 @@ impl MaintenanceEngine {
 
                             // Prefer a lightweight PoS challenge when local bytes exist
                             if let Some(data) = data.as_ref() {
-                                if let Some(pk) = operator_pks.get(ep) {
+                                if let Some(info) = operator_pks.get(ep) {
                                     let mut nonce = [0u8; 32];
                                     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
                                     let expected_proof =
@@ -320,7 +304,13 @@ impl MaintenanceEngine {
                                     if let Ok(receipt) =
                                         client.challenge_object_pos(token, &cid, &nonce).await
                                     {
-                                        if receipt.verify(pk, &expected_proof).is_ok()
+                                        if receipt
+                                            .verify_with_operator_keys(
+                                                &info.operator_signing_pk_hex,
+                                                &info.operator_hybrid_signing_pk_hex,
+                                                &expected_proof,
+                                            )
+                                            .is_ok()
                                             && receipt.cid_hex == hex::encode(cid)
                                             && receipt.nonce_hex == hex::encode(nonce)
                                             && receipt.size_bytes == data.len() as u64
@@ -482,25 +472,25 @@ impl MaintenanceEngine {
                 (client, info)
             });
         }
-        let mut op_map: HashMap<String, (OperatorClient, String, [u8; 32])> = HashMap::new();
+        let mut op_map: HashMap<String, (OperatorClient, String, OperatorInfo)> = HashMap::new();
         while let Some(joined) = info_tasks.join_next().await {
             if let Ok((client, Some(info))) = joined {
-                let Ok(bytes) = hex::decode(&info.operator_signing_pk_hex) else {
-                    continue;
-                };
-                let Ok(pk): Result<[u8; 32], _> = bytes.try_into() else {
-                    continue;
-                };
                 if let Some(token) = sessions.get(client.endpoint()) {
-                    op_map.insert(info.operator_id, (client, token.clone(), pk));
+                    op_map.insert(info.operator_id.clone(), (client, token.clone(), info));
                 }
             }
         }
 
         let mut renew_tasks = JoinSet::new();
         for (index, receipt) in receipts.iter().enumerate() {
-            if let Some((client, token, pk)) = op_map.get(&receipt.operator_id) {
-                if receipt.verify(pk).is_err() {
+            if let Some((client, token, info)) = op_map.get(&receipt.operator_id) {
+                if receipt
+                    .verify_with_operator_keys(
+                        &info.operator_signing_pk_hex,
+                        &info.operator_hybrid_signing_pk_hex,
+                    )
+                    .is_err()
+                {
                     continue;
                 }
                 let client = client.clone();
@@ -508,14 +498,19 @@ impl MaintenanceEngine {
                 let lease_id = receipt.lease_id.clone();
                 let bytes = receipt.bytes;
                 let previous = receipt.clone();
-                let pk = *pk;
+                let info = info.clone();
                 renew_tasks.spawn(async move {
                     let renewed = client
                         .renew_lease(&token, &lease_id, additional_days, bytes)
                         .await
                         .ok()
                         .filter(|renewed| {
-                            renewed.verify(&pk).is_ok()
+                            renewed
+                                .verify_with_operator_keys(
+                                    &info.operator_signing_pk_hex,
+                                    &info.operator_hybrid_signing_pk_hex,
+                                )
+                                .is_ok()
                                 && renewed.lease_id == previous.lease_id
                                 && renewed.operator_id == previous.operator_id
                                 && renewed.closure_digest_hex == previous.closure_digest_hex
