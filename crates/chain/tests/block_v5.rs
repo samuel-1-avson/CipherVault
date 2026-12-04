@@ -30,6 +30,7 @@ fn header(set: &ValidatorSetV5, proposer: &HybridConsensusSigner) -> BlockHeader
         timestamp_ms: 102,
         proposer: proposer.validator_id(),
         validator_set_hash: set.set_hash(),
+        activation_nonce_root: None,
         next_validator_keys: None,
         hybrid_signatures: Vec::new(),
     }

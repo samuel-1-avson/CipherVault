@@ -349,7 +349,7 @@ mod v5_tests {
             timestamp_ms: 1_001,
         };
         tx_signer
-            .sign_tx(&mut tx, "ciphervault-sovereign-1");
+            .sign_tx_v5(&mut tx, "ciphervault-sovereign-1");
         let block = ledger.propose_block(&signer, vec![tx], 1_001, None).unwrap();
         ledger.commit_block(block).unwrap();
 

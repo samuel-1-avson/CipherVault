@@ -49,6 +49,7 @@ pub(crate) fn cmd_genesis_propose_pq(
         timestamp_ms,
         proposer: set.ids()[0],
         validator_set_hash: set.set_hash(),
+        activation_nonce_root: None,
         next_validator_keys: None,
         hybrid_signatures: Vec::new(),
     };

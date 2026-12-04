@@ -39,6 +39,10 @@ pub const BLOCK_SIGNING_DOMAIN: &[u8] = b"CIPHERVAULT_BLOCK_V1:";
 /// Domain separator prefix for transaction signing bytes.
 pub const TX_SIGNING_DOMAIN: &[u8] = b"CIPHERVAULT_TX_V1:";
 
+/// Domain separator prefix for v5 transaction signing bytes. v5 transactions
+/// must not verify under the v4 domain (and vice versa).
+pub const TX_SIGNING_DOMAIN_V5: &[u8] = b"CIPHERVAULT_TX_V5:";
+
 /// Maximum skew between a proposal's suggested timestamp and a voter's
 /// local clock for the voter to endorse it. Bounds how far a Byzantine
 /// proposer can drag the pre-quorum suggestion; the committed median
@@ -199,6 +203,10 @@ pub struct BlockHeaderV5 {
     pub proposer: [u8; 32],
     /// Commitment to the active validator set.
     pub validator_set_hash: [u8; 32],
+    /// Activation-only commitment to the imported v4 nonce table. `None`
+    /// on genesis and ordinary post-activation blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_nonce_root: Option<[u8; 32]>,
     /// Rotation taking effect for the next height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_validator_keys: Option<Vec<ValidatorKey>>,
@@ -219,6 +227,13 @@ impl BlockHeaderV5 {
         buf.extend_from_slice(&self.tx_root);
         buf.extend_from_slice(&self.proposer);
         buf.extend_from_slice(&self.validator_set_hash);
+        match &self.activation_nonce_root {
+            None => buf.push(0x00),
+            Some(root) => {
+                buf.push(0x01);
+                buf.extend_from_slice(root);
+            }
+        }
         match &self.next_validator_keys {
             None => buf.push(0x00),
             Some(keys) => {
@@ -529,10 +544,20 @@ impl CommitmentTx {
         }
     }
 
-    /// Canonical serialization payload for client signature verification.
+    /// Canonical serialization payload for v4 client signature verification.
     pub fn signing_bytes(&self, chain_id: &str) -> Vec<u8> {
+        self.signing_bytes_with_domain(TX_SIGNING_DOMAIN, chain_id)
+    }
+
+    /// Canonical serialization payload for v5 client signature verification.
+    /// The distinct domain prevents v4 transactions from replaying into v5.
+    pub fn signing_bytes_v5(&self, chain_id: &str) -> Vec<u8> {
+        self.signing_bytes_with_domain(TX_SIGNING_DOMAIN_V5, chain_id)
+    }
+
+    fn signing_bytes_with_domain(&self, domain: &[u8], chain_id: &str) -> Vec<u8> {
         let mut buf = Vec::with_capacity(128 + chain_id.len());
-        buf.extend_from_slice(TX_SIGNING_DOMAIN);
+        buf.extend_from_slice(domain);
         buf.extend_from_slice(chain_id.as_bytes());
         if self.version >= 2 {
             // Private form: salt/head are zeroed and must not be signed
@@ -571,8 +596,23 @@ impl CommitmentTx {
         hash_leaf(&digest)
     }
 
-    /// Validates the internal commitment derivation and Ed25519 client signature.
+    /// Validates the internal commitment derivation and v4 Ed25519 client
+    /// signature.
     pub fn verify_signature(&self, chain_id: &str) -> Result<(), ChainError> {
+        self.verify_signature_with_domain(chain_id, TX_SIGNING_DOMAIN)
+    }
+
+    /// Validates the internal commitment derivation and v5 Ed25519 client
+    /// signature. v4 signatures do not verify under this domain.
+    pub fn verify_signature_v5(&self, chain_id: &str) -> Result<(), ChainError> {
+        self.verify_signature_with_domain(chain_id, TX_SIGNING_DOMAIN_V5)
+    }
+
+    fn verify_signature_with_domain(
+        &self,
+        chain_id: &str,
+        domain: &[u8],
+    ) -> Result<(), ChainError> {
         if self.version > 2 {
             return Err(ChainError::InvalidSignature(format!(
                 "unsupported commitment transaction version {}",
@@ -604,7 +644,7 @@ impl CommitmentTx {
             .map_err(|e| ChainError::InvalidSignature(format!("Invalid public key: {}", e)))?;
         let sig = Signature::from_bytes(&self.signature);
 
-        let signing_payload = self.signing_bytes(chain_id);
+        let signing_payload = self.signing_bytes_with_domain(domain, chain_id);
         verifying_key
             .verify_strict(&signing_payload, &sig)
             .map_err(|e| ChainError::InvalidSignature(format!("Ed25519 signature failure: {}", e)))

@@ -608,6 +608,14 @@ impl ConsensusSigner {
         let signature = self.signing_key.sign(&payload);
         tx.signature = signature.to_bytes();
     }
+
+    /// Signs a v5 commitment transaction with the client's private key.
+    pub fn sign_tx_v5(&self, tx: &mut CommitmentTx, chain_id: &str) {
+        tx.client_pubkey = self.public_key;
+        let payload = tx.signing_bytes_v5(chain_id);
+        let signature = self.signing_key.sign(&payload);
+        tx.signature = signature.to_bytes();
+    }
 }
 
 /// Verifies an opaque device-key signature (gossip envelope admission).

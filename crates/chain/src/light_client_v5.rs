@@ -109,7 +109,7 @@ impl SovereignLightClientV5 {
                 declared: hex::encode(CommitmentTx::calculate_commitment(&tx.salt, &tx.head_cid)),
             });
         }
-        tx.verify_signature(&self.chain_id)?;
+        tx.verify_signature_v5(&self.chain_id)?;
 
         let computed_block_hash = proof.header.block_hash();
         if computed_block_hash != proof.block_hash {
