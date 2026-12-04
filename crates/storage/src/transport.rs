@@ -1615,6 +1615,12 @@ impl OperatorTransport for MemoryTransport {
             }
             Self::check_voucher(&mut state, record_bytes.len() as u64)?;
             let log = state.recovery.entry(*locator).or_default();
+            // Match the real operator's idempotent append: repeated exact
+            // bytes do not consume another slot. The returned sequence is
+            // still the backend's 0-based append position (unused by callers).
+            if log.iter().any(|existing| existing == &record_bytes) {
+                return Ok(log.len() as u64);
+            }
             let sequence = log.len() as u64;
             log.push(record_bytes);
             Ok(sequence)

@@ -633,8 +633,6 @@ async fn case_pos_proof_verifies(h: Harness) {
     let token = client.authenticate(&vault_id, &key).await.unwrap();
 
     let info = client.get_info().await.unwrap();
-    let pk_bytes = hex::decode(&info.operator_signing_pk_hex).unwrap();
-    let pk: [u8; 32] = pk_bytes.as_slice().try_into().unwrap();
 
     let (cid, bytes) = sample_object();
     client
@@ -655,7 +653,11 @@ async fn case_pos_proof_verifies(h: Harness) {
     );
     assert_eq!(receipt.size_bytes, bytes.len() as u64, "leg {}", h.label());
     receipt
-        .verify(&pk, &expected)
+        .verify_with_operator_keys(
+            &info.operator_signing_pk_hex,
+            &info.operator_hybrid_signing_pk_hex,
+            &expected,
+        )
         .expect("PoS receipt verifies");
 
     // PoS over a missing object is 404, not a fabricated proof.
@@ -678,8 +680,6 @@ async fn case_lease_commit_renew(h: Harness) {
     let token = client.authenticate(&vault_id, &key).await.unwrap();
 
     let info = client.get_info().await.unwrap();
-    let pk_bytes = hex::decode(&info.operator_signing_pk_hex).unwrap();
-    let pk: [u8; 32] = pk_bytes.as_slice().try_into().unwrap();
 
     let closure: [u8; 32] = rand::random();
     let receipt = client
@@ -695,7 +695,12 @@ async fn case_lease_commit_renew(h: Harness) {
     );
     assert_eq!(receipt.bytes, 4096, "leg {}", h.label());
     assert_eq!(receipt.term_days, 30, "leg {}", h.label());
-    receipt.verify(&pk).expect("lease receipt verifies");
+    receipt
+        .verify_with_operator_keys(
+            &info.operator_signing_pk_hex,
+            &info.operator_hybrid_signing_pk_hex,
+        )
+        .expect("lease receipt verifies");
 
     // Renewal extends term and expiry and re-signs.
     let renewed = client
@@ -709,7 +714,12 @@ async fn case_lease_commit_renew(h: Harness) {
         "leg {}",
         h.label()
     );
-    renewed.verify(&pk).expect("renewed receipt verifies");
+    renewed
+        .verify_with_operator_keys(
+            &info.operator_signing_pk_hex,
+            &info.operator_hybrid_signing_pk_hex,
+        )
+        .expect("renewed receipt verifies");
 
     // Unknown leases, empty renewals, byte mismatches, and empty terms fail.
     let err = client
@@ -809,11 +819,10 @@ async fn case_recovery_log_roundtrip(h: Harness) {
         .await
         .expect("repeat append works");
 
-    // Appends are anonymously discoverable, in order, on both backends.
-    // (Sequence values differ by design: memory reports 0-based positions
-    // while the server always returns 1. The pool ignores the value.)
+    // Appends are idempotent: the exact duplicate is recognized by the
+    // operator and does not consume a second record slot on any backend.
     let records = client.get_recovery_records(&locator).await.unwrap();
-    assert_eq!(records, vec![genesis.clone(), genesis], "leg {}", h.label());
+    assert_eq!(records, vec![genesis], "leg {}", h.label());
 
     // Unknown locators read back empty rather than failing.
     let unknown: [u8; 32] = rand::random();
