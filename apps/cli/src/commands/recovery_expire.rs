@@ -153,7 +153,7 @@ pub(crate) async fn cmd_recovery_expire(
         vault_id: vault_id.to_vec(),
         locator: locator.to_vec(),
         snapshot_ids,
-        epochs: epochs.iter().copied().collect(),
+        epochs: epochs.to_vec(),
         envelope_cids: envelope_cids.iter().map(|cid| cid.to_vec()).collect(),
         object_cids: object_cids.iter().map(|cid| cid.to_vec()).collect(),
         created_at_utc: Utc::now().timestamp() as u64,

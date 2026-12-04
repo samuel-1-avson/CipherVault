@@ -289,9 +289,7 @@ impl MultiOperatorPool {
         let Ok(info) = client.get_info().await else {
             return None;
         };
-        let Some(operator_pk) = decode_operator_pk(&info) else {
-            return None;
-        };
+        let operator_pk = decode_operator_pk(&info)?;
 
         // 1. Upload all objects (with bandwidth-conserving deduplication via PoS challenge)
         for chunk in objects.chunks(object_concurrency.max(1)) {

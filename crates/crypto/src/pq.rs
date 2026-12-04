@@ -261,7 +261,7 @@ pub fn seal_hybrid(
     })?;
     let ciphertext = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            &XNonce::from(nonce),
             Payload {
                 msg: plaintext,
                 aad: KEM_AAD,
@@ -330,7 +330,7 @@ pub fn open_hybrid(
     })?;
     cipher
         .decrypt(
-            XNonce::from_slice(&nonce),
+            &XNonce::from(nonce),
             Payload {
                 msg: aead_payload,
                 aad: KEM_AAD,

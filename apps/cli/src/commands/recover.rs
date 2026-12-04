@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use ciphervault_crypto::generate_signing_key;
 use ciphervault_format::{
     from_canonical_cbor, ChunkWireObject, DeviceCertificate, GenesisRecord, SnapshotManifest,
-    SnapshotRecord, Suite, PROTOCOL_VERSION,
+    SnapshotRecord, Suite,
 };
 use ciphervault_local_store::LocalVaultStore;
 use ciphervault_recovery::{ApprovalChallenge, OfflineRecoveryKit, SignedApprovalReceipt};
@@ -1757,7 +1757,7 @@ mod invite_hint_tests {
 mod genesis_find_tests {
     use super::*;
     use ciphervault_crypto::RecoverySecret;
-    use ciphervault_format::to_canonical_cbor;
+    use ciphervault_format::{to_canonical_cbor, PROTOCOL_VERSION};
 
     fn signed_genesis(vault_id: &[u8; 32], secret: &RecoverySecret) -> (GenesisRecord, [u8; 32]) {
         let r_sk = secret.derive_recovery_signing_key().unwrap();

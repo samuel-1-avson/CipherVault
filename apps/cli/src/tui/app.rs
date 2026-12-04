@@ -1911,7 +1911,7 @@ impl TuiApp {
     /// Applies one background-task completion to the visible state. Stale
     /// completions (endpoint list changed, newer inspection requested) are
     /// dropped so late results never overwrite fresher state.
-    pub fn apply_task_out(&mut self, out: TuiTaskOut) {
+    pub(crate) fn apply_task_out(&mut self, out: TuiTaskOut) {
         match out {
             TuiTaskOut::OperatorsPolled { endpoints, probes } => {
                 self.poll_in_flight = false;

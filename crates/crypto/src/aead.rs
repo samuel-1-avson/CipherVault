@@ -22,14 +22,14 @@ pub fn encrypt_with_nonce(
             actual: key.len(),
         })?;
 
-    let xnonce = XNonce::from_slice(nonce);
+    let xnonce = XNonce::from(*nonce);
     let payload = Payload {
         msg: plaintext,
         aad,
     };
 
     let ciphertext = cipher
-        .encrypt(xnonce, payload)
+        .encrypt(&xnonce, payload)
         .map_err(|_| CryptoError::AuthTagVerificationFailed)?;
 
     Ok(ciphertext)
@@ -85,7 +85,7 @@ pub fn decrypt_with_nonce(
         aad,
     };
     cipher
-        .decrypt(XNonce::from_slice(nonce), payload)
+        .decrypt(&XNonce::from(*nonce), payload)
         .map_err(|_| CryptoError::AuthTagVerificationFailed)
 }
 
@@ -106,14 +106,16 @@ pub fn decrypt_chunk(
             actual: key.len(),
         })?;
 
-    let xnonce = XNonce::from_slice(nonce);
+    let mut nonce_arr = [0u8; NONCE_SIZE];
+    nonce_arr.copy_from_slice(nonce);
+    let xnonce = XNonce::from(nonce_arr);
     let payload = Payload {
         msg: ciphertext,
         aad,
     };
 
     let plaintext = cipher
-        .decrypt(xnonce, payload)
+        .decrypt(&xnonce, payload)
         .map_err(|_| CryptoError::AuthTagVerificationFailed)?;
 
     Ok(plaintext)

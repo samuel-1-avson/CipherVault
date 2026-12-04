@@ -54,11 +54,11 @@ pub fn seal_box(recipient_pk: &X25519PublicKey, plaintext: &[u8]) -> Result<Vec<
             actual: 32,
         }
     })?;
-    let xnonce = XNonce::from_slice(&nonce);
+    let xnonce = XNonce::from(nonce);
 
     let ciphertext = cipher
         .encrypt(
-            xnonce,
+            &xnonce,
             Payload {
                 msg: plaintext,
                 aad: b"CipherVault-SealedBox",
@@ -103,11 +103,11 @@ pub fn open_sealed_box(
             actual: 32,
         }
     })?;
-    let xnonce = XNonce::from_slice(&nonce);
+    let xnonce = XNonce::from(nonce);
 
     let plaintext = cipher
         .decrypt(
-            xnonce,
+            &xnonce,
             Payload {
                 msg: ciphertext,
                 aad: b"CipherVault-SealedBox",
@@ -179,7 +179,7 @@ mod tests {
             let forged = XChaCha20Poly1305::new_from_slice(&key)
                 .unwrap()
                 .encrypt(
-                    XNonce::from_slice(&nonce),
+                    &XNonce::from(nonce),
                     Payload {
                         msg: b"attacker-chosen synthetic key",
                         aad: b"CipherVault-SealedBox",
