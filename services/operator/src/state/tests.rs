@@ -1901,6 +1901,180 @@ fn expiry_removes_envelopes_and_objects_and_returns_a_verifiable_receipt() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Files under `dir` (recursively) whose bytes contain `needle`.
+fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut hits = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return hits;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let path = entry.path();
+        if path.is_dir() {
+            hits.extend(files_containing(&path, needle));
+        } else if let Ok(bytes) = fs::read(&path) {
+            if bytes.windows(needle.len()).any(|window| window == needle) {
+                hits.push(path);
+            }
+        }
+    }
+    hits
+}
+
+/// PQ-EXP-03: an expiry receipt that reports an envelope as deleted must not
+/// leave a copy of that envelope in a rollback backup (`.pre-expire`) or in a
+/// compaction backup (`.pre-compact`) that predates the expiry.
+#[test]
+fn expiry_leaves_no_copy_of_a_deleted_envelope_on_disk() {
+    use ciphervault_crypto::RecoverySecret;
+    use ciphervault_format::{
+        compute_digest, to_canonical_cbor, CompactedRecoveryLog, EpochEnvelope, ExpiryCommitment,
+    };
+
+    let root = std::env::temp_dir().join(format!("cv-pq-expire-disk-{}", rand::random::<u128>()));
+    let op_key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), op_key);
+    let vault_id = vec![0x53u8; 32];
+    let locator_hex = "c".repeat(64);
+    let locator_bytes = hex::decode(&locator_hex).unwrap();
+
+    let root_material = RecoverySecret::generate();
+    let r_sk = root_material.derive_recovery_signing_key().unwrap();
+    let (_, r_enc) = root_material.derive_recovery_encryption_keys().unwrap();
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        recovery_signing_pk: r_sk.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: r_enc.as_bytes().to_vec(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1,
+        creation_nonce: vec![3u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign(&r_sk).unwrap();
+    let genesis_record = to_canonical_cbor(&genesis).unwrap();
+    state
+        .append_recovery_record(&locator_hex, &genesis_record)
+        .unwrap();
+
+    let device = ciphervault_crypto::generate_signing_key();
+    let mut cert = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        certificate_id: vec![4u8; 32],
+        device_signing_pk: device.verifying_key().to_bytes().to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1,
+        signature: Vec::new(),
+    };
+    cert.sign(&r_sk).unwrap();
+    let cert_record = to_canonical_cbor(&cert).unwrap();
+    state
+        .append_recovery_record(&locator_hex, &cert_record)
+        .unwrap();
+
+    let mut envelope = EpochEnvelope {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        epoch: 1,
+        recipient_fingerprint: vec![0x71u8; 32],
+        sealed_epoch_key: vec![0x81u8; 96],
+        created_at_utc: 1,
+        signer_device_id: vec![0xCDu8; 32],
+        signature: Vec::new(),
+    };
+    envelope.sign(&device).unwrap();
+    let envelope_record = to_canonical_cbor(&envelope).unwrap();
+    state
+        .append_recovery_record(&locator_hex, &envelope_record)
+        .unwrap();
+
+    let mut heads = Vec::new();
+    for counter in 1..=3u64 {
+        let mut head = HeadRecord {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.clone(),
+            snapshot_id: vec![counter as u8; 32],
+            parent_snapshot_ids: Vec::new(),
+            closure_digest: vec![7u8; 32],
+            device_id: vec![0xCDu8; 32],
+            device_counter: counter,
+            authority_generation: None,
+            signature: Vec::new(),
+        };
+        head.sign(&device).unwrap();
+        let bytes = to_canonical_cbor(&head).unwrap();
+        state.append_recovery_record(&locator_hex, &bytes).unwrap();
+        heads.push(bytes);
+    }
+
+    // Compaction keeps the envelope and drops the two older heads, leaving a
+    // `.pre-compact` rollback copy that still holds the envelope bytes.
+    let mut compaction = CompactedRecoveryLog {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        retained_record_cids: vec![
+            compute_digest(&genesis_record).to_vec(),
+            compute_digest(&cert_record).to_vec(),
+            compute_digest(&envelope_record).to_vec(),
+            compute_digest(&heads[2]).to_vec(),
+        ],
+        created_at_utc: 5,
+        signature: Vec::new(),
+    };
+    compaction.sign(&r_sk).unwrap();
+    state
+        .compact_recovery_log(&locator_hex, &to_canonical_cbor(&compaction).unwrap())
+        .unwrap();
+
+    let mut commitment = ExpiryCommitment {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.clone(),
+        locator: locator_bytes,
+        snapshot_ids: vec![vec![1u8; 32]],
+        epochs: vec![1],
+        envelope_cids: vec![compute_digest(&envelope_record).to_vec()],
+        object_cids: Vec::new(),
+        created_at_utc: 10,
+        signature: Vec::new(),
+    };
+    commitment.sign(&r_sk).unwrap();
+    let commitment_bytes = to_canonical_cbor(&commitment).unwrap();
+    let receipt = state
+        .expire_recovery_records(&locator_hex, &commitment_bytes)
+        .unwrap();
+    assert_eq!(
+        receipt.deleted_envelopes,
+        vec![compute_digest(&envelope_record).to_vec()]
+    );
+
+    let leftovers = files_containing(&root, &envelope_record);
+    assert!(
+        leftovers.is_empty(),
+        "expired envelope bytes are still on disk in {leftovers:?}"
+    );
+
+    // A retried (idempotent) expiry still converges to no on-disk copy, and
+    // also clears a rollback copy left by an older release or a crash.
+    let stale = root
+        .join("recovery")
+        .join(format!("{locator_hex}.pre-expire"));
+    fs::write(&stale, &envelope_record).unwrap();
+    state
+        .expire_recovery_records(&locator_hex, &commitment_bytes)
+        .unwrap();
+    assert!(files_containing(&root, &envelope_record).is_empty());
+    // The live log still serves the retained authority records.
+    let records = state.get_recovery_records(&locator_hex);
+    assert!(records
+        .iter()
+        .any(|r| r.as_slice() == genesis_record.as_slice()));
+    assert!(records.iter().any(|r| r.as_slice() == heads[2].as_slice()));
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn pq_expiry_receipt_is_hybrid_and_covers_the_commitment() {
     use ciphervault_format::{

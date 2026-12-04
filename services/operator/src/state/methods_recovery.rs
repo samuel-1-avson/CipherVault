@@ -508,8 +508,11 @@ impl OperatorState {
     /// Envelopes named by CID are removed from the log, objects are tombstoned
     /// before their bytes are deleted, and the commitment is appended for
     /// audit. The operator refuses to retire the active head, the genesis, any
-    /// certificate, any head, or any record that is not an envelope. Returns a
-    /// signed receipt bound to the locator and the commitment CID.
+    /// certificate, any head, or any record that is not an envelope. The log
+    /// is replaced without keeping a rollback copy, and `.pre-expire`,
+    /// `.pre-compact` and temporary rewrite files are removed on every call,
+    /// so no copy of a deleted envelope stays under the recovery directory.
+    /// Returns a signed receipt bound to the locator and the commitment CID.
     pub fn expire_recovery_records(
         &self,
         locator_hex: &str,
@@ -658,7 +661,6 @@ impl OperatorState {
                 return Err("Expiry result exceeds the log limits".into());
             }
             let tmp_path = log_path.with_extension("expire.tmp");
-            let backup_path = log_path.with_extension("pre-expire");
             {
                 let mut file = OpenOptions::new()
                     .create(true)
@@ -674,14 +676,24 @@ impl OperatorState {
                 }
                 file.sync_all().map_err(|e| e.to_string())?;
             }
-            if backup_path.exists() {
-                let _ = fs::remove_file(&backup_path);
-            }
-            fs::rename(&log_path, &backup_path).map_err(|e| e.to_string())?;
+            // Replace the log in one rename. A rollback copy of the old log
+            // would keep the expired envelope bytes on disk after the receipt
+            // reports them deleted.
             if let Err(e) = fs::rename(&tmp_path, &log_path) {
-                let _ = fs::rename(&backup_path, &log_path);
                 let _ = fs::remove_file(&tmp_path);
                 return Err(e.to_string());
+            }
+        }
+        // Every call, an idempotent retry included, removes the copies that
+        // can still hold expired envelope bytes: the `.pre-expire` copy older
+        // releases kept, a `.pre-compact` copy taken before this expiry, and
+        // temporary files from an interrupted rewrite. A failure is an error,
+        // so no receipt claims a deletion this disk does not reflect.
+        for extension in ["pre-expire", "pre-compact", "expire.tmp", "compact.tmp"] {
+            match fs::remove_file(log_path.with_extension(extension)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("removing the {extension} copy of the log: {e}")),
             }
         }
 
