@@ -236,9 +236,8 @@ impl AddCheckpointRequest {
             .iter()
             .filter(|s| {
                 (s.name() == log_key.name() && s.key_id() == log_key.key_id())
-                    || pq_log_key.is_some_and(|pq| {
-                        s.name() == pq.name() && s.key_id() == pq.key_id()
-                    })
+                    || pq_log_key
+                        .is_some_and(|pq| s.name() == pq.name() && s.key_id() == pq.key_id())
             })
             .cloned()
             .collect();

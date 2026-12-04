@@ -1812,7 +1812,11 @@ enum ChainSubcommand {
         suite: String,
         #[arg(long, help = "Chain directory (defaults to <vault>/chain)")]
         chain_dir: Option<String>,
-        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        #[arg(
+            long,
+            default_value = "ciphervault-sovereign-1",
+            help = "Sovereign chain ID"
+        )]
         chain_id: String,
         #[arg(long, help = "Genesis timestamp in millis since epoch")]
         timestamp: Option<u64>,
@@ -1832,7 +1836,11 @@ enum ChainSubcommand {
         v4_chain_dir: String,
         #[arg(long, help = "New v5 chain directory")]
         v5_chain_dir: String,
-        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        #[arg(
+            long,
+            default_value = "ciphervault-sovereign-1",
+            help = "Sovereign chain ID"
+        )]
         chain_id: String,
         #[arg(long, help = "Activation timestamp in millis since epoch")]
         timestamp: u64,
@@ -1892,9 +1900,17 @@ pub(crate) enum GenesisSubcommand {
         validators: String,
         #[arg(long, help = "Genesis timestamp in millis since epoch")]
         timestamp: u64,
-        #[arg(long, default_value = "ciphervault-sovereign-1", help = "Sovereign chain ID")]
+        #[arg(
+            long,
+            default_value = "ciphervault-sovereign-1",
+            help = "Sovereign chain ID"
+        )]
         chain_id: String,
-        #[arg(long, default_value = "genesis_proposal_v5.json", help = "Output proposal file")]
+        #[arg(
+            long,
+            default_value = "genesis_proposal_v5.json",
+            help = "Output proposal file"
+        )]
         out: String,
     },
 
@@ -1902,7 +1918,11 @@ pub(crate) enum GenesisSubcommand {
     SignPq {
         #[arg(help = "Proposal file from genesis propose-pq")]
         proposal: String,
-        #[arg(long, default_value = "genesis_signature_v5.json", help = "Output signature file")]
+        #[arg(
+            long,
+            default_value = "genesis_signature_v5.json",
+            help = "Output signature file"
+        )]
         out: String,
     },
 

@@ -312,7 +312,10 @@ pub(crate) async fn cmd_anchor_pq(head_hex_opt: Option<String>) -> Result<()> {
     let active_head = match head_hex_opt {
         Some(h) => {
             let bytes = hex::decode(h.trim().trim_start_matches("0x"))?;
-            anyhow::ensure!(bytes.len() == 32, "Head CID must be 32 bytes (64 hex characters)");
+            anyhow::ensure!(
+                bytes.len() == 32,
+                "Head CID must be 32 bytes (64 hex characters)"
+            );
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&bytes);
             arr
@@ -347,7 +350,8 @@ pub(crate) async fn cmd_anchor_pq(head_hex_opt: Option<String>) -> Result<()> {
 
     let chain_dir = crate::util::get_vault_directory().join("chain");
     std::fs::create_dir_all(&chain_dir)?;
-    let tx_signer = ciphervault_chain::ConsensusSigner::load_or_create(&chain_dir.join("device.key"))?;
+    let tx_signer =
+        ciphervault_chain::ConsensusSigner::load_or_create(&chain_dir.join("device.key"))?;
     let v5_signer = super::genesis_v5::local_v5_signer(&chain_dir)?;
     let mut ledger = if chain_dir.join("blocks").exists() {
         ciphervault_chain::SovereignLedgerV5::load(
@@ -382,12 +386,7 @@ pub(crate) async fn cmd_anchor_pq(head_hex_opt: Option<String>) -> Result<()> {
         timestamp_ms: now_ms,
     };
     tx_signer.sign_tx_v5(&mut tx, ciphervault_chain::SOVEREIGN_CHAIN_ID_STR);
-    let block = ledger.propose_block(
-        &v5_signer,
-        vec![tx],
-        now_ms.saturating_add(10),
-        None,
-    )?;
+    let block = ledger.propose_block(&v5_signer, vec![tx], now_ms.saturating_add(10), None)?;
     let height = block.header.height;
     ledger.commit_block(block)?;
     println!("Anchored v5 CipherChain block {height}");

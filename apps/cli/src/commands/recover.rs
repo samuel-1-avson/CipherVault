@@ -626,8 +626,7 @@ fn rebuild_store_after_recovery(
     } else {
         (recovery_ed_pk.as_slice(), "legacy")
     };
-    let Some(genesis) = find_genesis_record(raw_records, vault_id, expected_key, suite)
-    else {
+    let Some(genesis) = find_genesis_record(raw_records, vault_id, expected_key, suite) else {
         bail!(
             "No {suite_name} genesis record found under this locator. The kit and the \
              recovered records must agree on the suite; refusing to fall back to a \
@@ -1829,15 +1828,22 @@ mod genesis_find_tests {
             .unwrap()
             .verifying_key()
             .to_bytes();
-        assert!(find_genesis_record(&[genesis_bytes], &vault_id, &wrong_pk, Suite::Legacy).is_none());
+        assert!(
+            find_genesis_record(&[genesis_bytes], &vault_id, &wrong_pk, Suite::Legacy).is_none()
+        );
         // Tampered signature fails closed.
         let mut tampered = genesis.clone();
         tampered.signature = vec![0u8; 64];
         let tampered_bytes = to_canonical_cbor(&tampered).unwrap();
         let (_, recovery_pk) = signed_genesis(&vault_id, &secret);
-        assert!(find_genesis_record(&[tampered_bytes], &vault_id, &recovery_pk, Suite::Legacy).is_none());
+        assert!(
+            find_genesis_record(&[tampered_bytes], &vault_id, &recovery_pk, Suite::Legacy)
+                .is_none()
+        );
         // No genesis at all (vault never pushed recovery records).
-        assert!(find_genesis_record(&[vec![1, 2, 3]], &vault_id, &recovery_pk, Suite::Legacy).is_none());
+        assert!(
+            find_genesis_record(&[vec![1, 2, 3]], &vault_id, &recovery_pk, Suite::Legacy).is_none()
+        );
     }
 
     fn approval_test_challenge() -> ApprovalChallenge {

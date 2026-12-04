@@ -10,8 +10,8 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use ciphervault_format::{
-    compute_digest, from_canonical_cbor, to_canonical_cbor, CompactedRecoveryLog, DeviceCertificate,
-    GenesisRecord, Suite,
+    compute_digest, from_canonical_cbor, to_canonical_cbor, CompactedRecoveryLog,
+    DeviceCertificate, GenesisRecord, Suite,
 };
 use ciphervault_recovery::OfflineRecoveryKit;
 use ciphervault_storage::client::OperatorClient;
@@ -130,7 +130,10 @@ pub(crate) async fn cmd_recovery_compact(
     }
 
     if succeeded == 0 {
-        bail!("compaction failed on every operator: {}", failures.join("; "));
+        bail!(
+            "compaction failed on every operator: {}",
+            failures.join("; ")
+        );
     }
     if !failures.is_empty() {
         eprintln!("Warning: compaction did not complete on every operator:");

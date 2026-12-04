@@ -3,9 +3,7 @@
 use crate::consensus::ValidatorSetV5;
 use crate::error::ChainError;
 use crate::light_client::SovereignVerificationResult;
-use crate::types::{
-    AnchorProofResponseV5, BlockHeaderV5, CommitmentTx, PROOF_FORMAT_VERSION,
-};
+use crate::types::{AnchorProofResponseV5, BlockHeaderV5, CommitmentTx, PROOF_FORMAT_VERSION};
 
 /// A v5 light client pinned to one chain and one CVSP validator set.
 #[derive(Debug, Clone)]
@@ -49,8 +47,8 @@ impl SovereignLightClientV5 {
         let keys = header.next_validator_keys.clone().ok_or_else(|| {
             ChainError::InvalidRotation("header carries no v5 rotation".to_string())
         })?;
-        let next = ValidatorSetV5::new(keys)
-            .map_err(|e| ChainError::InvalidRotation(e.to_string()))?;
+        let next =
+            ValidatorSetV5::new(keys).map_err(|e| ChainError::InvalidRotation(e.to_string()))?;
         self.verify_header(header).map_err(|e| {
             ChainError::InvalidRotation(format!(
                 "rotation at height {} is not certified by the current set: {e}",

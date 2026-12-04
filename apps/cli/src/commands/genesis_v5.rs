@@ -105,9 +105,8 @@ fn load_or_create_mldsa_seed(path: &std::path::Path) -> Result<[u8; 32]> {
 }
 
 pub(crate) fn local_v5_signer(chain_dir: &std::path::Path) -> Result<HybridConsensusSigner> {
-    let device =
-        ciphervault_chain::ConsensusSigner::load_or_create(&chain_dir.join("device.key"))
-            .context("load device consensus key")?;
+    let device = ciphervault_chain::ConsensusSigner::load_or_create(&chain_dir.join("device.key"))
+        .context("load device consensus key")?;
     let ml_seed = load_or_create_mldsa_seed(&chain_dir.join("device_mldsa.seed"))?;
     Ok(HybridConsensusSigner::from_seeds(
         device.seed_bytes(),
@@ -197,10 +196,7 @@ mod tests {
     }
 
     fn temp(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "cv-genesis-v5-{name}-{}",
-            rand::random::<u128>()
-        ))
+        std::env::temp_dir().join(format!("cv-genesis-v5-{name}-{}", rand::random::<u128>()))
     }
 
     #[test]

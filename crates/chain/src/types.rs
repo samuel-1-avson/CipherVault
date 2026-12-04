@@ -280,10 +280,7 @@ impl BlockHeaderV5 {
     }
 
     /// The exact bytes a v5 signature must cover.
-    pub fn payload_for_signature(
-        &self,
-        sig: &HybridBlockSignature,
-    ) -> Result<Vec<u8>, ChainError> {
+    pub fn payload_for_signature(&self, sig: &HybridBlockSignature) -> Result<Vec<u8>, ChainError> {
         let observed = sig.observed_ms.ok_or_else(|| {
             ChainError::InvalidSignature(format!(
                 "version 5 signature from {} carries no observed time",

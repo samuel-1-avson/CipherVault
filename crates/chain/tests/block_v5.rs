@@ -36,13 +36,14 @@ fn header(set: &ValidatorSetV5, proposer: &HybridConsensusSigner) -> BlockHeader
     }
 }
 
-fn signed_header(
-    set: &ValidatorSetV5,
-    signers: &[HybridConsensusSigner],
-) -> BlockHeaderV5 {
+fn signed_header(set: &ValidatorSetV5, signers: &[HybridConsensusSigner]) -> BlockHeaderV5 {
     let mut header = header(set, &signers[0]);
     for (i, signer) in signers.iter().enumerate() {
-        let observed = if i == 0 { header.timestamp_ms } else { 100 + i as u64 };
+        let observed = if i == 0 {
+            header.timestamp_ms
+        } else {
+            100 + i as u64
+        };
         header
             .hybrid_signatures
             .push(signer.sign_header_at(&header, observed).unwrap());
@@ -210,13 +211,16 @@ fn proposer_endorsement_is_mandatory_but_need_not_equal_the_median() {
             .push(signer.sign_header_at(&header, 102).unwrap());
     }
     set.verify_header_signatures(&header).unwrap();
-    set.verify_certificate(&header, &header.certificate()).unwrap();
+    set.verify_certificate(&header, &header.certificate())
+        .unwrap();
     let mut unsorted = header.certificate();
     unsorted.signatures.reverse();
     assert!(set.verify_certificate(&header, &unsorted).is_err());
 
     let mut no_proposer = header.clone();
-    no_proposer.hybrid_signatures.retain(|sig| sig.validator != no_proposer.proposer);
+    no_proposer
+        .hybrid_signatures
+        .retain(|sig| sig.validator != no_proposer.proposer);
     assert!(set.verify_header_signatures(&no_proposer).is_err());
 
     let mut bad = header.clone();

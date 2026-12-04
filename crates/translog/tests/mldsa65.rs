@@ -4,10 +4,10 @@ use ciphervault_translog::checkpoint::{open_checkpoint, open_checkpoint_hybrid, 
 use ciphervault_translog::note::{
     Ed25519NoteSigner, Ed25519NoteVerifier, Note, NoteError, NoteSignature,
 };
+use ciphervault_translog::witness::{AddCheckpointRequest, WitnessError};
 use ciphervault_translog::{
     CheckpointError, MlDsa65NoteSigner, MlDsa65NoteVerifier, SIG_TYPE_MLDSA65,
 };
-use ciphervault_translog::witness::{AddCheckpointRequest, WitnessError};
 
 const ORIGIN: &str = "example.com/log";
 
@@ -17,11 +17,8 @@ fn keys() -> (
     MlDsa65NoteSigner,
     MlDsa65NoteVerifier,
 ) {
-    let ed = Ed25519NoteSigner::new(
-        ORIGIN,
-        ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]),
-    )
-    .unwrap();
+    let ed =
+        Ed25519NoteSigner::new(ORIGIN, ed25519_dalek::SigningKey::from_bytes(&[0x11; 32])).unwrap();
     let ed_v = ed.verifier().unwrap();
     let pq = MlDsa65NoteSigner::from_seed(ORIGIN, &[0x22; 32]).unwrap();
     let pq_v = pq.verifier().unwrap();
@@ -102,12 +99,7 @@ fn tampered_text_or_pq_signature_is_rejected() {
     let mut bad_pq = note.signatures().to_vec();
     let mut signature = bad_pq[1].signature().to_vec();
     signature[0] ^= 0xff;
-    bad_pq[1] = NoteSignature::new(
-        bad_pq[1].name(),
-        bad_pq[1].key_id(),
-        signature,
-    )
-    .unwrap();
+    bad_pq[1] = NoteSignature::new(bad_pq[1].name(), bad_pq[1].key_id(), signature).unwrap();
     let mut bad = Note::new(note.text()).unwrap();
     for signature in bad_pq {
         bad.add_signature(signature).unwrap();
@@ -123,7 +115,9 @@ fn pq_verifier_key_round_trips() {
     let (_, _, pq, pq_v) = keys();
     let vkey = pq.verifier_key().unwrap();
     assert_eq!(vkey.sig_type(), SIG_TYPE_MLDSA65);
-    assert!(vkey.public_key().starts_with(b"ciphervault/mldsa65-note-v1"));
+    assert!(vkey
+        .public_key()
+        .starts_with(b"ciphervault/mldsa65-note-v1"));
     let parsed = MlDsa65NoteVerifier::from_vkey(&vkey.to_string()).unwrap();
     assert_eq!(parsed, pq_v);
 }
@@ -132,11 +126,7 @@ fn pq_verifier_key_round_trips() {
 fn witness_hybrid_verification_requires_both_log_signatures() {
     let (ed, ed_v, pq, pq_v) = keys();
     let checkpoint = checkpoint();
-    let hybrid = checkpoint
-        .sign_hybrid(&ed, &pq)
-        .unwrap()
-        .encode()
-        .unwrap();
+    let hybrid = checkpoint.sign_hybrid(&ed, &pq).unwrap().encode().unwrap();
     let body = AddCheckpointRequest::encode(0, &[], hybrid.as_bytes());
     let request = AddCheckpointRequest::parse(&body).unwrap();
     let accepted = request.verify_hybrid(&ed_v, &pq_v, None).unwrap();

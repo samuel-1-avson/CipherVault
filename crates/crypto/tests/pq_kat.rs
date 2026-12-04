@@ -8,16 +8,15 @@
 //! generation, deterministic pure signing and verification.
 
 use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes, Keypair as _,
-    MlDsa65, Seed as MlDsaSeed, Signature as MlDsaSignature, SigningKey as MlDsaSigningKey,
-    VerifyingKey as MlDsaVerifyingKey,
+    EncodedSignature, EncodedVerifyingKey, ExpandedSigningKey, ExpandedSigningKeyBytes,
+    Keypair as _, MlDsa65, Seed as MlDsaSeed, Signature as MlDsaSignature,
+    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
 use ml_kem::kem::{Decapsulate, Key as KemKey, KeyExport as KemKeyExport};
 use ml_kem::ml_kem_768::Ciphertext as MlKemCiphertext;
 use ml_kem::{
-    B32 as KemB32, DecapsulationKey as MlKemDecapsulationKey,
-    EncapsulationKey as MlKemEncapsulationKey, ExpandedDecapsulationKey, MlKem768,
-    Seed as MlKemSeed,
+    DecapsulationKey as MlKemDecapsulationKey, EncapsulationKey as MlKemEncapsulationKey,
+    ExpandedDecapsulationKey, MlKem768, Seed as MlKemSeed, B32 as KemB32,
 };
 
 fn fixture(name: &str) -> serde_json::Value {
@@ -28,8 +27,12 @@ fn fixture(name: &str) -> serde_json::Value {
 }
 
 fn hex_field(case: &serde_json::Value, key: &str) -> Vec<u8> {
-    hex::decode(case[key].as_str().unwrap_or_else(|| panic!("missing {key}")))
-        .unwrap_or_else(|_| panic!("invalid hex in {key}"))
+    hex::decode(
+        case[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing {key}")),
+    )
+    .unwrap_or_else(|_| panic!("invalid hex in {key}"))
 }
 
 #[test]
@@ -168,8 +171,9 @@ fn ml_dsa_65_verification_matches_nist_acvp() {
         let encoded_key: EncodedVerifyingKey<MlDsa65> =
             hex_field(case, "pk").try_into().expect("pk length");
         let verifying_key = MlDsaVerifyingKey::<MlDsa65>::decode(&encoded_key);
-        let encoded_signature: EncodedSignature<MlDsa65> =
-            hex_field(case, "signature").try_into().expect("signature length");
+        let encoded_signature: EncodedSignature<MlDsa65> = hex_field(case, "signature")
+            .try_into()
+            .expect("signature length");
         let expected = case["testPassed"].as_bool().expect("testPassed");
         let verified = MlDsaSignature::<MlDsa65>::decode(&encoded_signature)
             .map(|signature| {

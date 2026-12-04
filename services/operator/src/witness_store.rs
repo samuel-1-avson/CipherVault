@@ -436,11 +436,9 @@ impl WitnessStore {
         let mut logs = lock_or_recover(&self.logs, "witness_logs");
         let latest = logs.get(&origin);
         let checked = match pq_log_key {
-            Some(pq_log_key) => request.verify_hybrid(
-                log_key,
-                pq_log_key,
-                latest.map(|log| &log.tree),
-            ),
+            Some(pq_log_key) => {
+                request.verify_hybrid(log_key, pq_log_key, latest.map(|log| &log.tree))
+            }
             None => request.verify(log_key, latest.map(|log| &log.tree)),
         };
         let accepted = match checked {
@@ -488,9 +486,13 @@ impl WitnessStore {
         error: &WitnessError,
     ) {
         let refused = match pq_log_key {
-            Some(pq_log_key) => {
-                open_checkpoint_hybrid(request.signed_checkpoint(), origin, log_key, pq_log_key, &[])
-            }
+            Some(pq_log_key) => open_checkpoint_hybrid(
+                request.signed_checkpoint(),
+                origin,
+                log_key,
+                pq_log_key,
+                &[],
+            ),
             None => open_checkpoint(request.signed_checkpoint(), origin, log_key, &[]),
         };
         let Ok(refused) = refused else {
@@ -600,10 +602,7 @@ mod tests {
 
     fn hybrid_config() -> WitnessConfig {
         let mut config = config();
-        config.trusted_logs_pq = vec![hybrid_log_signer()
-            .verifier_key()
-            .unwrap()
-            .to_string()];
+        config.trusted_logs_pq = vec![hybrid_log_signer().verifier_key().unwrap().to_string()];
         config
     }
 
@@ -638,7 +637,9 @@ mod tests {
 
         // The hybrid checkpoint is accepted and survives a reload with the
         // same PQ pin.
-        store.add_checkpoint(&hybrid_body(&history, 0), 101).unwrap();
+        store
+            .add_checkpoint(&hybrid_body(&history, 0), 101)
+            .unwrap();
         drop(store);
         let store = WitnessStore::open(&dir, &hybrid_config(), "op").unwrap();
         assert_eq!(store.witnessed(ORIGIN).unwrap().size, 4);

@@ -170,8 +170,7 @@ impl OperatorState {
         // 2. DeviceCertificate: Must be signed by registered recovery authority (r_pk)
         if !is_authorized {
             if let Ok(cert) = from_canonical_cbor::<DeviceCertificate>(record) {
-                if registered_suite
-                    .is_some_and(|suite| suite.accepts_certificate(cert.version))
+                if registered_suite.is_some_and(|suite| suite.accepts_certificate(cert.version))
                     && !cert.device_signing_pk.is_empty()
                 {
                     if let Some(r_pk) = registered_recovery_pk.as_ref() {
@@ -525,8 +524,8 @@ impl OperatorState {
         if locator_hex.len() != 64 || hex::decode(locator_hex).is_err() {
             return Err("Invalid recovery locator (must be 64 hex characters)".into());
         }
-        let commitment: ExpiryCommitment = from_canonical_cbor(record)
-            .map_err(|e| format!("invalid expiry commitment: {e}"))?;
+        let commitment: ExpiryCommitment =
+            from_canonical_cbor(record).map_err(|e| format!("invalid expiry commitment: {e}"))?;
         let log_path = self
             .data_dir
             .join("recovery")
@@ -555,8 +554,7 @@ impl OperatorState {
         if commitment.vault_id != vault {
             return Err("Expiry commitment vault does not match the log".into());
         }
-        if commitment.locator.as_slice() != hex::decode(locator_hex).map_err(|e| e.to_string())?
-        {
+        if commitment.locator.as_slice() != hex::decode(locator_hex).map_err(|e| e.to_string())? {
             return Err("Expiry commitment locator does not match the request".into());
         }
         commitment
@@ -598,7 +596,9 @@ impl OperatorState {
                 .as_slice()
                 .try_into()
                 .map_err(|_| "Expiry commitment has a malformed envelope CID")?;
-            if genesis_cids.contains(&cid) || certificate_cids.contains(&cid) || head_cids.contains(&cid)
+            if genesis_cids.contains(&cid)
+                || certificate_cids.contains(&cid)
+                || head_cids.contains(&cid)
             {
                 return Err("Expiry commitment names an authority record".into());
             }

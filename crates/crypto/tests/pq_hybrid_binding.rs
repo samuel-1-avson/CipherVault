@@ -26,7 +26,10 @@ fn recipient() -> (HybridKemSecretKey, HybridKemPublicKey) {
 fn hybrid_kem_round_trip_and_recipient_binding() {
     let (kem_key, public) = recipient();
     let sealed = seal_hybrid(&public, b"hybrid binding").expect("seal");
-    assert_eq!(open_hybrid(&kem_key, &sealed).expect("open"), b"hybrid binding");
+    assert_eq!(
+        open_hybrid(&kem_key, &sealed).expect("open"),
+        b"hybrid binding"
+    );
 
     let other = HybridKemSecretKey::from_seeds(seed32(7), seed64(8));
     assert!(
@@ -41,7 +44,17 @@ fn every_sealed_box_region_is_authenticated() {
     let sealed = seal_hybrid(&public, b"every region counts").expect("seal");
     let mut positions: Vec<usize> = (0..sealed.len()).step_by(139).collect();
     positions.extend([
-        0, 1, 2, 3, 4, 33, 34, 35, sealed.len() / 2, sealed.len() - 2, sealed.len() - 1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        33,
+        34,
+        35,
+        sealed.len() / 2,
+        sealed.len() - 2,
+        sealed.len() - 1,
     ]);
     positions.sort_unstable();
     positions.dedup();
@@ -112,7 +125,17 @@ fn every_hybrid_signature_region_is_authenticated() {
     let signature = signing_key.sign(b"binding", b"payload").expect("sign");
     let mut positions: Vec<usize> = (0..signature.len()).step_by(211).collect();
     positions.extend([
-        0, 1, 2, 3, 4, 5, 68, 69, 70, signature.len() - 2, signature.len() - 1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        68,
+        69,
+        70,
+        signature.len() - 2,
+        signature.len() - 1,
     ]);
     positions.sort_unstable();
     positions.dedup();

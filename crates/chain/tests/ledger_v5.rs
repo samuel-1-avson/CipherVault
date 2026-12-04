@@ -26,7 +26,10 @@ fn set(signers: &[HybridConsensusSigner]) -> ValidatorSetV5 {
     .unwrap()
 }
 
-fn genesis(signers: &[HybridConsensusSigner], path: Option<std::path::PathBuf>) -> SovereignLedgerV5 {
+fn genesis(
+    signers: &[HybridConsensusSigner],
+    path: Option<std::path::PathBuf>,
+) -> SovereignLedgerV5 {
     let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
     SovereignLedgerV5::create_genesis(
         "ciphervault-sovereign-v5-test",
@@ -38,11 +41,7 @@ fn genesis(signers: &[HybridConsensusSigner], path: Option<std::path::PathBuf>) 
     .unwrap()
 }
 
-fn sign_at(
-    block: &mut CipherChainBlockV5,
-    signers: &[HybridConsensusSigner],
-    timestamp: u64,
-) {
+fn sign_at(block: &mut CipherChainBlockV5, signers: &[HybridConsensusSigner], timestamp: u64) {
     for signer in signers {
         block
             .header
@@ -58,14 +57,18 @@ fn v5_genesis_commit_and_quorum() {
     assert_eq!(ledger.height(), 0);
     assert_eq!(ledger.validator_set().len(), 4);
 
-    let mut block = ledger.propose_block(&signers[0], vec![], 1_001, None).unwrap();
+    let mut block = ledger
+        .propose_block(&signers[0], vec![], 1_001, None)
+        .unwrap();
     // The proposer already signed; a quorum of 3 needs two more.
     sign_at(&mut block, &signers[1..3], 1_001);
     ledger.commit_block(block).unwrap();
     assert_eq!(ledger.height(), 1);
     assert_eq!(ledger.latest_block().header.hybrid_signatures.len(), 3);
 
-    let mut block = ledger.propose_block(&signers[1], vec![], 1_002, None).unwrap();
+    let mut block = ledger
+        .propose_block(&signers[1], vec![], 1_002, None)
+        .unwrap();
     sign_at(&mut block, &signers[2..3], 1_002);
     assert!(matches!(
         ledger.commit_block(block),
@@ -80,7 +83,12 @@ fn v5_rotation_takes_effect_for_the_next_height() {
     let mut ledger = genesis(&old, None);
 
     let mut block = ledger
-        .propose_block(&old[0], vec![], 1_001, Some(new.iter().map(|s| s.validator_key()).collect()))
+        .propose_block(
+            &old[0],
+            vec![],
+            1_001,
+            Some(new.iter().map(|s| s.validator_key()).collect()),
+        )
         .unwrap();
     sign_at(&mut block, &old[1..3], 1_001);
     ledger.commit_block(block).unwrap();
@@ -100,7 +108,9 @@ fn v5_persistence_reloads_and_reverifies() {
     let signers = make_signers(1, 4);
     let mut ledger = genesis(&signers, Some(root.clone()));
 
-    let mut block = ledger.propose_block(&signers[0], vec![], 1_001, None).unwrap();
+    let mut block = ledger
+        .propose_block(&signers[0], vec![], 1_001, None)
+        .unwrap();
     sign_at(&mut block, &signers[1..3], 1_001);
     let committed_hash = block.header.block_hash();
     ledger.commit_block(block).unwrap();
@@ -154,7 +164,9 @@ fn v4_to_v5_activation_links_parent_and_reloads() {
         v4.latest_block().header.block_hash()
     );
 
-    let mut block = v5.propose_block(&v5_signers[0], vec![], 1_002, None).unwrap();
+    let mut block = v5
+        .propose_block(&v5_signers[0], vec![], 1_002, None)
+        .unwrap();
     sign_at(&mut block, &v5_signers[1..3], 1_002);
     let hash = block.header.block_hash();
     v5.commit_block(block).unwrap();
@@ -194,10 +206,7 @@ fn v5_anchor_proof_verifies_with_cvsp_header() {
     ledger.commit_block(block).unwrap();
 
     let proof = ledger.anchor_proof(&commitment).unwrap();
-    let light = SovereignLightClientV5::new(
-        "ciphervault-sovereign-v5-test",
-        set(&signers),
-    );
+    let light = SovereignLightClientV5::new("ciphervault-sovereign-v5-test", set(&signers));
     let result = light.verify_anchor(&head, &salt, &proof).unwrap();
     assert!(result.verified);
     assert_eq!(result.height, 1);
@@ -213,9 +222,7 @@ fn v5_light_client_verifies_and_advances_rotation() {
     let mut client = SovereignLightClientV5::new("ciphervault-sovereign-v5-test", set(&old));
 
     assert_eq!(
-        client
-            .verify_header(&ledger.latest_block().header)
-            .unwrap(),
+        client.verify_header(&ledger.latest_block().header).unwrap(),
         4
     );
 
@@ -240,7 +247,9 @@ fn v5_rejects_cross_set_and_tampered_blocks() {
     let signers = make_signers(1, 4);
     let other = make_signers(10, 1);
     let ledger = genesis(&signers, None);
-    let mut block = ledger.propose_block(&signers[0], vec![], 1_001, None).unwrap();
+    let mut block = ledger
+        .propose_block(&signers[0], vec![], 1_001, None)
+        .unwrap();
 
     let mut wrong_set = block.clone();
     wrong_set.header.validator_set_hash = set(&other).set_hash();
@@ -260,7 +269,9 @@ fn v5_rejects_cross_set_and_tampered_blocks() {
 fn v5_check_block_rejects_a_foreign_chain_id() {
     let signers = make_signers(1, 4);
     let ledger = genesis(&signers, None);
-    let mut block = ledger.propose_block(&signers[0], vec![], 1_001, None).unwrap();
+    let mut block = ledger
+        .propose_block(&signers[0], vec![], 1_001, None)
+        .unwrap();
     block.header.chain_id = "foreign-chain".to_string();
 
     assert!(matches!(
@@ -273,7 +284,8 @@ fn v5_check_block_rejects_a_foreign_chain_id() {
 fn v5_load_rejects_a_foreign_chain_id() {
     let signers = make_signers(1, 4);
     let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
-    let root = std::env::temp_dir().join(format!("cv-ledger-v5-foreign-{}", rand::random::<u128>()));
+    let root =
+        std::env::temp_dir().join(format!("cv-ledger-v5-foreign-{}", rand::random::<u128>()));
     SovereignLedgerV5::create_genesis(
         "foreign-chain",
         set(&signers),
@@ -353,13 +365,7 @@ fn v5_assemble_genesis_rejects_noncanonical_fields() {
     let mut rotation = original;
     rotation.next_validator_keys = Some(vec![signers[0].validator_key()]);
     assert!(matches!(
-        SovereignLedgerV5::assemble_genesis(
-            chain_id,
-            set(&signers),
-            rotation,
-            signatures,
-            None
-        ),
+        SovereignLedgerV5::assemble_genesis(chain_id, set(&signers), rotation, signatures, None),
         Err(ChainError::InvalidGenesis(_))
     ));
 }

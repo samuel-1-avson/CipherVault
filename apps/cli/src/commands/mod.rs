@@ -421,9 +421,7 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 chain_id,
                 out,
             } => cmd_genesis_propose_pq(&validators, timestamp, &chain_id, &out),
-            GenesisSubcommand::SignPq { proposal, out } => {
-                cmd_genesis_sign_pq(&proposal, &out)
-            }
+            GenesisSubcommand::SignPq { proposal, out } => cmd_genesis_sign_pq(&proposal, &out),
             GenesisSubcommand::AssemblePq {
                 proposal,
                 signatures,

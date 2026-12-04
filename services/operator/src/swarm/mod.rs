@@ -1787,14 +1787,16 @@ async fn handle_swarm_event(
                 let chain_hash =
                     libp2p::gossipsub::IdentTopic::new(ciphervault_chain::sync::CHAIN_SYNC_TOPIC)
                         .hash();
-                let chain_v5_hash = libp2p::gossipsub::IdentTopic::new(
-                    ciphervault_chain::CHAIN_SYNC_V5_TOPIC,
-                )
-                .hash();
+                let chain_v5_hash =
+                    libp2p::gossipsub::IdentTopic::new(ciphervault_chain::CHAIN_SYNC_V5_TOPIC)
+                        .hash();
                 let (acceptance, backfill_target) = if message.topic == chain_hash {
                     accept_chain_message(state, loop_state, &message.data)
                 } else if message.topic == chain_v5_hash {
-                    (accept_chain_message_v5(state, loop_state, &message.data), None)
+                    (
+                        accept_chain_message_v5(state, loop_state, &message.data),
+                        None,
+                    )
                 } else {
                     (
                         accept_control_message(state, loop_state, &message.data),

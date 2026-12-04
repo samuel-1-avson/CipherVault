@@ -46,10 +46,7 @@ fn verify_pos_receipt(
     }
 }
 
-fn verify_lease_receipt(
-    receipt: &LeaseReceipt,
-    info: &crate::types::OperatorInfo,
-) -> bool {
+fn verify_lease_receipt(receipt: &LeaseReceipt, info: &crate::types::OperatorInfo) -> bool {
     if receipt
         .signature_hex
         .starts_with(crate::signature_blob::HYBRID_PREFIX)
@@ -63,8 +60,7 @@ fn verify_lease_receipt(
 }
 
 fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
-    if sequence < RECOVERY_LOG_WARN_AT
-        || RECOVERY_LOG_CAPACITY_WARNED.swap(true, Ordering::Relaxed)
+    if sequence < RECOVERY_LOG_WARN_AT || RECOVERY_LOG_CAPACITY_WARNED.swap(true, Ordering::Relaxed)
     {
         return;
     }
@@ -296,31 +292,31 @@ impl MultiOperatorPool {
             let uploads = chunk.iter().map(|(cid, data)| {
                 let info = info.clone();
                 async move {
-                let mut challenge_nonce = [0u8; 32];
-                rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut challenge_nonce);
-                let expected_proof = crate::compute_pos_proof(cid, &challenge_nonce, data);
+                    let mut challenge_nonce = [0u8; 32];
+                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut challenge_nonce);
+                    let expected_proof = crate::compute_pos_proof(cid, &challenge_nonce, data);
 
-                let already_present = match client
-                    .challenge_object_pos(token, cid, &challenge_nonce)
-                    .await
-                {
-                    Ok(receipt) => verify_pos_receipt(&receipt, &info, &expected_proof),
-                    Err(_) => false,
-                };
-                if already_present {
-                    return Ok(());
-                }
-                client
-                    .put_object(token, cid, data.clone())
-                    .await
-                    .map_err(|error| {
-                        eprintln!(
-                            "Upload to {} failed for object {}: {}",
-                            client.endpoint(),
-                            hex::encode(cid),
-                            error
-                        );
-                    })
+                    let already_present = match client
+                        .challenge_object_pos(token, cid, &challenge_nonce)
+                        .await
+                    {
+                        Ok(receipt) => verify_pos_receipt(&receipt, &info, &expected_proof),
+                        Err(_) => false,
+                    };
+                    if already_present {
+                        return Ok(());
+                    }
+                    client
+                        .put_object(token, cid, data.clone())
+                        .await
+                        .map_err(|error| {
+                            eprintln!(
+                                "Upload to {} failed for object {}: {}",
+                                client.endpoint(),
+                                hex::encode(cid),
+                                error
+                            );
+                        })
                 }
             });
             if join_all(uploads).await.iter().any(|result| result.is_err()) {
@@ -356,28 +352,28 @@ impl MultiOperatorPool {
             let verifications = chunk.iter().map(|(cid, data)| {
                 let info = info.clone();
                 async move {
-                let mut nonce = [0u8; 32];
-                rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
-                let expected_proof = crate::compute_pos_proof(cid, &nonce, data);
+                    let mut nonce = [0u8; 32];
+                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+                    let expected_proof = crate::compute_pos_proof(cid, &nonce, data);
 
-                let verified = match client.challenge_object_pos(token, cid, &nonce).await {
-                    Ok(receipt) => verify_pos_receipt(&receipt, &info, &expected_proof),
-                    Err(_) => {
-                        // Transparent fallback to full object readback for older operator versions
-                        match client.get_object(token, cid).await {
-                            Ok(bytes) => ciphervault_format::compute_digest(&bytes) == *cid,
-                            Err(_) => false,
+                    let verified = match client.challenge_object_pos(token, cid, &nonce).await {
+                        Ok(receipt) => verify_pos_receipt(&receipt, &info, &expected_proof),
+                        Err(_) => {
+                            // Transparent fallback to full object readback for older operator versions
+                            match client.get_object(token, cid).await {
+                                Ok(bytes) => ciphervault_format::compute_digest(&bytes) == *cid,
+                                Err(_) => false,
+                            }
                         }
+                    };
+                    if !verified {
+                        eprintln!(
+                            "Readback verification failed on {} for {}",
+                            client.endpoint(),
+                            hex::encode(cid),
+                        );
                     }
-                };
-                if !verified {
-                    eprintln!(
-                        "Readback verification failed on {} for {}",
-                        client.endpoint(),
-                        hex::encode(cid),
-                    );
-                }
-                verified
+                    verified
                 }
             });
             if join_all(verifications)
