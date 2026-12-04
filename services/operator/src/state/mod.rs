@@ -169,6 +169,10 @@ pub struct OperatorState {
     // tips otherwise (unready until backfilled to genesis).
     chain_sync: Mutex<ChainSyncSlot>,
     chain_sync_v5: Mutex<ChainSyncSlotV5>,
+    // CipherChain v5 consensus key (CHAIN-06, ADR-018): its own seed file,
+    // independent of the operator identity keys above. It signs only while
+    // its validator id is in the v5 set the replica derived.
+    chain_signer_v5: ciphervault_chain::HybridConsensusSigner,
     // Out-of-band authorization challenges: challenge_id -> (ApprovalChallenge, Vec<SignedApprovalReceipt>)
     pub approval_challenges: Mutex<
         HashMap<

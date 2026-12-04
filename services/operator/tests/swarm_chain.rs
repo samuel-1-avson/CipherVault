@@ -16,7 +16,8 @@ use ciphervault_chain::sync::{ChainSyncEnvelope, ChainSyncMsg, ProposalMsg, Vote
 use ciphervault_chain::{
     hash_leaf, BlockHeader, ChainSyncEnvelopeV5, ChainSyncMsgV5, CipherChainBlock,
     CipherChainBlockV5, CommitmentTx, ConsensusSigner, HybridConsensusSigner, MerkleTree,
-    SovereignLedger, SovereignLedgerV5, ValidatorSet, ValidatorSetV5, SOVEREIGN_CHAIN_ID_STR,
+    ProposalMsgV5, SovereignLedger, SovereignLedgerV5, ValidatorSet, ValidatorSetV5,
+    SOVEREIGN_CHAIN_ID_STR,
 };
 use ciphervault_crypto::generate_signing_key;
 use ciphervault_operator::state::ChainAdmissionV5;
@@ -53,6 +54,19 @@ fn legacy_state(
 }
 
 async fn boot_node(operator_id: &str) -> (TestNode, Arc<OperatorState>) {
+    boot_node_with(operator_id, None).await
+}
+
+/// The operator's v5 consensus seed file: the Ed25519 seed, then the
+/// ML-DSA-65 seed.
+const V5_VALIDATOR_SEED_FILE: &str = "validator_v5.seed";
+
+/// Boots an operator whose v5 consensus seed file is written before it
+/// starts, so the test knows its validator key.
+async fn boot_node_with(
+    operator_id: &str,
+    v5_seeds: Option<([u8; 32], [u8; 32])>,
+) -> (TestNode, Arc<OperatorState>) {
     let slot = NODE_COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(
         "ciphervault-swarm-chain-{}-{}-{}",
@@ -60,6 +74,10 @@ async fn boot_node(operator_id: &str) -> (TestNode, Arc<OperatorState>) {
         slot,
         operator_id,
     ));
+    if let Some((ed, ml)) = v5_seeds {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(V5_VALIDATOR_SEED_FILE), [ed, ml].concat()).unwrap();
+    }
     let state = Arc::new(legacy_state(
         operator_id.to_string(),
         dir.clone(),
@@ -1010,4 +1028,98 @@ async fn v5_bootstrap_requires_a_pinned_set_and_no_replica() {
     let _ = std::fs::remove_dir_all(&source);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dual_dir);
+}
+
+/// Seed pairs for the voting tests: `(Ed25519 seed, ML-DSA-65 seed)`.
+fn v5_vote_seeds(count: u8) -> Vec<([u8; 32], [u8; 32])> {
+    (0..count)
+        .map(|i| ([0x31 + i; 32], [0xc1 + i; 32]))
+        .collect()
+}
+
+/// Persists a v5 genesis certified by all of `signers` into the node's
+/// chain directory and installs `set` on the node.
+async fn install_v5_genesis(
+    node: &TestNode,
+    state: &Arc<OperatorState>,
+    signers: &[HybridConsensusSigner],
+    set: &ValidatorSetV5,
+) {
+    let chain_dir = node.dir.join("chain");
+    std::fs::create_dir_all(&chain_dir).unwrap();
+    let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
+    SovereignLedgerV5::create_genesis(
+        SOVEREIGN_CHAIN_ID_STR,
+        set.clone(),
+        &refs,
+        1_000,
+        Some(chain_dir),
+    )
+    .unwrap();
+    node.handle
+        .set_chain_validators_v5(set.clone())
+        .await
+        .unwrap();
+    state.set_chain_validators_v5(set.clone());
+    assert_eq!(state.chain_hub_height_v5(), Some(0));
+}
+
+/// CHAIN-06: operators in the v5 set vote on the proposals they accept.
+///
+/// Four validators, quorum 3: operators A and B, a third validator that is
+/// offline, and a device key that proposes. A relay outside the set takes
+/// each proposal in, as the HTTP publish path does, and gossips it. The
+/// proposer's endorsement plus the two operator votes certify each height
+/// on every node, and the second height builds on the first block's median
+/// time.
+#[tokio::test]
+async fn v5_operators_vote_proposals_into_blocks() {
+    let seeds = v5_vote_seeds(4);
+    let signers: Vec<HybridConsensusSigner> = seeds
+        .iter()
+        .map(|(ed, ml)| HybridConsensusSigner::from_seeds(*ed, *ml))
+        .collect();
+    let set = ValidatorSetV5::new(
+        signers
+            .iter()
+            .map(HybridConsensusSigner::validator_key)
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(set.quorum_threshold(), 3);
+    let device = &signers[3];
+
+    let (node_a, state_a) = boot_node_with("chain-op-v5-vote-a", Some(seeds[0])).await;
+    let (node_b, state_b) = boot_node_with("chain-op-v5-vote-b", Some(seeds[1])).await;
+    let (relay, state_r) = boot_node("chain-op-v5-vote-relay").await;
+    for (node, state) in [(&node_a, &state_a), (&node_b, &state_b), (&relay, &state_r)] {
+        install_v5_genesis(node, state, &signers, &set).await;
+    }
+    dial_and_wait(&relay, &node_a).await;
+    dial_and_wait(&relay, &node_b).await;
+    dial_and_wait(&node_a, &node_b).await;
+
+    for height in 1..=2u64 {
+        let ledger =
+            SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, state_r.data_dir.join("chain"))
+                .unwrap();
+        assert_eq!(ledger.height(), height - 1);
+        let parent_ms = ledger.latest_block().header.timestamp_ms;
+        let block = ledger
+            .propose_block(device, vec![], parent_ms + 1, None)
+            .unwrap();
+        let msg = ChainSyncMsgV5::Proposal(ProposalMsgV5 { block });
+        state_r.ingest_chain_msg_v5(device.validator_id(), msg.clone());
+        let raw = serde_json::to_vec(&ChainSyncEnvelopeV5::seal(device, msg).unwrap()).unwrap();
+        publish_chain_v5_until_ok(&relay, raw).await;
+
+        for state in [&state_a, &state_b, &state_r] {
+            wait_v5_height(state, height).await;
+        }
+        let tip = |state: &Arc<OperatorState>| {
+            state.chain_block_range_v5(height, 1)[0].header.block_hash()
+        };
+        assert_eq!(tip(&state_a), tip(&state_b));
+        assert_eq!(tip(&state_a), tip(&state_r));
+    }
 }

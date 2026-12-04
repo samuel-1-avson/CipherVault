@@ -65,6 +65,7 @@ impl OperatorState {
             signing_key.to_bytes(),
             ml_dsa_seed,
         );
+        let chain_signer_v5 = load_or_create_chain_signer_v5(&data_dir);
 
         let mut state = Self {
             operator_id,
@@ -99,6 +100,7 @@ impl OperatorState {
             swarm_handle: Mutex::new(None),
             chain_sync: Mutex::new(ChainSyncSlot::default()),
             chain_sync_v5: Mutex::new(ChainSyncSlotV5::default()),
+            chain_signer_v5,
             transparency_log: None,
             transparency_log_error: None,
             witness: std::sync::Arc::new(crate::witness_api::WitnessService::disabled()),
@@ -514,24 +516,169 @@ impl OperatorState {
             .map(|hub| hub.is_complete())
             .unwrap_or(false)
     }
+
+    /// This operator's v5 validator key, for pinning in a genesis,
+    /// activation or rotation set. Public.
+    pub fn chain_validator_key_v5(&self) -> ciphervault_chain::ValidatorKey {
+        self.chain_signer_v5.validator_key()
+    }
+
+    /// Endorses a proposal this operator's v5 hub accepted (CHAIN-06,
+    /// ADR-018) and returns the sealed vote to gossip on the v5 topic.
+    ///
+    /// Votes only as a member of the set the replica derived, on a complete
+    /// replica, for a pending proposal at the next height that it has not
+    /// already endorsed. The vote lock is written and synced before the
+    /// endorsement is signed: one height, one block hash, also across
+    /// restarts. The vote is then applied to the local hub, where it may
+    /// complete the certificate. `None` means no vote.
+    pub fn chain_vote_v5(
+        &self,
+        height: u64,
+        block_hash: [u8; 32],
+    ) -> Option<ciphervault_chain::ChainSyncEnvelopeV5> {
+        use ciphervault_chain::sync::IngestOutcome;
+        use ciphervault_chain::{ChainSyncEnvelopeV5, ChainSyncMsgV5, VoteMsgV5};
+        let mut slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        let hub = slot.hub.as_mut()?;
+        let id = self.chain_signer_v5.validator_id();
+        if !hub.is_complete()
+            || height != hub.ledger().height() + 1
+            || !hub.ledger().validator_set().contains_id(&id)
+        {
+            return None;
+        }
+        let header = hub.proposal(height, &block_hash)?.header.clone();
+        let endorsed = header
+            .hybrid_signatures
+            .iter()
+            .any(|sig| sig.validator == id)
+            || hub
+                .collector()
+                .votes_for(height, &block_hash)
+                .is_some_and(|votes| votes.contains_key(&id));
+        if endorsed {
+            return None;
+        }
+        if let Err(e) = self.lock_vote_v5(height, &block_hash) {
+            eprintln!("chain v5: no vote at height {height}: {e}");
+            return None;
+        }
+        let observed_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let endorsement = self
+            .chain_signer_v5
+            .sign_header_at(&header, observed_ms)
+            .ok()?;
+        let msg = ChainSyncMsgV5::Vote(VoteMsgV5 {
+            chain_id: header.chain_id.clone(),
+            header,
+            observed_ms,
+            endorsement,
+        });
+        let envelope = ChainSyncEnvelopeV5::seal(&self.chain_signer_v5, msg.clone()).ok()?;
+        if matches!(hub.ingest_msg(id, &msg), IngestOutcome::Committed { .. }) {
+            let set = hub.ledger().validator_set().clone();
+            slot.validators = Some(set);
+        }
+        Some(envelope)
+    }
+
+    /// Records the v5 vote lock before an endorsement is signed. Allowed:
+    /// no lock yet, a lock at a lower height, or the same height and block
+    /// hash. Anything else, and a lock that cannot be read, refuses.
+    fn lock_vote_v5(&self, height: u64, block_hash: &[u8; 32]) -> Result<(), String> {
+        let path = self.data_dir.join(V5_VOTE_LOCK_FILE);
+        let block_hash = hex::encode(block_hash);
+        match fs::read(&path) {
+            Ok(raw) => {
+                let lock: VoteLockV5 = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("unreadable v5 vote lock: {e}"))?;
+                if lock.height > height {
+                    return Err(format!("already voted at height {}", lock.height));
+                }
+                if lock.height == height {
+                    return if lock.block_hash == block_hash {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "already voted for another block at height {height}"
+                        ))
+                    };
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("unreadable v5 vote lock: {e}")),
+        }
+        let bytes =
+            serde_json::to_vec(&VoteLockV5 { height, block_hash }).map_err(|e| e.to_string())?;
+        crate::log_store::write_atomic(&path, &bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// The operator's v5 consensus seed (ADR-018): the Ed25519 seed, then the
+/// ML-DSA-65 seed.
+const V5_VALIDATOR_SEED_FILE: &str = "validator_v5.seed";
+
+/// The v5 voter's lock (ADR-018). It sits beside the consensus seed, not in
+/// `chain/`, so restoring the chain directory from a backup cannot erase it.
+const V5_VOTE_LOCK_FILE: &str = "chain_vote_lock_v5.json";
+
+/// The last height this operator endorsed in v5, and the block it endorsed.
+#[derive(Serialize, Deserialize)]
+struct VoteLockV5 {
+    height: u64,
+    block_hash: String,
 }
 
 /// Loads the operator's independent 32-byte ML-DSA seed, creating it with
 /// owner-only permissions on first start. The seed is not derived from the
 /// Ed25519 key: a compromise of the classical half must not yield the PQ half.
 fn load_or_create_operator_ml_dsa_seed(data_dir: &std::path::Path) -> [u8; 32] {
-    const SEED_FILE: &str = "operator_mldsa.seed";
-    let path = data_dir.join(SEED_FILE);
+    load_or_create_secret_seed(
+        &data_dir.join("operator_mldsa.seed"),
+        32,
+        "operator ML-DSA seed",
+    )
+    .try_into()
+    .expect("seed length is checked")
+}
+
+/// Loads the operator's v5 consensus key, creating its seed on first start.
+/// It is independent of the operator identity keys: a compromise of the
+/// key that signs receipts and leases does not grant consensus authority,
+/// and the consensus key can rotate without changing the identity.
+fn load_or_create_chain_signer_v5(
+    data_dir: &std::path::Path,
+) -> ciphervault_chain::HybridConsensusSigner {
+    let seed = load_or_create_secret_seed(
+        &data_dir.join(V5_VALIDATOR_SEED_FILE),
+        64,
+        "operator v5 consensus seed",
+    );
+    let (ed25519_seed, ml_dsa_seed) = seed.split_at(32);
+    ciphervault_chain::HybridConsensusSigner::from_seeds(
+        ed25519_seed.try_into().expect("32-byte half"),
+        ml_dsa_seed.try_into().expect("32-byte half"),
+    )
+}
+
+/// Loads a secret seed of exactly `len` bytes, or creates one from fresh
+/// randomness with owner-only permissions (temp file, fsync, rename). A file
+/// of the wrong length stops the operator rather than replacing a key.
+fn load_or_create_secret_seed(path: &std::path::Path, len: usize, what: &str) -> Vec<u8> {
     if path.is_file() {
-        let bytes = std::fs::read(&path).expect("operator ML-DSA seed must be readable");
-        return bytes
-            .try_into()
-            .expect("operator ML-DSA seed must be exactly 32 bytes");
+        let bytes = fs::read(path).unwrap_or_else(|e| panic!("{what} must be readable: {e}"));
+        assert_eq!(bytes.len(), len, "{what} must be exactly {len} bytes");
+        return bytes;
     }
 
-    let seed: [u8; 32] = rand::random();
+    let mut seed = Vec::with_capacity(len);
+    while seed.len() < len {
+        seed.extend_from_slice(&rand::random::<[u8; 32]>());
+    }
+    seed.truncate(len);
     let tmp = path.with_extension(format!("tmp-{}", rand::random::<u128>()));
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -540,17 +687,18 @@ fn load_or_create_operator_ml_dsa_seed(data_dir: &std::path::Path) -> [u8; 32] {
     }
     let mut file = options
         .open(&tmp)
-        .expect("operator ML-DSA seed temp must be creatable");
+        .unwrap_or_else(|e| panic!("{what} temp must be creatable: {e}"));
     {
         use std::io::Write as _;
         file.write_all(&seed)
-            .expect("operator ML-DSA seed must be writable");
+            .unwrap_or_else(|e| panic!("{what} must be writable: {e}"));
     }
-    file.sync_all().expect("operator ML-DSA seed must fsync");
+    file.sync_all()
+        .unwrap_or_else(|e| panic!("{what} must fsync: {e}"));
     drop(file);
     #[cfg(windows)]
     ciphervault_file_lock::lock_secret_file(&tmp)
-        .expect("operator ML-DSA seed ACL must be owner-only");
-    std::fs::rename(&tmp, &path).expect("operator ML-DSA seed must be persisted");
+        .unwrap_or_else(|e| panic!("{what} ACL must be owner-only: {e:?}"));
+    fs::rename(&tmp, path).unwrap_or_else(|e| panic!("{what} must be persisted: {e}"));
     seed
 }

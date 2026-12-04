@@ -280,6 +280,12 @@ impl ChainSyncHubV5 {
         &self.collector
     }
 
+    /// A proposal this hub accepted for `height` and has not yet decided.
+    /// A validator endorses only proposals returned here.
+    pub fn proposal(&self, height: u64, hash: &[u8; 32]) -> Option<&CipherChainBlockV5> {
+        self.proposals.get(&(height, *hash))
+    }
+
     /// Validates and applies one JSON `ChainSyncEnvelopeV5`.
     pub fn ingest(&mut self, raw: &[u8]) -> IngestOutcome {
         let envelope: ChainSyncEnvelopeV5 = match serde_json::from_slice(raw) {

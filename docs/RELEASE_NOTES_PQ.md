@@ -22,8 +22,12 @@ CipherVault now has two chain suites:
 
 - Multi-party v5 **activation** ceremony; `chain activate-pq` is the local
   single-validator path.
-- A v5 anchor producer for multi-validator fleets. `anchor-pq` is local
-  solo-chain only; multi-validator anchoring still uses the v4 anchor path.
+- A v5 block producer for multi-validator fleets. An operator whose v5
+  consensus key is pinned in the set now votes on the proposals its replica
+  accepts (ADR-018, proposed). Nothing in production proposes to a fleet yet,
+  and there is no command to export an operator's v5 key for a set.
+  `anchor-pq` is local solo-chain only; multi-validator anchoring still uses
+  the v4 anchor path.
 - Bootstrapping a v5 replica while the operator's `chain/` directory still
   holds v4 blocks. The v5 replica shares that directory, so the v4 history
   must be moved to its backup first (see `POST_QUANTUM_ROLLOUT.md`). An

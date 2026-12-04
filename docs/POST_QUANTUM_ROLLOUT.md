@@ -40,6 +40,17 @@ v1-v4 blocks until the explicit activation boundary.
   into the same directory).
 - V4 and v5 gossip are separate topics; a v4-only operator ignores v5
   envelopes and keeps producing v4 blocks.
+- Every operator has its own v5 consensus key in `validator_v5.seed` in the
+  data directory: owner-only, created at first start, never derived from the
+  operator identity keys. The startup banner prints its validator id. There
+  is no export command for the full key yet.
+- An operator whose key is pinned in the v5 set is a validator (ADR-018). It
+  endorses the first valid proposal its replica accepts at the next height
+  and gossips the vote. An operator outside the set relays and never signs.
+- The vote lock `chain_vote_lock_v5.json` sits beside the seed, outside
+  `chain/`. It is written and synced before every endorsement and refuses a
+  second block at a height already voted on. An unreadable lock stops voting
+  until an operator repairs it.
 - `chain activate-pq` is the local single-validator activation path. It links
   the activation block to the v4 parent and reuses the v4 state root.
 - Multi-party v5 activation still requires the signature ceremony; do not
@@ -100,6 +111,10 @@ hash and reuse its state root; otherwise abort and restore the v4 backup.
   not commit; if it did, treat the v4 backup as historical evidence.
 - Keep validator CVSP keys and the v5 genesis validator-set file with the
   chain backup. Losing either makes the v5 history unverifiable.
+- Back up an operator's `validator_v5.seed` with its identity keys. Never
+  start two operators from one seed. Never restore an older
+  `chain_vote_lock_v5.json` over a newer one. Either mistake lets the key
+  sign two blocks at one height.
 - Test the restore path on a copy before declaring the backup valid.
 
 ## WebAuthn and libp2p Noise risks

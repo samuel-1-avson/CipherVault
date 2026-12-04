@@ -670,6 +670,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("  Operator ID:     {}", args.operator_id.yellow());
     println!("  Signing PK:      {}", pk_hex.dimmed());
+    // Public id only (SHA-256 of the v5 consensus key); never the seed.
+    println!(
+        "  v5 Validator ID: {}",
+        hex::encode(state.chain_validator_key_v5().id()).dimmed()
+    );
     println!("  Data Directory:  {}", args.data_dir.display());
     println!("  Listening on:    http://{}", addr);
     println!();
