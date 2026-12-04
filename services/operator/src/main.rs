@@ -239,10 +239,86 @@ enum OperatorCommand {
         /// Bootstrap multiaddrs to include in the list.
         addrs: Vec<String>,
     },
+    /// Print this operator's v5 (CVSP) validator public key as hex on
+    /// stdout, for pinning in a v5 activation, genesis or rotation set.
+    /// Creates the key on first use; it is the key the daemon signs with.
+    ChainV5Key,
+    /// Sign a multi-party v5 activation proposal (ADR-020) from
+    /// `ciphervault chain activate-propose`. The proposal is checked against
+    /// this operator's own v4 replica in `<data-dir>/chain`, and the
+    /// signature is recorded in the v5 vote lock: one activation per height.
+    SignChainActivationV5 {
+        /// Proposal file.
+        proposal: PathBuf,
+        #[arg(
+            long,
+            help = "Unsigned activation hash the members confirmed out of band (hex), as printed by `chain activate-propose`; the proposal must hash to it"
+        )]
+        activation_hash: String,
+        #[arg(
+            long,
+            default_value = "activation_signature_v5.json",
+            help = "Output signature file"
+        )]
+        out: PathBuf,
+    },
 }
 
-fn run_command(command: OperatorCommand) -> Result<(), Box<dyn std::error::Error>> {
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn run_command(
+    command: OperatorCommand,
+    data_dir: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use ciphervault_operator::chain_activation_v5::{
+        chain_validator_key_v5, sign_chain_activation_v5,
+    };
     match command {
+        OperatorCommand::ChainV5Key => {
+            let key = chain_validator_key_v5(data_dir)?;
+            println!("{}", hex::encode(&key.key));
+            eprintln!("v5 validator id: {}", hex::encode(key.id()));
+            Ok(())
+        }
+        OperatorCommand::SignChainActivationV5 {
+            proposal,
+            activation_hash,
+            out,
+        } => {
+            let raw = fs::read_to_string(&proposal)?;
+            let proposal: ciphervault_chain::ActivationProposalV5 = serde_json::from_str(&raw)
+                .map_err(|e| format!("not a v5 activation proposal: {e}"))?;
+            let agreed: [u8; 32] = hex::decode(activation_hash.trim().trim_start_matches("0x"))
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("--activation-hash must be 32 bytes of hex")?;
+            let header = &proposal.header;
+            eprintln!("CipherChain v5 activation");
+            eprintln!("  Chain ID:    {}", proposal.chain_id);
+            eprintln!(
+                "  Parent:      {} {}",
+                proposal.parent_height, proposal.parent_hash
+            );
+            eprintln!(
+                "  Activation:  {} {}",
+                header.height,
+                hex::encode(header.block_hash())
+            );
+            eprintln!("  Members:     {}", proposal.validators.len());
+            eprintln!("  Set hash:    {}", hex::encode(header.validator_set_hash));
+            eprintln!("  Proposer:    {}", hex::encode(header.proposer));
+            eprintln!("  Timestamp:   {}", header.timestamp_ms);
+            let signature = sign_chain_activation_v5(data_dir, &proposal, &agreed, now_ms())?;
+            fs::write(&out, serde_json::to_string_pretty(&signature)?)?;
+            println!("Signature written to {}", out.display());
+            println!("  Validator: {}", hex::encode(signature.validator));
+            Ok(())
+        }
         OperatorCommand::SignBootstrapList { key_file, addrs } => {
             let bytes = fs::read(&key_file)?;
             if bytes.len() != 32 {
@@ -354,7 +430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
     if let Some(command) = args.command {
-        return run_command(command);
+        return run_command(command, &args.data_dir);
     }
 
     // The print-and-exit modes bind no listener and serve nothing, so they

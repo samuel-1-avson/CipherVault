@@ -1,5 +1,6 @@
 //! CLI command implementations.
 
+pub(crate) mod activation_v5;
 pub(crate) mod agent_bridge;
 pub(crate) mod agent_hooks;
 pub(crate) mod agent_log;
@@ -43,6 +44,7 @@ pub(crate) mod track;
 pub(crate) mod update;
 pub(crate) mod vault_secret;
 
+pub(crate) use activation_v5::*;
 pub(crate) use agent_bridge::*;
 pub(crate) use agent_hooks::*;
 pub(crate) use agent_log::*;
@@ -401,6 +403,34 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 chain_id,
                 timestamp,
             } => cmd_chain_activate_pq(&v4_chain_dir, &v5_chain_dir, &chain_id, timestamp),
+            crate::ChainSubcommand::ActivatePropose {
+                v4_chain_dir,
+                validator_key_files,
+                proposer,
+                timestamp,
+                chain_id,
+                out,
+            } => cmd_chain_activate_propose(
+                &v4_chain_dir,
+                &validator_key_files,
+                proposer.as_deref(),
+                timestamp,
+                &chain_id,
+                &out,
+            ),
+            crate::ChainSubcommand::ActivateAssemble {
+                proposal,
+                signatures,
+                v4_chain_dir,
+                chain_dir,
+                chain_id,
+            } => cmd_chain_activate_assemble(
+                &proposal,
+                &signatures,
+                &v4_chain_dir,
+                &chain_dir,
+                &chain_id,
+            ),
         },
         crate::Commands::Genesis { sub } => match sub {
             GenesisSubcommand::Propose {

@@ -3,6 +3,7 @@
 //! Provides the immutable ciphertext object store, lease commitments, challenge-response
 //! authentication, and append-only recovery logs for CipherVault.
 
+pub mod chain_activation_v5;
 pub mod chain_producer_v5;
 pub mod chain_v5_api;
 pub mod handlers;
