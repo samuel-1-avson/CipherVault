@@ -1,4 +1,4 @@
-"""CipherVault agent tools (15 tools) and schema definitions."""
+"""CipherVault agent tools (16 tools) and schema definitions."""
 
 from __future__ import annotations
 
@@ -418,6 +418,13 @@ def _tool_status(params, **kwargs):
             args.append("--watcher")
     res = _runtime.resolve(bridge, "_run_cli_json")(args, cwd)
     data = res.get("data") if res.get("success") else None
+    if isinstance(data, dict) and res.get("success"):
+        suite = data.get("suite")
+        res = dict(
+            res,
+            vault_suite=suite if suite in ("legacy", "pq") else "unknown",
+            vault_suite_supported=suite in ("legacy", "pq"),
+        )
     if want_watcher and res.get("success"):
         if isinstance(data, dict) and data.get("vault") is False:
             health = {
@@ -586,6 +593,93 @@ def _tool_operator_info(params, **kwargs):
         "operators": entries,
         **_summarize_operator_info(entries),
     }
+    return json.dumps(_attach_posture(payload, cwd))
+
+
+def _version_at_least(version, floor):
+    """True when `version` parses to at least `floor` (three numeric parts)."""
+    def parts(value):
+        return tuple(int(part) for part in re.findall(r"\d+", value or "")[:3])
+
+    have, need = parts(version), parts(floor)
+    return len(have) == 3 and len(need) == 3 and have >= need
+
+
+def _pq_preflight_payload(status_data, operator_payload):
+    """Plan a `migrate pq` without executing it; no kit or secret material."""
+    status_data = status_data if isinstance(status_data, dict) else {}
+    operator_payload = operator_payload if isinstance(operator_payload, dict) else {}
+    suite = status_data.get("suite")
+    suite_supported = suite in ("legacy", "pq")
+    suite = suite if suite_supported else "unknown"
+    migration_needed = suite == "legacy"
+    blockers, warnings = [], []
+    if not suite_supported:
+        blockers.append(
+            "vault suite unavailable: this CLI predates status.suite (newer than 1.0.39)"
+        )
+    if operator_payload.get("success"):
+        total = operator_payload.get("total", 0)
+        reachable = operator_payload.get("reachable", 0)
+        if reachable < total:
+            blockers.append(f"{total - reachable} operator(s) unreachable")
+        older = [
+            op.get("operator_id") or op.get("endpoint") or "unknown"
+            for op in operator_payload.get("operators", [])
+            if op.get("reachable")
+            and op.get("binary_version")
+            and not _version_at_least(op["binary_version"], "1.0.39")
+        ]
+        if older:
+            blockers.append("operators older than 1.0.39: " + ", ".join(str(op) for op in older))
+        warnings.extend(operator_payload.get("warnings") or [])
+    else:
+        blockers.append(
+            "operator list unavailable: " + str(operator_payload.get("error") or "unknown error")
+        )
+    notes = [
+        "Planning only: this tool never executes migrate pq and never handles the kit.",
+        "Run the command from the vault workspace; the kit path must point at the offline recovery kit.",
+    ]
+    if suite == "pq":
+        notes.append("This vault is already CV-PQ-1; no migration is needed.")
+    ready = bool(migration_needed and not blockers)
+    return {
+        "success": True,
+        "vault_suite": suite,
+        "migration_needed": migration_needed,
+        "ready": ready,
+        "blockers": blockers,
+        "warnings": [warning for index, warning in enumerate(warnings) if warning not in warnings[:index]],
+        "operators": {
+            key: operator_payload.get(key)
+            for key in ("reachable", "total", "suites", "hybrid_operators")
+        },
+        "command": "ciphervault migrate pq --vault . --kit <offline-kit-file>",
+        "steps": [
+            "Confirm every operator runs 1.0.39 or newer (PR #113) and is reachable.",
+            "Have the offline recovery kit available locally; the command requires it.",
+            "Run the command from the vault workspace (human-run).",
+            "Verify suite=pq with ciphervault_status, then drill recovery with the v2 kit.",
+        ],
+        "notes": notes,
+    }
+
+
+def _tool_pq_preflight(params, **kwargs):
+    """Report whether migrate pq can proceed, without executing anything."""
+    params = params or {}
+    cwd = params.get("cwd")
+    res = _runtime.resolve(bridge, "_run_cli_json")(["status", "--json"], cwd)
+    if not res.get("success"):
+        return json.dumps(res)
+    data = res.get("data") or {}
+    if not data.get("vault"):
+        return json.dumps({"success": False, "error": "no vault at or above cwd"})
+    operator_payload = json.loads(
+        _runtime.resolve(_self, "_tool_operator_info")({"cwd": cwd})
+    )
+    payload = _pq_preflight_payload(data, operator_payload)
     return json.dumps(_attach_posture(payload, cwd))
 
 
@@ -2084,7 +2178,7 @@ _TOOLS = [
     (
         "ciphervault_env_doctor",
         _tool_env_doctor,
-        "Zero-knowledge environment diagnostics: cross-reference env vars referenced in code and .env.example against vault keys and inspect .env* files in-memory for structural issues (empty, whitespace-wrapped, unstripped quotes, placeholders, invalid URLs/JSON, prefix mismatches). Never returns secret values.",
+        "Zero-knowledge environment diagnostics: cross-reference env vars referenced in code and .env.example against vault keys and inspect .env* files in-memory for structural issues (empty, whitespace-wrapped, unstripped quotes, placeholders, invalid URLs/JSON, prefix mismatches). Never returns secret values. This is environment/schema diagnostics, not host health; use ciphervault_doctor for the local self-check.",
         {
             "env_file": {"type": "string", "description": "Optional specific .env file relative to cwd"},
             "sync_env_example": {"type": "boolean", "default": False, "description": "Safely create/update .env.example with KEY= # [required] placeholders"},
@@ -2135,7 +2229,7 @@ _TOOLS = [
     (
         "ciphervault_doctor",
         _tool_doctor,
-        "Run CipherVault's read-only local self-checks (vault, keyring, operators, quorum, anchors, recovery coverage) and return the structured report. Never secret values. A `status: degraded` report with `failures > 0` is a valid result (the CLI exits nonzero), not a tool failure.",
+        "Run CipherVault's read-only local self-checks (vault, keyring, operators, quorum, anchors, recovery coverage) and return the structured report. Never secret values. A `status: degraded` report with `failures > 0` is a valid result (the CLI exits nonzero), not a tool failure. This is host/vault health; for environment-variable and schema diagnostics use ciphervault_env_doctor.",
         {
             "cwd": {"type": "string", "description": "Directory inside the vault workspace (default: session cwd)"},
         },
@@ -2144,6 +2238,14 @@ _TOOLS = [
         "ciphervault_operator_info",
         _tool_operator_info,
         "Read each configured operator's public /v1/info: operator_id, binary_version, build_sha and receipt_suite (legacy or hybrid), plus whether the fleet is mixed. Warns when a hybrid operator would break 1.0.38-or-older clients. Read-only; sends no vault data and refuses non-public or redirecting endpoints.",
+        {
+            "cwd": {"type": "string", "description": "Directory inside the vault workspace (default: session cwd)"},
+        },
+    ),
+    (
+        "ciphervault_pq_preflight",
+        _tool_pq_preflight,
+        "Plan a legacy-to-CV-PQ-1 migration without executing it. Reports the vault suite, whether migration is needed, operator reachability/versions/receipt suites, blockers, and the exact human-run command (`ciphervault migrate pq --vault . --kit <file>`). Never runs migrate, never reads or handles the recovery kit, never exposes secrets.",
         {
             "cwd": {"type": "string", "description": "Directory inside the vault workspace (default: session cwd)"},
         },
