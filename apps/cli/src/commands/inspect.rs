@@ -5,6 +5,7 @@ use chrono::Utc;
 use colored::Colorize;
 use std::fs;
 
+use ciphervault_format::Suite;
 use ciphervault_storage::OperatorClient;
 
 use super::backup_status::BackupStatus;
@@ -85,6 +86,13 @@ pub(crate) fn build_sync_health(
     })
 }
 
+fn suite_name(suite: Suite) -> &'static str {
+    match suite {
+        Suite::Legacy => "legacy",
+        Suite::Pq1 => "pq",
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 struct StatusReport {
     /// Machine-readable status for agent/CI consumers. Stable fields:
@@ -93,6 +101,9 @@ struct StatusReport {
     /// The full `*_hex` fields are kept for existing consumers.
     vault: bool,
     cli_version: String,
+    /// Cryptographic suite selected by the vault's genesis record:
+    /// `legacy` (Ed25519/X25519) or `pq` (CV-PQ-1).
+    suite: String,
     vault_id_hex: String,
     vault_id_short: String,
     device_id_hex: String,
@@ -378,6 +389,7 @@ impl StatusReport {
         warn_days: u64,
         now_utc: u64,
         leases: Vec<LeaseStatusJson>,
+        suite: String,
     ) -> Self {
         let (age_days, stale) = match active_epoch_created_at {
             Some(created) => epoch_key_status(created, warn_days, now_utc),
@@ -386,6 +398,7 @@ impl StatusReport {
         Self {
             vault: true,
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
+            suite,
             vault_id_hex: hex::encode(vault_id),
             vault_id_short: short_hex(vault_id, 8),
             device_id_hex: hex::encode(device_id),
@@ -611,6 +624,7 @@ pub(crate) fn cmd_status(json: bool, overview: bool, watcher: bool) -> Result<()
                 serde_json::to_string_pretty(&serde_json::json!({
                     "vault": false,
                     "cli_version": env!("CARGO_PKG_VERSION"),
+                    "suite": null,
                     "tracked_paths": [],
                     "tracked_files": 0,
                     "operators": [],
@@ -633,6 +647,7 @@ pub(crate) fn cmd_status(json: bool, overview: bool, watcher: bool) -> Result<()
         return Ok(());
     }
     let vault_id = store.get_vault_id()?;
+    let suite = store.suite()?;
     let (device_id, _, counter, epoch) = store.get_device_state()?;
     let tracked = store.list_tracked_files()?;
     let active_head = store.get_active_head()?;
@@ -704,6 +719,7 @@ pub(crate) fn cmd_status(json: bool, overview: bool, watcher: bool) -> Result<()
             DEFAULT_REKEY_WARN_DAYS,
             now_utc,
             lease_statuses,
+            suite_name(suite).to_string(),
         );
         report.working_tree_plaintext_files = plaintext_on_disk_count;
         report.working_tree_sealed = working_tree_sealed;
@@ -715,6 +731,7 @@ pub(crate) fn cmd_status(json: bool, overview: bool, watcher: bool) -> Result<()
     println!("{}", "CipherVault Status".bold());
     println!("--------------------------------------------------");
     println!("  Vault ID:        {}", hex::encode(vault_id).yellow());
+    println!("  Suite:           {}", suite_name(suite).cyan());
     println!("  Device ID:       {}", hex::encode(device_id).cyan());
     println!("  Current Epoch:   {}", epoch);
     println!("  Device Counter:  {}", counter);
@@ -1720,10 +1737,12 @@ mod tests {
                 expires_at_utc: 2_000_000_000 + 86_400,
                 expired: false,
             }],
+            "legacy".to_string(),
         );
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["leases"][0]["lease_id"], serde_json::json!("lease-1"));
         assert_eq!(json["leases"][0]["expired"], serde_json::json!(false));
+        assert_eq!(json["suite"], serde_json::json!("legacy"));
         assert_eq!(json["vault_id_hex"], serde_json::json!("11".repeat(32)));
         assert_eq!(json["current_epoch"], serde_json::json!(3));
         assert_eq!(json["active_head_hex"], serde_json::json!("33".repeat(32)));
@@ -1768,12 +1787,20 @@ mod tests {
             90,
             2_000_000_000,
             Vec::new(),
+            "pq".to_string(),
         );
         let json = serde_json::to_value(&report).unwrap();
         assert!(json["leases"].as_array().unwrap().is_empty());
+        assert_eq!(json["suite"], serde_json::json!("pq"));
         assert!(json["active_head_hex"].is_null());
         assert!(json["active_epoch_age_days"].is_null());
         assert_eq!(json["active_epoch_stale"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn suite_names_are_stable() {
+        assert_eq!(suite_name(Suite::Legacy), "legacy");
+        assert_eq!(suite_name(Suite::Pq1), "pq");
     }
 
     #[test]
