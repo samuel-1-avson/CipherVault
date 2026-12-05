@@ -437,6 +437,75 @@ impl OperatorState {
         result
     }
 
+    /// Serves a v5 bootstrap origin (CHAIN-05): this replica's
+    /// activation-boundary state and its first blocks, at most one
+    /// [`crate::swarm::behaviour::CHAIN_BLOCKS_V5_WINDOW`]. `None` without
+    /// a v5 replica.
+    pub fn chain_origin_v5(
+        &self,
+    ) -> Option<(
+        ciphervault_chain::InitialStateV5,
+        Vec<ciphervault_chain::CipherChainBlockV5>,
+    )> {
+        let blocks: Vec<_> = {
+            let slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+            let hub = slot.hub.as_ref()?;
+            let window = crate::swarm::behaviour::CHAIN_BLOCKS_V5_WINDOW as usize;
+            hub.ledger().blocks().iter().take(window).cloned().collect()
+        };
+        let initial_state =
+            ciphervault_chain::SovereignLedgerV5::read_initial_state(&self.data_dir.join("chain"))
+                .ok()?;
+        Some((initial_state, blocks))
+    }
+
+    /// Builds the v5 replica of an operator that holds no v5 history from a
+    /// peer's origin (CHAIN-05). The served state and blocks are untrusted:
+    /// the trust anchor is the set pinned from
+    /// `chain/genesis_validators_v5.json`, the origin is verified against
+    /// it before anything is written, and a chain directory that already
+    /// holds blocks is refused. Admission then follows the set the origin
+    /// derived. Returns the new height.
+    ///
+    /// Refused while a v4 validator set is installed: the v4 replica
+    /// backfills into the same `chain/blocks`, and the two histories must
+    /// never share it.
+    pub fn chain_bootstrap_v5(
+        &self,
+        initial_state: ciphervault_chain::InitialStateV5,
+        blocks: Vec<ciphervault_chain::CipherChainBlockV5>,
+    ) -> Result<u64, String> {
+        if lock_or_recover(&self.chain_sync, "chain_sync")
+            .validators
+            .is_some()
+        {
+            return Err(
+                "v4 chain sync is configured on this chain directory; v5 bootstrap refused"
+                    .to_string(),
+            );
+        }
+        let mut slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");
+        if slot.hub.is_some() {
+            return Err("a v5 replica already exists; catch-up extends it".to_string());
+        }
+        let Some(pinned) = slot.validators.clone() else {
+            return Err("no pinned v5 validator set".to_string());
+        };
+        let ledger = ciphervault_chain::SovereignLedgerV5::bootstrap(
+            SOVEREIGN_CHAIN_ID_STR,
+            pinned,
+            initial_state,
+            blocks,
+            self.data_dir.join("chain"),
+        )
+        .map_err(|e| e.to_string())?;
+        let height = ledger.height();
+        let hub = ChainSyncHubV5::new(ledger);
+        slot.validators = Some(hub.ledger().validator_set().clone());
+        slot.hub = Some(hub);
+        Ok(height)
+    }
+
     /// Whether the v5 hub holds a complete replica.
     pub fn chain_hub_complete_v5(&self) -> bool {
         let slot = lock_or_recover(&self.chain_sync_v5, "chain_sync_v5");

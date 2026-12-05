@@ -19,7 +19,9 @@ use libp2p::{
 use serde::{Deserialize, Serialize};
 
 use ciphervault_chain::sync::CHAIN_SYNC_TOPIC;
-use ciphervault_chain::{CipherChainBlock, CipherChainBlockV5, CHAIN_SYNC_V5_TOPIC};
+use ciphervault_chain::{
+    CipherChainBlock, CipherChainBlockV5, InitialStateV5, CHAIN_SYNC_V5_TOPIC,
+};
 use ciphervault_storage::types::{
     ChallengeRequest, ChallengeResponse, LeaseReceipt, OperatorInfo, PeerDescriptor,
     PendingApprovalChallenge, ProofOfStorageReceipt, SessionRequest, SessionResponse,
@@ -155,6 +157,10 @@ pub enum OperatorRpcBody {
         from_height: u64,
         limit: u64,
     },
+    /// v5 bootstrap origin (CHAIN-05). P2P-only and unauthenticated: the
+    /// boundary state and the first blocks are public chain data, and a
+    /// node with no v5 history verifies them against its pinned set.
+    GetChainOriginV5,
 }
 
 /// One success variant per operation plus a status-carrying error that maps
@@ -212,6 +218,15 @@ pub enum OperatorRpcResponse {
     /// Committed v5 blocks from the requested height in height order, at
     /// most [`CHAIN_BLOCKS_V5_WINDOW`]. Empty when the server holds none.
     ChainBlocksV5 {
+        blocks: Vec<CipherChainBlockV5>,
+    },
+    /// The server's v5 activation-boundary state and its first blocks from
+    /// the chain's first block, at most [`CHAIN_BLOCKS_V5_WINDOW`]. The
+    /// boundary state grows with the v4 history it imported; above roughly
+    /// 200k commitments the response exceeds [`RPC_RESPONSE_SIZE_MAXIMUM`]
+    /// and the fetch fails closed.
+    ChainOriginV5 {
+        initial_state: InitialStateV5,
         blocks: Vec<CipherChainBlockV5>,
     },
     Err {

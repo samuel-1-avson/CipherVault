@@ -35,6 +35,16 @@ impl ChainSyncMsgV5 {
             ChainSyncMsgV5::CertifiedBlock(b) => &b.header.chain_id,
         }
     }
+
+    /// Block height the message is about. A claim until the message is
+    /// verified against a replica.
+    pub fn height(&self) -> u64 {
+        match self {
+            ChainSyncMsgV5::Proposal(p) => p.block.header.height,
+            ChainSyncMsgV5::Vote(v) => v.header.height,
+            ChainSyncMsgV5::CertifiedBlock(b) => b.header.height,
+        }
+    }
 }
 
 /// A full v5 block proposal with the proposer's endorsement.
