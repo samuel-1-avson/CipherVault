@@ -17,7 +17,7 @@
 
 Captures default to [Chunk protocol v2](crates/snapshot/CHUNK_PROTOCOL_V2.md) featuring content-defined chunk deduplication across edits, keyed identifiers (public candidate-file hashes no longer match v2 metadata), and domain-isolated HKDF-SHA256 derivations. Legacy chunk v1 remains supported for backward compatibility (or via CIPHERVAULT_CHUNK_V2_WRITE=0); both versions remain transparently readable. Read the [current security and operational guarantees](docs/CURRENT_SECURITY_GUARANTEES.md) before deploying.
 
-**Current release: v1.0.38.** Use v1.0.29 or newer for Protocol v2 as the default writer, and v1.0.35 or newer for the full AI-agent guardrail set: exact-value output scrubbing, `--no-net` sandboxing, execution profiles and the tamper-evident agent audit log. The [Hermes plugin](#-ai-agent-safety--the-hermes-plugin) v0.8.1 pins v1.0.38. Upgrade every reader node before any v2 writer: older binaries cannot read newer v2 chunks. See [What's New](#-whats-new-since-v1029) and the [release notes](dist/RELEASE_NOTES.md).
+**Current release: v1.0.39.** Use v1.0.29 or newer for Protocol v2 as the default writer, and v1.0.35 or newer for the full AI-agent guardrail set: exact-value output scrubbing, `--no-net` sandboxing, execution profiles and the tamper-evident agent audit log. The [Hermes plugin](#-ai-agent-safety--the-hermes-plugin) v0.8.2 pins v1.0.39. Upgrade every reader node before any v2 writer: older binaries cannot read newer v2 chunks. See [What's New](#-whats-new-since-v1029) and the [release notes](dist/RELEASE_NOTES.md).
 
 *Git tracks your source code. CipherVault protects everything Git leaves behind.*
 
@@ -683,7 +683,7 @@ flowchart LR
 # from a CipherVault checkout; use $HERMES_HOME instead of ~/.hermes if you set it
 cp -r plugins/ciphervault ~/.hermes/plugins/ciphervault
 hermes plugins enable ciphervault
-hermes ciphervault bootstrap   # downloads the pinned, checksum-verified CLI (v1.0.38)
+hermes ciphervault bootstrap   # downloads the pinned, checksum-verified CLI (v1.0.39)
 hermes ciphervault doctor      # confirms the CLI is compatible; exits nonzero if not
 # restart Hermes: the ciphervault_* tools appear
 ```
@@ -716,7 +716,7 @@ Copy-Item -Recurse plugins\ciphervault "$HOME\.hermes\plugins\ciphervault"
 | `ciphervault_secret_prompt` | Asks the **human** for a secret out of band (desktop drawer or hidden terminal prompt) so nobody pastes secrets into chat. | Nothing |
 | `ciphervault_restore_preview` | Read-only preview of restoring one snapshot into the workspace: the CLI verifies it, then lists each file as create, replace or unchanged. The restore itself stays the user's command. | Paths, sizes, counts |
 
-`history_limit`, `watcher_health` and `ciphervault_restore_preview` need CLI flags newer than the pinned v1.0.38; with v1.0.38 they return `cli_unsupported` and everything else works as before.
+`history_limit`, `watcher_health` and `ciphervault_restore_preview` need CLI flags first shipped in v1.0.39, the pinned release; an older CLI returns `cli_unsupported` for those options and everything else works as before.
 
 A typical agent session follows this path: `env_doctor` → `scan` → fix sprawl → `secret_generate` or `secret_prompt` (if a key is missing) → `run` (dry run or profile first) → `diff` → `push` → `recovery_drill` after kit or share changes.
 
@@ -776,7 +776,7 @@ An agent then calls `ciphervault_run` with `profile="test"`, or you run `cipherv
 
 #### Requirements and validation
 
-The plugin needs a CLI whose `redact --json` reports `exact_values_complete`. The pinned **v1.0.38** release does; v1.0.32 and earlier do not, and the plugin withholds vault-scoped output with them. Run `hermes ciphervault doctor` to check.
+The plugin needs a CLI whose `redact --json` reports `exact_values_complete`. The pinned **v1.0.39** release does; v1.0.32 and earlier do not, and the plugin withholds vault-scoped output with them. Run `hermes ciphervault doctor` to check.
 
 ```bash
 hermes plugins validate ./plugins/ciphervault --install-deps
