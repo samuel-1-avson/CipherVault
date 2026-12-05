@@ -25,9 +25,29 @@ v1-v4 blocks until the explicit activation boundary.
 
 | Combination | Result |
 |---|---|
-| client ≤1.0.38 × operator 1.0.39 | **Pushes fail**: the operator's lease receipt is `cvpq1:<hex>` and the old client cannot decode it. Found by code reading, not run end to end. |
+| client ≤1.0.38 × operator 1.0.39 (`legacy` receipts, the 1.0.39 default) | Works: the operator signs legacy Ed25519 receipts and the old client verifies them. **Confirmed in a local 3-operator demo (3/3, exit 0).** |
+| client ≤1.0.38 × operator 1.0.39 (`hybrid` receipts) | **Pushes fail**: the operator's lease receipt is `cvpq1:<hex>` and the old client cannot decode it. **Confirmed in the same demo (0/3, exit 1); the v1.0.38 client prints no decode error.** |
 | client 1.0.39 (PQ vault) × operator ≤1.0.38 | Expected rejection (inferred, not tested). |
-| client 1.0.39 × operator 1.0.39 | Works: the client verifies legacy Ed25519 and hybrid receipts. |
+| client 1.0.39 × operator 1.0.39 | Works: the client verifies legacy Ed25519 and hybrid receipts. **Confirmed in the demo in both receipt modes (3/3 each).** |
+
+### Local demonstration (2026-12-05)
+
+A disposable three-operator 1.0.39 cluster (build `79450e9`) was run on
+Windows localhost; every operator reported its `receipt_suite` through
+`GET /v1/info`, and pushes were read back from all three replicas:
+
+| Client | Operator receipts | Result |
+|---|---|---|
+| 1.0.39 | `legacy` | 3/3, exit 0, 0.14 s |
+| 1.0.38 | `legacy` | 3/3, exit 0, 0.12 s |
+| 1.0.39 | `hybrid` | 3/3, exit 0, 0.14 s |
+| 1.0.38 | `hybrid` | 0/3, exit 1 (quorum deficit) |
+
+A PQ-suite vault also pushed 3/3 against the `hybrid` operators. The cluster
+ran with operator strict auth and enrollment disabled (disposable localhost
+only; strict auth forces enrollment on, so both must be off), and no watcher
+was started. This confirms the `legacy`/`hybrid` split on Windows; Linux and
+macOS operators and the production auth posture remain unverified.
 
 Rollout order:
 
