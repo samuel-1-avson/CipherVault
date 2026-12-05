@@ -115,7 +115,10 @@ The operator refuses before anything is written unless all of these hold:
      therefore combine, and the median rule picks the block: one quorum
      mixes them into either variant. Checking the set alone would let
      honest members, each signing once, certify two activations at one
-     height. A test shows the mix certifying.
+     height. A test showed the mix certifying. ADR-021 closes this in the
+     verifier (every v5 signature must be at the block time, so signatures
+     on two time variants no longer combine); this check stays as defense
+     in depth.
 6. The timestamp is at most `MAX_PROPOSAL_CLOCK_SKEW_MS` (60 s) ahead of the
    operator's clock.
 7. The operator already has a v5 key, and that key is a member. Signing
@@ -143,7 +146,7 @@ Assembly works as follows:
 3. It sorts the signatures.
 4. It requires a quorum, `floor(2N/3)+1`, that includes the proposer. Each
    signature is verified on both halves and must be from a distinct member.
-   Each signer's observed time is the header time, so the median rule holds.
+   Each signer's observed time is the header time, as ADR-021 requires.
 
 The result is the same block that `create_activation` makes for the same
 inputs; a test checks that the block hashes match. Anyone who holds the v4

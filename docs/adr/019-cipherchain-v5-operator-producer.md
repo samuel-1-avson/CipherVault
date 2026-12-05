@@ -62,7 +62,7 @@ new wire message.
 ### 2. Proposer slots
 
 Slot `s` for height `h` is `(now - parent_time) / slot_ms`, where
-`parent_time` is the parent block's finalized (median) time. Its proposer
+`parent_time` is the parent block's committed time. Its proposer
 is `ids[(h + s) mod n]`, in the set's canonical order. Every honest
 validator computes the same schedule from the same tip.
 
@@ -99,8 +99,9 @@ after a restart.
 - Up to 32 transactions, oldest first. A client's nonces must rise within a
   block, so an out-of-order transaction waits, and is dropped once a higher
   nonce commits.
-- The timestamp is `max(now, parent_time + 1)`. The committed time is still
-  the median of the endorsers' samples (ADR-017).
+- The timestamp is `max(now, parent_time + 1)`. Since ADR-021 the
+  committed time is this timestamp: every endorser signs it, after checking
+  it against its own clock.
 - If the sealed proposal exceeds the gossip limit less 2 KiB, the producer
   halves the batch. A 32-transaction proposal is about half of the 64 KiB
   limit.

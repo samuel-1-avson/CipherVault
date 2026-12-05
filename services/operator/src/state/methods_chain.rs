@@ -371,7 +371,8 @@ impl OperatorState {
         let slot = &mut *guard;
         let Some(hub) = slot.hub.as_mut() else {
             if let ChainSyncMsgV5::Proposal(proposal) = msg {
-                slot.deferred_proposals.defer(None, sender, proposal.block);
+                slot.deferred_proposals
+                    .defer(wall_clock_ms(), None, sender, proposal.block);
             }
             return IngestOutcome::Rejected(
                 "no v5 chain replica: initialize the v5 chain first".to_string(),
@@ -386,7 +387,7 @@ impl OperatorState {
             (&outcome, msg)
         {
             slot.deferred_proposals
-                .defer(Some(tip), sender, proposal.block);
+                .defer(wall_clock_ms(), Some(tip), sender, proposal.block);
         }
         outcome
     }
@@ -542,14 +543,27 @@ impl OperatorState {
     ///
     /// Votes only as a member of the set the replica derived, on a complete
     /// replica, for a pending proposal at the next height that it has not
-    /// already endorsed. The vote lock is written and synced before the
-    /// endorsement is signed: one height, one block hash, also across
-    /// restarts. The vote is then applied to the local hub, where it may
-    /// complete the certificate. `None` means no vote.
+    /// already endorsed, whose time passes this operator's clock check
+    /// (ADR-021 §3-4, `vote_time_v5`). The vote lock is written and synced
+    /// before the endorsement is signed: one height, one block hash, also
+    /// across restarts. The endorsement is at the proposal's own time. The
+    /// vote is then applied to the local hub, where it may complete the
+    /// certificate. `None` means no vote.
     pub fn chain_vote_v5(
         &self,
         height: u64,
         block_hash: [u8; 32],
+    ) -> Option<ciphervault_chain::ChainSyncEnvelopeV5> {
+        self.chain_vote_v5_arrived(height, block_hash, wall_clock_ms())
+    }
+
+    /// `chain_vote_v5` for a proposal that reached this operator at
+    /// `arrival_ms`: for a kept proposal, when it was kept (ADR-021 §3).
+    fn chain_vote_v5_arrived(
+        &self,
+        height: u64,
+        block_hash: [u8; 32],
+        arrival_ms: u64,
     ) -> Option<ciphervault_chain::ChainSyncEnvelopeV5> {
         use ciphervault_chain::sync::IngestOutcome;
         use ciphervault_chain::{ChainSyncEnvelopeV5, ChainSyncMsgV5, VoteMsgV5};
@@ -574,14 +588,41 @@ impl OperatorState {
         if endorsed {
             return None;
         }
+        // ADR-021: the block time is the proposer's, so check it against
+        // this clock before anything is locked or signed. Endorsers are the
+        // distinct members other than this one that endorsed here: the
+        // proposer, plus every other collected vote.
+        let now_ms = wall_clock_ms();
+        let endorsers = 1 + hub
+            .collector()
+            .votes_for(height, &block_hash)
+            .map(|votes| {
+                votes
+                    .keys()
+                    .filter(|voter| **voter != id && **voter != header.proposer)
+                    .count()
+            })
+            .unwrap_or(0);
+        let set = hub.ledger().validator_set();
+        if let Err(e) = super::vote_time_v5::vote_time_v5(
+            header.timestamp_ms,
+            arrival_ms.min(now_ms),
+            now_ms,
+            endorsers,
+            set.len(),
+            set.quorum_threshold(),
+        ) {
+            eprintln!("chain v5: no vote at height {height}: {e}");
+            return None;
+        }
         if let Err(e) = self.lock_vote_v5(height, &block_hash) {
             eprintln!("chain v5: no vote at height {height}: {e}");
             return None;
         }
-        let observed_ms = Utc::now().timestamp_millis().max(0) as u64;
         // The lock is written. If signing fails, a repeated copy of the
         // proposal retries the vote (`ingest_and_vote_chain_msg_v5`).
-        let endorsement = match self.chain_signer_v5.sign_header_at(&header, observed_ms) {
+        let observed_ms = header.timestamp_ms;
+        let endorsement = match self.chain_signer_v5.sign_header(&header) {
             Ok(endorsement) => endorsement,
             Err(e) => {
                 eprintln!("chain v5: no vote at height {height}: signing failed: {e}");
@@ -609,7 +650,7 @@ impl OperatorState {
         slot.own_vote = Some(crate::chain_producer_v5::OwnMessageV5 {
             height,
             envelope: envelope.clone(),
-            last_sent_ms: observed_ms,
+            last_sent_ms: now_ms,
         });
         Some(envelope)
     }
@@ -630,7 +671,7 @@ impl OperatorState {
         ciphervault_chain::sync::IngestOutcome,
         Vec<ciphervault_chain::ChainSyncEnvelopeV5>,
     ) {
-        let (outcome, vote) = self.ingest_and_vote_one_chain_msg_v5(sender, msg);
+        let (outcome, vote) = self.ingest_and_vote_one_chain_msg_v5(sender, msg, None);
         let mut votes: Vec<_> = vote.into_iter().collect();
         votes.extend(self.replay_deferred_chain_v5());
         (outcome, votes)
@@ -640,8 +681,9 @@ impl OperatorState {
     /// of its replica (ADR-018), once the replica has reached their parent
     /// by catch-up, bootstrap or commit. Each one goes through the hub's
     /// full checks against the replica as it is now, and gets a vote under
-    /// the usual rules. Proposals for decided heights are dropped. Returns
-    /// the votes to publish.
+    /// the usual rules, its time judged by when it was kept (ADR-021 §3).
+    /// Proposals for decided heights are dropped. Returns the votes to
+    /// publish.
     pub fn replay_deferred_chain_v5(&self) -> Vec<ciphervault_chain::ChainSyncEnvelopeV5> {
         use ciphervault_chain::{ChainSyncMsgV5, ProposalMsgV5};
         let mut votes = Vec::new();
@@ -660,7 +702,8 @@ impl OperatorState {
             }
             for kept in ready {
                 let msg = ChainSyncMsgV5::Proposal(ProposalMsgV5 { block: kept.block });
-                let (_, vote) = self.ingest_and_vote_one_chain_msg_v5(kept.sender, msg);
+                let (_, vote) =
+                    self.ingest_and_vote_one_chain_msg_v5(kept.sender, msg, Some(kept.received_ms));
                 votes.extend(vote);
             }
             // A replayed proposal can commit at once (its votes were already
@@ -671,10 +714,13 @@ impl OperatorState {
         }
     }
 
+    /// `arrival_ms` is when a kept proposal reached this operator; `None`
+    /// means now.
     fn ingest_and_vote_one_chain_msg_v5(
         &self,
         sender: [u8; 32],
         msg: ciphervault_chain::ChainSyncMsgV5,
+        arrival_ms: Option<u64>,
     ) -> (
         ciphervault_chain::sync::IngestOutcome,
         Option<ciphervault_chain::ChainSyncEnvelopeV5>,
@@ -693,7 +739,7 @@ impl OperatorState {
             (
                 IngestOutcome::ProposalAccepted { .. } | IngestOutcome::Duplicate,
                 Some((height, hash)),
-            ) => self.chain_vote_v5(height, hash),
+            ) => self.chain_vote_v5_arrived(height, hash, arrival_ms.unwrap_or_else(wall_clock_ms)),
             _ => None,
         };
         (outcome, vote)
@@ -721,6 +767,11 @@ impl OperatorState {
     pub(super) fn lock_vote_v5(&self, height: u64, block_hash: &[u8; 32]) -> Result<(), String> {
         lock_vote_v5_in(&self.data_dir, height, block_hash)
     }
+}
+
+/// The operator's wall clock in Unix milliseconds.
+fn wall_clock_ms() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
 }
 
 /// `OperatorState::lock_vote_v5` for the operator whose data directory is

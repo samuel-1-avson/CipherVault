@@ -16,11 +16,13 @@ use ciphervault_chain::CipherChainBlockV5;
 /// this many gossip messages of memory.
 pub(crate) const MAX_DEFERRED_PROPOSALS_V5: usize = 64;
 
-/// A proposal kept for later, with the member that sealed it.
+/// A proposal kept for later, with the member that sealed it and when it
+/// arrived. Its time is judged against its arrival (ADR-021).
 #[derive(Debug, Clone)]
 pub(crate) struct DeferredProposalV5 {
     pub sender: [u8; 32],
     pub block: CipherChainBlockV5,
+    pub received_ms: u64,
 }
 
 /// Proposals ahead of the replica, in arrival order. Nothing here is
@@ -39,9 +41,11 @@ impl DeferredProposalsV5 {
     /// that proposer's entry, since only the newest can still be undecided;
     /// at the same height the first one stays, as in the hub. A member can
     /// therefore only ever displace its own entry. When the store is full,
-    /// a proposal higher than the lowest entry evicts it.
+    /// a proposal higher than the lowest entry evicts it. `received_ms` is
+    /// when the proposal arrived.
     pub(crate) fn defer(
         &mut self,
+        received_ms: u64,
         tip: Option<u64>,
         sender: [u8; 32],
         block: CipherChainBlockV5,
@@ -73,7 +77,11 @@ impl DeferredProposalsV5 {
                 _ => return false,
             }
         }
-        self.entries.push(DeferredProposalV5 { sender, block });
+        self.entries.push(DeferredProposalV5 {
+            sender,
+            block,
+            received_ms,
+        });
         true
     }
 
@@ -115,6 +123,8 @@ mod tests {
         block
     }
 
+    const ARRIVED_MS: u64 = 5_000;
+
     fn kept(store: &DeferredProposalsV5) -> Vec<(u64, u8)> {
         store
             .entries
@@ -128,20 +138,26 @@ mod tests {
         let base = base_block();
         let mut store = DeferredProposalsV5::default();
         assert!(
-            !store.defer(Some(5), [1; 32], block(&base, 6, 1)),
+            !store.defer(ARRIVED_MS, Some(5), [1; 32], block(&base, 6, 1)),
             "tip + 1"
         );
         assert!(
-            !store.defer(Some(5), [1; 32], block(&base, 3, 1)),
+            !store.defer(ARRIVED_MS, Some(5), [1; 32], block(&base, 3, 1)),
             "decided"
         );
         assert!(
-            !store.defer(Some(5), [2; 32], block(&base, 7, 1)),
+            !store.defer(ARRIVED_MS, Some(5), [2; 32], block(&base, 7, 1)),
             "relayed"
         );
-        assert!(store.defer(Some(5), [1; 32], block(&base, 7, 1)));
-        assert!(!store.defer(None, [3; 32], block(&base, 0, 3)), "genesis");
-        assert!(store.defer(None, [3; 32], block(&base, 1, 3)), "no replica");
+        assert!(store.defer(ARRIVED_MS, Some(5), [1; 32], block(&base, 7, 1)));
+        assert!(
+            !store.defer(ARRIVED_MS, None, [3; 32], block(&base, 0, 3)),
+            "genesis"
+        );
+        assert!(
+            store.defer(ARRIVED_MS, None, [3; 32], block(&base, 1, 3)),
+            "no replica"
+        );
         assert_eq!(kept(&store), vec![(7, 1), (1, 3)]);
     }
 
@@ -149,18 +165,18 @@ mod tests {
     fn one_entry_per_proposer_and_its_newest_height_wins() {
         let base = base_block();
         let mut store = DeferredProposalsV5::default();
-        assert!(store.defer(Some(1), [1; 32], block(&base, 7, 1)));
+        assert!(store.defer(ARRIVED_MS, Some(1), [1; 32], block(&base, 7, 1)));
         let mut rival = block(&base, 7, 1);
         rival.header.timestamp_ms += 1;
         assert!(
-            !store.defer(Some(1), [1; 32], rival),
+            !store.defer(ARRIVED_MS, Some(1), [1; 32], rival),
             "same height: first stays"
         );
         assert!(
-            !store.defer(Some(1), [1; 32], block(&base, 6, 1)),
+            !store.defer(ARRIVED_MS, Some(1), [1; 32], block(&base, 6, 1)),
             "older height"
         );
-        assert!(store.defer(Some(1), [1; 32], block(&base, 9, 1)));
+        assert!(store.defer(ARRIVED_MS, Some(1), [1; 32], block(&base, 9, 1)));
         assert_eq!(kept(&store), vec![(9, 1)]);
         assert_eq!(
             store.entries[0].block.header.timestamp_ms,
@@ -172,9 +188,9 @@ mod tests {
     fn take_ready_drops_decided_heights_and_keeps_arrival_order() {
         let base = base_block();
         let mut store = DeferredProposalsV5::default();
-        assert!(store.defer(Some(1), [1; 32], block(&base, 3, 1)));
-        assert!(store.defer(Some(1), [2; 32], block(&base, 3, 2)));
-        assert!(store.defer(Some(1), [3; 32], block(&base, 5, 3)));
+        assert!(store.defer(ARRIVED_MS, Some(1), [1; 32], block(&base, 3, 1)));
+        assert!(store.defer(ARRIVED_MS, Some(1), [2; 32], block(&base, 3, 2)));
+        assert!(store.defer(ARRIVED_MS, Some(1), [3; 32], block(&base, 5, 3)));
         assert!(store.take_ready(1).is_empty());
         assert_eq!(kept(&store), vec![(3, 1), (3, 2), (5, 3)]);
         let ready: Vec<u8> = store
@@ -188,15 +204,30 @@ mod tests {
         assert!(kept(&store).is_empty());
     }
 
+    /// A replay judges the proposal's time by when it arrived (ADR-021).
+    #[test]
+    fn kept_proposals_remember_when_they_arrived() {
+        let base = base_block();
+        let mut store = DeferredProposalsV5::default();
+        assert!(store.defer(7_000, Some(1), [1; 32], block(&base, 3, 1)));
+        assert!(store.defer(9_000, Some(1), [2; 32], block(&base, 3, 2)));
+        let arrivals: Vec<(u8, u64)> = store
+            .take_ready(2)
+            .iter()
+            .map(|entry| (entry.sender[0], entry.received_ms))
+            .collect();
+        assert_eq!(arrivals, vec![(1, 7_000), (2, 9_000)]);
+    }
+
     #[test]
     fn a_full_store_gives_way_only_to_a_higher_proposal() {
         let base = base_block();
         let mut store = DeferredProposalsV5::default();
         for i in 0..MAX_DEFERRED_PROPOSALS_V5 as u8 {
-            assert!(store.defer(Some(1), [i; 32], block(&base, 10 + i as u64, i)));
+            assert!(store.defer(ARRIVED_MS, Some(1), [i; 32], block(&base, 10 + i as u64, i)));
         }
-        assert!(!store.defer(Some(1), [200; 32], block(&base, 5, 200)));
-        assert!(store.defer(Some(1), [201; 32], block(&base, 500, 201)));
+        assert!(!store.defer(ARRIVED_MS, Some(1), [200; 32], block(&base, 5, 200)));
+        assert!(store.defer(ARRIVED_MS, Some(1), [201; 32], block(&base, 500, 201)));
         let kept = kept(&store);
         assert_eq!(kept.len(), MAX_DEFERRED_PROPOSALS_V5);
         assert!(!kept.contains(&(10, 0)), "the lowest entry gave way");

@@ -36,18 +36,24 @@ fn header(set: &ValidatorSetV5, proposer: &HybridConsensusSigner) -> BlockHeader
     }
 }
 
+/// Every member signs at the header's own time (ADR-021).
 fn signed_header(set: &ValidatorSetV5, signers: &[HybridConsensusSigner]) -> BlockHeaderV5 {
     let mut header = header(set, &signers[0]);
-    for (i, signer) in signers.iter().enumerate() {
-        let observed = if i == 0 {
-            header.timestamp_ms
-        } else {
-            100 + i as u64
-        };
+    for signer in signers {
         header
             .hybrid_signatures
-            .push(signer.sign_header_at(&header, observed).unwrap());
+            .push(signer.sign_header(&header).unwrap());
     }
+    header
+}
+
+/// `header` signed by each of `signers` at the paired time.
+fn signed_at(header: &BlockHeaderV5, signers: &[(&HybridConsensusSigner, u64)]) -> BlockHeaderV5 {
+    let mut header = header.clone();
+    header.hybrid_signatures = signers
+        .iter()
+        .map(|(signer, time)| signer.sign_header_at(&header, *time).unwrap())
+        .collect();
     header
 }
 
@@ -88,11 +94,71 @@ fn set_hash_proposer_and_timestamp_are_enforced() {
         Err(ChainError::InvalidProposer(_))
     ));
 
+    // Every signature is at 102; the header now claims 101.
     header.timestamp_ms = 101;
     assert!(matches!(
         set.verify_header_signatures(&header),
-        Err(ChainError::TimestampNotMedian { .. })
+        Err(ChainError::SignatureNotAtBlockTime {
+            signed: 102,
+            block: 101,
+            ..
+        })
     ));
+}
+
+/// ADR-021. Under the median rule a quorum whose times straddled the
+/// header time verified, so certificate assembly depended on which votes
+/// came first. Now each signature must be at the header time.
+#[test]
+fn a_quorum_signed_at_other_times_is_refused_even_when_its_median_matches() {
+    let signers: Vec<_> = (1..=4).map(signer).collect();
+    let set = validator_set(&signers);
+    let header = header(&set, &signers[0]);
+    let straddling = signed_at(
+        &header,
+        &[
+            (&signers[0], 102),
+            (&signers[1], 101),
+            (&signers[2], 102),
+            (&signers[3], 103),
+        ],
+    );
+    assert!(matches!(
+        set.verify_header_signatures(&straddling),
+        Err(ChainError::SignatureNotAtBlockTime { .. })
+    ));
+    assert!(set
+        .verify_certificate(&straddling, &straddling.certificate())
+        .is_err());
+}
+
+/// The safety property behind ADR-021: one signature from each member
+/// certifies at most one block at a height. Under the median rule, an
+/// assembler holding one signature per member, here at 102, 101, 103 and
+/// 104, could pick two quorums with different medians (102 and 103) and so
+/// certify two different blocks at one height.
+#[test]
+fn one_signature_per_member_certifies_at_most_one_block() {
+    let signers: Vec<_> = (1..=4).map(signer).collect();
+    let set = validator_set(&signers);
+    let header = header(&set, &signers[0]);
+    let mut at_102 = signed_at(
+        &header,
+        &[(&signers[0], 102), (&signers[1], 101), (&signers[2], 103)],
+    );
+    at_102.timestamp_ms = 102;
+    let mut at_103 = signed_at(
+        &header,
+        &[(&signers[0], 102), (&signers[2], 103), (&signers[3], 104)],
+    );
+    at_103.timestamp_ms = 103;
+    assert_ne!(at_102.block_hash(), at_103.block_hash());
+    let first = set.verify_header_signatures(&at_102).is_ok();
+    let second = set.verify_header_signatures(&at_103).is_ok();
+    assert!(
+        !(first && second),
+        "two blocks at one height from one signature per member"
+    );
 }
 
 #[test]
@@ -194,22 +260,10 @@ fn block_hash_binds_time_but_not_the_signature_subset() {
 }
 
 #[test]
-fn proposer_endorsement_is_mandatory_but_need_not_equal_the_median() {
+fn proposer_endorsement_is_mandatory_and_at_the_block_time() {
     let signers: Vec<_> = (1..=4).map(signer).collect();
     let set = validator_set(&signers);
-    let mut header = header(&set, &signers[0]);
-
-    // Proposer observes 100 ms, the rest observe 102 ms; finalized timestamp
-    // is 102 ms. The proposer endorsement is over its own sample.
-    header.timestamp_ms = 102;
-    header
-        .hybrid_signatures
-        .push(signers[0].sign_header_at(&header, 100).unwrap());
-    for signer in &signers[1..] {
-        header
-            .hybrid_signatures
-            .push(signer.sign_header_at(&header, 102).unwrap());
-    }
+    let header = signed_header(&set, &signers);
     set.verify_header_signatures(&header).unwrap();
     set.verify_certificate(&header, &header.certificate())
         .unwrap();
@@ -230,6 +284,30 @@ fn proposer_endorsement_is_mandatory_but_need_not_equal_the_median() {
         .unwrap()
         .observed_ms = Some(101);
     assert!(set.verify_proposer_signature(&bad).is_err());
+
+    // A genuine proposer endorsement at another time (the median rule
+    // accepted 100 here, with the others at 102) is refused.
+    let early = signed_at(
+        &header,
+        &[
+            (&signers[0], 100),
+            (&signers[1], 102),
+            (&signers[2], 102),
+            (&signers[3], 102),
+        ],
+    );
+    assert!(matches!(
+        set.verify_proposer_signature(&early),
+        Err(ChainError::SignatureNotAtBlockTime {
+            signed: 100,
+            block: 102,
+            ..
+        })
+    ));
+    assert!(matches!(
+        set.verify_header_signatures(&early),
+        Err(ChainError::SignatureNotAtBlockTime { .. })
+    ));
 }
 
 #[test]

@@ -4,6 +4,8 @@
 - **Date:** 2026-12-04
 - **Supersedes:** none
 - **Amends:** ADR-016 (CipherChain block v5 with hybrid validator keys)
+- **Amended by:** ADR-021 (the timestamp rule of §3 below is replaced: every
+  v5 signature, the proposer's included, must be at the block time)
 - **Related:** ADR-013 (Sovereign Chain consensus), ADR-015 (CV-PQ-1)
 
 ## Context
@@ -120,6 +122,8 @@ gossip reordering.
   `observed_ms`.
 - The committed timestamp is the upper median of the verified
   `observed_ms` samples. The proposer's sample need not equal the median.
+  **Superseded by ADR-021:** the median let one signature per member
+  certify two blocks; every v5 signature must now be at the block time.
 - A proposer signature with a missing `observed_ms` is invalid.
 - The ledger, hub, light client and anchor-proof verifier must agree on this
   rule. A quorum certificate that excludes the proposer is invalid.

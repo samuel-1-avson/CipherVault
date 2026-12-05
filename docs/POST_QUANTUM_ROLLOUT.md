@@ -10,7 +10,7 @@ Status: working runbook for CV-PQ-1 and CipherChain v5. Commands marked
 | Block format | `BlockHeader` + Ed25519 `BlockSignature` | `BlockHeaderV5` + CVSP `HybridBlockSignature` |
 | Validator identity | 32-byte Ed25519 key | `SHA-256(0x02 || CVSP key)` |
 | Consensus quorum | floor(2N/3)+1 Ed25519 | floor(2N/3)+1 CVSP |
-| Timestamp | v4 signs each observed sample | v5 signs each observed sample |
+| Timestamp | v4: median of signed observed samples | v5: every signature at the block time (ADR-021) |
 | Rotation | `next_validators` (Ed25519) | `next_validator_keys` (algorithm-tagged) |
 | Light client | `SovereignLightClient` | `SovereignLightClientV5` |
 | Gossip | `ChainSyncEnvelope` (Ed25519) | `ChainSyncEnvelopeV5` (CVSP) |

@@ -24,6 +24,12 @@ CipherVault now has two chain suites:
   Each party checks the proposal against its own v4 chain, and operators
   sign under their v5 vote lock. It has been tested in-process only, never
   on a fleet.
+- A v5 block-time rule (ADR-021, proposed). Every v5 signature must be at
+  the block's own time. This replaces the median of observed times, under
+  which two hubs could commit different blocks at one height and one
+  signature per member could certify two blocks. Operators check the
+  proposer's time against their own clock before voting. Tested in-process
+  only.
 
 ## What is not live
 

@@ -3,6 +3,9 @@
 - **Status:** Implemented for v5 format/consensus, a parallel ledger, activation, anchor proofs, gossip envelopes, a v5 sync hub, local operator loading, and the CLI genesis/init/activation surfaces. Multi-party activation is ADR-020 (proposed). The full v4/v5 client explorer remains rollout work.
 - **Date:** 2026-12-03
 - **Supersedes:** none
+- **Amended by:** ADR-017 (certificates outside the block hash), ADR-021 (the
+  v5 time rule: every signature is at the block time; the median rule below
+  no longer applies to v5)
 - **Related:** ADR-013 (Sovereign Chain consensus), ADR-015 (CV-PQ-1)
 
 ## Context

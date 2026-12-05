@@ -193,6 +193,12 @@ impl VoteCollectorV5 {
                 "vote observed time does not match the signed endorsement".to_string(),
             );
         }
+        if vote.observed_ms != vote.header.timestamp_ms {
+            return VoteOutcome::Rejected(format!(
+                "vote is signed at {}, not at the proposal time {} (ADR-021)",
+                vote.observed_ms, vote.header.timestamp_ms
+            ));
+        }
         let Some(key) = self.validator_set.key_for_id(&vote.endorsement.validator) else {
             return VoteOutcome::Rejected("endorser key missing".to_string());
         };
@@ -472,29 +478,16 @@ impl ChainSyncHubV5 {
             .header
             .hybrid_signatures
             .sort_by_key(|sig| sig.validator);
-        let mut samples: Vec<u64> = block
-            .header
-            .hybrid_signatures
-            .iter()
-            .filter_map(|sig| sig.observed_ms)
-            .collect();
-        if samples.len() != block.header.hybrid_signatures.len() {
-            return Some(IngestOutcome::Rejected(
-                "v5 certificate has a signature without observed time".to_string(),
-            ));
-        }
-        block.header.timestamp_ms = crate::median_timestamp_ms(&mut samples);
+        // ADR-021: the block keeps the proposal's time. Which quorum this
+        // hub heard changes only the signature list, which the hash does
+        // not cover, so every hub commits the proposal's hash.
         match self.ledger.commit_block(block) {
             Ok(()) => {
                 let set = self.ledger.validator_set().clone();
                 self.collector.set_validator_set(set);
                 let committed = self.ledger.latest_block().header.block_hash();
+                debug_assert_eq!(committed, proposal_hash);
                 self.collector.mark_certified(height, committed);
-                if committed != proposal_hash {
-                    // The finalized median can differ from the proposer's
-                    // sample; retire the pre-median vote bucket as well.
-                    self.collector.mark_certified(height, proposal_hash);
-                }
                 self.proposals.remove(&key);
                 self.proposals.retain(|(h, _), _| *h > height);
                 self.equivocating_proposers.retain(|(h, _)| *h > height);
@@ -631,6 +624,36 @@ mod tests {
         (signers, set, hubs)
     }
 
+    fn proposal_raw(proposer: &HybridConsensusSigner, block: &CipherChainBlockV5) -> Vec<u8> {
+        let envelope = ChainSyncEnvelopeV5::seal(
+            proposer,
+            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+                block: block.clone(),
+            }),
+        )
+        .unwrap();
+        serde_json::to_vec(&envelope).unwrap()
+    }
+
+    /// A sealed vote for `block` signed at `signed_ms`.
+    fn vote_raw(
+        voter: &HybridConsensusSigner,
+        block: &CipherChainBlockV5,
+        signed_ms: u64,
+    ) -> Vec<u8> {
+        let envelope = ChainSyncEnvelopeV5::seal(
+            voter,
+            ChainSyncMsgV5::Vote(VoteMsgV5 {
+                chain_id: CHAIN_ID.to_string(),
+                header: block.header.clone(),
+                observed_ms: signed_ms,
+                endorsement: voter.sign_header_at(&block.header, signed_ms).unwrap(),
+            }),
+        )
+        .unwrap();
+        serde_json::to_vec(&envelope).unwrap()
+    }
+
     #[test]
     fn four_validators_commit_a_v5_block() {
         let (signers, _set, mut hubs) = setup(4);
@@ -707,106 +730,88 @@ mod tests {
         ));
     }
 
+    /// ADR-021: every vote signs the proposal's own time, so any quorum of
+    /// them certifies the same block. Hubs that hear different votes first
+    /// commit one block, the proposal, at the proposal's time.
     #[test]
-    fn vote_order_does_not_change_the_committed_hash() {
+    fn hubs_that_hear_different_quorums_commit_one_block() {
         let (signers, _set, mut hubs) = setup(4);
         let block = hubs[0]
             .ledger()
             .propose_block(&signers[0], vec![], 1_001, None)
             .unwrap();
-        let proposal = ChainSyncEnvelopeV5::seal(
-            &signers[0],
-            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
-                block: block.clone(),
-            }),
-        )
-        .unwrap();
-        let raw = serde_json::to_vec(&proposal).unwrap();
+        let raw = proposal_raw(&signers[0], &block);
         for hub in hubs.iter_mut() {
             hub.ingest(&raw);
         }
-
-        let votes: Vec<_> = signers[1..]
+        let votes: Vec<Vec<u8>> = signers[1..]
             .iter()
-            .map(|signer| {
-                ChainSyncEnvelopeV5::seal(
-                    signer,
-                    ChainSyncMsgV5::Vote(VoteMsgV5 {
-                        chain_id: CHAIN_ID.to_string(),
-                        header: block.header.clone(),
-                        observed_ms: 1_002,
-                        endorsement: signer.sign_header_at(&block.header, 1_002).unwrap(),
-                    }),
-                )
-                .unwrap()
-            })
+            .map(|signer| vote_raw(signer, &block, block.header.timestamp_ms))
             .collect();
-        for envelope in &votes {
-            hubs[0].ingest(&serde_json::to_vec(envelope).unwrap());
+        // Each hub completes its quorum with a different pair of votes.
+        let orders = [[0usize, 1, 2], [2, 1, 0], [0, 2, 1], [1, 2, 0]];
+        for (hub, order) in hubs.iter_mut().zip(orders) {
+            for i in order {
+                hub.ingest(&votes[i]);
+            }
         }
-        for envelope in votes.iter().rev() {
-            hubs[1].ingest(&serde_json::to_vec(envelope).unwrap());
+        for hub in &hubs {
+            assert_eq!(hub.ledger().height(), 1);
+            let committed = &hub.ledger().latest_block().header;
+            assert_eq!(committed.block_hash(), block.header.block_hash());
+            assert_eq!(committed.timestamp_ms, 1_001);
         }
-
-        assert_eq!(hubs[0].ledger().height(), 1);
-        assert_eq!(hubs[1].ledger().height(), 1);
-        assert_eq!(
-            hubs[0].ledger().latest_block().header.block_hash(),
-            hubs[1].ledger().latest_block().header.block_hash()
-        );
     }
 
+    /// The divergence ADR-021 fixes. With votes signed at the voters' own
+    /// clocks (here 1_002, 1_004 and 1_006), a hub that heard voters 1 and 2
+    /// first committed at 1_002 and one that heard voters 3 and 2 first
+    /// committed at 1_004: two blocks at one height. Such votes are now
+    /// refused, so neither hub commits on them.
     #[test]
-    fn proposer_sample_need_not_equal_the_finalized_median() {
+    fn votes_signed_at_another_time_are_refused() {
         let (signers, _set, mut hubs) = setup(4);
-        let hub = &mut hubs[0];
-        let block = hub
+        let block = hubs[0]
             .ledger()
             .propose_block(&signers[0], vec![], 1_001, None)
             .unwrap();
-        let proposal = ChainSyncEnvelopeV5::seal(
-            &signers[0],
-            ChainSyncMsgV5::Proposal(ProposalMsgV5 {
+        let raw = proposal_raw(&signers[0], &block);
+        let votes: Vec<Vec<u8>> = signers[1..]
+            .iter()
+            .zip([1_002u64, 1_004, 1_006])
+            .map(|(signer, signed_ms)| vote_raw(signer, &block, signed_ms))
+            .collect();
+        for (hub, order) in hubs.iter_mut().zip([[0usize, 1, 2], [2, 1, 0]]) {
+            hub.ingest(&raw);
+            for i in order {
+                let outcome = hub.ingest(&votes[i]);
+                assert!(
+                    matches!(outcome, IngestOutcome::Rejected(ref reason) if reason.contains("proposal time")),
+                    "{outcome:?}"
+                );
+            }
+            assert_eq!(hub.ledger().height(), 0);
+        }
+    }
+
+    /// The proposer's endorsement must be at the proposal's time too.
+    #[test]
+    fn proposal_endorsed_at_another_time_is_refused() {
+        let (signers, _set, mut hubs) = setup(4);
+        let mut block = hubs[0]
+            .ledger()
+            .propose_block(&signers[0], vec![], 1_001, None)
+            .unwrap();
+        block.header.hybrid_signatures =
+            vec![signers[0].sign_header_at(&block.header, 1_000).unwrap()];
+        let outcome = hubs[1].ingest_msg(
+            signers[0].validator_id(),
+            &ChainSyncMsgV5::Proposal(ProposalMsgV5 {
                 block: block.clone(),
             }),
-        )
-        .unwrap();
-        hub.ingest(&serde_json::to_vec(&proposal).unwrap());
-        let observed = [1_002u64, 1_004, 1_006];
-        for (signer, observed_ms) in signers[1..].iter().zip(observed.iter().copied()) {
-            let vote = VoteMsgV5 {
-                chain_id: CHAIN_ID.to_string(),
-                header: block.header.clone(),
-                observed_ms,
-                endorsement: signer.sign_header_at(&block.header, observed_ms).unwrap(),
-            };
-            let envelope = ChainSyncEnvelopeV5::seal(signer, ChainSyncMsgV5::Vote(vote)).unwrap();
-            hub.ingest(&serde_json::to_vec(&envelope).unwrap());
-        }
-        let committed = hub.ledger().latest_block().clone();
-        assert_eq!(hub.ledger().height(), 1);
-        let mut samples: Vec<u64> = committed
-            .header
-            .hybrid_signatures
-            .iter()
-            .filter_map(|sig| sig.observed_ms)
-            .collect();
-        assert_eq!(
-            committed.header.timestamp_ms,
-            crate::median_timestamp_ms(&mut samples)
         );
-        let proposer_sample = committed
-            .header
-            .hybrid_signatures
-            .iter()
-            .find(|sig| sig.validator == committed.header.proposer)
-            .and_then(|sig| sig.observed_ms)
-            .unwrap();
-        assert_ne!(proposer_sample, committed.header.timestamp_ms);
-        hub.ledger()
-            .validator_set()
-            .verify_header_signatures(&committed.header)
-            .unwrap();
+        assert!(matches!(outcome, IngestOutcome::Rejected(_)), "{outcome:?}");
+        assert!(hubs[1].proposal(1, &block.header.block_hash()).is_none());
     }
 
     #[test]

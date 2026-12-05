@@ -424,9 +424,7 @@ fn assembly_requires_a_quorum_that_includes_the_proposer() {
         assemble(outsider),
         Err(ChainError::UnauthorizedValidator(_))
     ));
-    // A signature over a different header. (A v5 signature covers the
-    // header without its timestamp plus the signer's observed time, so the
-    // edit must be to a signed field.)
+    // A signature over a different header, at the right time.
     let mut other = proposal.header.clone();
     other.state_root = [9; 32];
     let mut wrong = collect(&proposal, &signers, 1);
@@ -450,13 +448,13 @@ fn assembly_requires_a_quorum_that_includes_the_proposer() {
     assert_nothing_written(&root);
 }
 
-/// Why every signer must confirm the full activation hash, not only the
-/// set (ADR-020 §4): a v5 signature covers the header without its
-/// timestamp, plus the signer's observed time. Signatures on two proposals
-/// that differ only in time therefore combine, and the median picks the
-/// block. Each signer signed one proposal, yet the other one certifies.
+/// ADR-020 §4 and ADR-021: a v5 signature covers the header without its
+/// timestamp, plus the time it was made at. Under the median rule,
+/// signatures on two proposals that differed only in time combined, and the
+/// median picked the block. Each signature must now be at the block's own
+/// time, so signatures on one variant never certify the other.
 #[test]
-fn signatures_on_time_variants_combine_under_the_median_rule() {
+fn signatures_on_a_time_variant_do_not_combine() {
     let (_, v4) = v4_chain();
     let base = ActivationBaseV5::from_v4(&v4);
     let signers = make_signers(60, 4);
@@ -476,11 +474,12 @@ fn signatures_on_time_variants_combine_under_the_median_rule() {
         others[0].sign_header(&late.header).unwrap(),
         others[1].sign_header(&late.header).unwrap(),
     ];
-    let ledger = SovereignLedgerV5::assemble_activation(&late, sigs, base, None).unwrap();
-    assert_eq!(
-        ledger.latest_block().header.block_hash(),
-        late.header.block_hash()
-    );
+    for proposal in [&late, &early] {
+        assert!(matches!(
+            SovereignLedgerV5::assemble_activation(proposal, sigs.clone(), base.clone(), None),
+            Err(ChainError::SignatureNotAtBlockTime { .. })
+        ));
+    }
 }
 
 #[test]

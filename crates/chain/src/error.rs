@@ -90,6 +90,14 @@ pub enum ChainError {
     )]
     TimestampNotMedian { declared: u64, median: u64 },
 
+    /// Version 5 (ADR-021): every signature must be at the block's own time.
+    #[error("v5 signature from {validator} is at {signed}, not at the block time {block}")]
+    SignatureNotAtBlockTime {
+        validator: String,
+        signed: u64,
+        block: u64,
+    },
+
     #[error("Invalid block version {found}: must be between {min} and {max}")]
     InvalidVersion { found: u16, min: u16, max: u16 },
 
