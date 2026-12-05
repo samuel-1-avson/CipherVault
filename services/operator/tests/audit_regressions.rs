@@ -205,7 +205,10 @@ fn lease_owner_cannot_be_reassigned_or_renewed_by_another_vault() {
         .renew_owned_lease_with_voucher(&receipt.lease_id, 30, 100, &owner, None)
         .unwrap();
     renewed
-        .verify_with_key_hex(&restarted.operator_hybrid_pk_hex())
+        .verify_with_operator_keys(
+            &hex::encode(restarted.signing_key.verifying_key().to_bytes()),
+            &restarted.operator_hybrid_pk_hex(),
+        )
         .unwrap();
     assert_eq!(restarted.list_leases_for_vault(&owner).len(), 1);
     assert!(restarted.list_leases_for_vault(&attacker).is_empty());

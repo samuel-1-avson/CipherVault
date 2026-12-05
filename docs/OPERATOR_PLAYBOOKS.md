@@ -433,3 +433,24 @@ audit export verify-first. systemd unit
 - Telemetry hygiene: audit rows, exports, and errors carry digests and
   metadata only — Trivy secret scanning gates the repo (security.yml)
   and the canary test proves values stay out of the audit surface.
+
+## 14. Receipt suite during the 1.0.39 rollout
+
+`CIPHERVAULT_RECEIPT_SUITE` selects how this operator signs leases,
+proof-of-storage receipts and write vouchers:
+
+- `legacy` (default in 1.0.39): bare Ed25519 hex, readable by every released
+  client, including 1.0.38 and older.
+- `hybrid`: `cvpq1:` Ed25519+ML-DSA-65 blobs. 1.0.39 clients verify both;
+  clients at 1.0.38 and older reject `cvpq1:` as invalid hex, which drops
+  this operator from quorum (`DEFAULT_REQUIRED_REPLICAS = 3`), so a single
+  hybrid node breaks every old-client push.
+
+`GET /v1/info` reports the active suite in `receipt_suite`. Unset or empty
+means `legacy`; any other value stops startup with
+`unsupported CIPHERVAULT_RECEIPT_SUITE`.
+
+Order: upgrade every operator on `legacy` first, then clients, then flip the
+operators to `hybrid` and restart them one at a time. Keep `legacy` as the
+rollback: setting it back and restarting restores old-client pushes. Do not
+flip to `hybrid` while any 1.0.38 client still pushes.

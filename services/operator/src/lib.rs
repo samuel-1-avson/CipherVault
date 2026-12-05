@@ -11,6 +11,7 @@ pub mod log_api;
 pub mod log_store;
 pub mod log_witnessing;
 pub mod metrics;
+pub mod receipt_suite;
 pub mod state;
 pub mod swarm;
 pub mod witness_api;

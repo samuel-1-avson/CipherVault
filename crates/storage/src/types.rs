@@ -30,6 +30,11 @@ pub struct OperatorInfo {
     /// pre-cutover identity signatures still verify.
     #[serde(default)]
     pub operator_hybrid_key_signature_hex: String,
+    /// Receipt signature suite this operator issues: `legacy` (bare Ed25519)
+    /// or `hybrid` (`cvpq1:`). Informational, like `binary_version`, and not
+    /// covered by any identity signature.
+    #[serde(default)]
+    pub receipt_suite: String,
 }
 
 impl OperatorInfo {
@@ -239,6 +244,18 @@ impl LeaseReceipt {
         self.verify_with_key_hex(key)
     }
 
+    /// Signs this receipt with the operator's legacy Ed25519 identity key.
+    /// The blob stays bare hex, byte-compatible with clients that predate
+    /// CV-PQ-1; `sign_hybrid` writes `cvpq1:` instead.
+    pub fn sign_legacy(&mut self, signing_key: &ed25519_dalek::SigningKey) {
+        let signature = ciphervault_crypto::signatures::sign_with_domain(
+            signing_key,
+            b"operator_lease",
+            &self.signing_bytes(),
+        );
+        self.signature_hex = signature_blob::encode_ed25519(&signature);
+    }
+
     /// Re-signs this receipt with a CVSP Ed25519+ML-DSA-65 operator key.
     pub fn sign_hybrid(
         &mut self,
@@ -368,6 +385,18 @@ impl ProofOfStorageReceipt {
             ed25519_pk_hex
         };
         self.verify_with_key_hex(key, expected_proof)
+    }
+
+    /// Signs this receipt with the operator's legacy Ed25519 identity key.
+    /// The blob stays bare hex, byte-compatible with clients that predate
+    /// CV-PQ-1; `sign_hybrid` writes `cvpq1:` instead.
+    pub fn sign_legacy(&mut self, signing_key: &ed25519_dalek::SigningKey) {
+        let signature = ciphervault_crypto::signatures::sign_with_domain(
+            signing_key,
+            b"operator_pos",
+            &self.signing_bytes(),
+        );
+        self.signature_hex = signature_blob::encode_ed25519(&signature);
     }
 
     /// Re-signs this receipt with a CVSP Ed25519+ML-DSA-65 operator key.
@@ -580,6 +609,7 @@ mod tests {
             build_sha: String::new(),
             operator_hybrid_signing_pk_hex: String::new(),
             operator_hybrid_key_signature_hex: String::new(),
+            receipt_suite: String::new(),
         };
         let sig = ciphervault_crypto::signatures::sign_with_domain(
             &key,

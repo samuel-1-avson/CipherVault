@@ -1,6 +1,7 @@
 //! OperatorState: Chain admission, constructors, and sovereign hub sync.
 
 use super::*;
+use crate::receipt_suite::ReceiptSuite;
 
 impl OperatorState {
     pub fn admit_chain_envelope(&self, envelope: &ChainSyncEnvelope) -> ChainAdmission {
@@ -71,6 +72,7 @@ impl OperatorState {
             operator_id,
             signing_key,
             hybrid_signing_key,
+            receipt_suite: ReceiptSuite::Legacy,
             data_dir,
             security,
             identity_lock: Mutex::new(()),
@@ -121,6 +123,14 @@ impl OperatorState {
         state.load_voucher_ledger();
         state.load_v5_chain_on_start();
         state
+    }
+
+    /// Selects the receipt signature suite before the state is shared.
+    /// `main` applies `CIPHERVAULT_RECEIPT_SUITE` here; tests set it
+    /// explicitly rather than touching process environment.
+    pub fn with_receipt_suite(mut self, suite: ReceiptSuite) -> Self {
+        self.receipt_suite = suite;
+        self
     }
 
     /// Stores the live swarm handle at boot (dual mode only).

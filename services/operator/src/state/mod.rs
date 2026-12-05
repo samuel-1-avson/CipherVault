@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use crate::metrics::OperatorMetrics;
+use crate::receipt_suite::ReceiptSuite;
 use crate::swarm::repair::{TokenBucket, DEFAULT_REPAIR_BUDGET_PER_SEC};
 use crate::swarm::SwarmHandle;
 use ciphervault_chain::sync::ChainSyncHub;
@@ -97,6 +98,10 @@ pub struct OperatorState {
     /// ML-DSA half has its own persisted seed; it is not derived from the
     /// Ed25519 key.
     pub hybrid_signing_key: ciphervault_crypto::pq::HybridSigningKey,
+    /// Which suite signs leases, PoS receipts and vouchers. Defaults to
+    /// `legacy` for the 1.0.39 rollout so pre-1.0.39 clients keep working;
+    /// see `crate::receipt_suite`.
+    pub receipt_suite: ReceiptSuite,
     pub data_dir: PathBuf,
     pub security: OperatorSecurityConfig,
     // Serializes the single identities.json store (fixed temp-file persist).

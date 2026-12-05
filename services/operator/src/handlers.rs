@@ -269,6 +269,7 @@ pub(crate) fn build_operator_info(state: &OperatorState) -> OperatorInfo {
             .to_string(),
         operator_hybrid_signing_pk_hex: state.operator_hybrid_pk_hex(),
         operator_hybrid_key_signature_hex: String::new(),
+        receipt_suite: state.receipt_suite.as_str().to_string(),
     };
     let signature = ciphervault_crypto::signatures::sign_with_domain(
         &state.signing_key,
