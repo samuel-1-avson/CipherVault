@@ -1,4 +1,4 @@
-"""CipherVault agent tools (14 tools) and schema definitions."""
+"""CipherVault agent tools (15 tools) and schema definitions."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ import string
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -470,6 +472,119 @@ def _tool_doctor(params, **kwargs):
         "degraded": bool(failures),
         "checks": checks,
         "exit_code": res.get("exit_code"),
+    }
+    return json.dumps(_attach_posture(payload, cwd))
+
+
+_OPERATOR_SUITES = ("legacy", "hybrid")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse operator redirects instead of following them to a new host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPERATOR_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), _NoRedirect()
+)
+
+
+def _fetch_operator_info(endpoint):
+    """GET {endpoint}/v1/info. Public metadata only; no vault data is sent."""
+    request = urllib.request.Request(
+        endpoint + "/v1/info", headers={"Accept": "application/json"}
+    )
+    try:
+        with _OPERATOR_OPENER.open(request, timeout=5) as response:
+            body = response.read(64 * 1024)
+    except Exception as exc:
+        return {"reachable": False, "error": _scrubbed_text(str(exc), 200)}
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return {"reachable": False, "error": "operator returned non-JSON /v1/info"}
+    if not isinstance(data, dict):
+        return {"reachable": False, "error": "operator returned an unexpected /v1/info payload"}
+    suite = data.get("receipt_suite")
+    return {
+        "reachable": True,
+        "operator_id": _scrubbed_text(data.get("operator_id"), 120),
+        "binary_version": _scrubbed_text(data.get("binary_version"), 40),
+        "build_sha": _scrubbed_text(data.get("build_sha"), 40),
+        "receipt_suite": suite if suite in _OPERATOR_SUITES else "unknown",
+    }
+
+
+def _summarize_operator_info(entries):
+    reachable = [entry for entry in entries if entry.get("reachable")]
+    suites = sorted({
+        entry.get("receipt_suite")
+        for entry in reachable
+        if entry.get("receipt_suite") in _OPERATOR_SUITES
+    })
+    versions = sorted({
+        entry.get("binary_version")
+        for entry in reachable
+        if entry.get("binary_version")
+    })
+    hybrid = sum(1 for entry in reachable if entry.get("receipt_suite") == "hybrid")
+    warnings = []
+    if hybrid:
+        warnings.append(
+            "At least one operator signs hybrid `cvpq1:` receipts: a 1.0.38-or-older client cannot verify them and its push fails."
+        )
+    if len(suites) > 1:
+        warnings.append(
+            "Receipt suites are mixed; a push verifies all replicas, so a mixed fleet can produce quorum deficits."
+        )
+    if len(versions) > 1:
+        warnings.append(
+            "Operators report different binary versions; finish the rollout before changing receipt suites."
+        )
+    return {
+        "reachable": len(reachable),
+        "total": len(entries),
+        "suites": suites,
+        "mixed_suites": len(suites) > 1,
+        "hybrid_operators": hybrid,
+        "versions": versions,
+        "mixed_versions": len(versions) > 1,
+        "warnings": warnings,
+    }
+
+
+def _tool_operator_info(params, **kwargs):
+    """Report each configured operator's build and receipt suite."""
+    params = params or {}
+    cwd = params.get("cwd")
+    try:
+        endpoints = list(policy._configured_operators(cwd))
+    except Exception:
+        endpoints = []
+    if not endpoints:
+        return json.dumps({
+            "success": False,
+            "error": (
+                "no operator list for this workspace: .ciphervault/operators.json "
+                "is missing or unreadable, and CIPHERVAULT_OPERATORS is unset"
+            ),
+        })
+    entries = []
+    for endpoint in endpoints[:8]:
+        if not policy._is_safe_operator_url(endpoint):
+            entries.append({
+                "endpoint": endpoint,
+                "reachable": False,
+                "error": "refused: not a public, resolvable operator endpoint",
+            })
+            continue
+        entries.append({"endpoint": endpoint, **_runtime.resolve(_self, "_fetch_operator_info")(endpoint)})
+    payload = {
+        "success": True,
+        "operators": entries,
+        **_summarize_operator_info(entries),
     }
     return json.dumps(_attach_posture(payload, cwd))
 
@@ -2021,6 +2136,14 @@ _TOOLS = [
         "ciphervault_doctor",
         _tool_doctor,
         "Run CipherVault's read-only local self-checks (vault, keyring, operators, quorum, anchors, recovery coverage) and return the structured report. Never secret values. A `status: degraded` report with `failures > 0` is a valid result (the CLI exits nonzero), not a tool failure.",
+        {
+            "cwd": {"type": "string", "description": "Directory inside the vault workspace (default: session cwd)"},
+        },
+    ),
+    (
+        "ciphervault_operator_info",
+        _tool_operator_info,
+        "Read each configured operator's public /v1/info: operator_id, binary_version, build_sha and receipt_suite (legacy or hybrid), plus whether the fleet is mixed. Warns when a hybrid operator would break 1.0.38-or-older clients. Read-only; sends no vault data and refuses non-public or redirecting endpoints.",
         {
             "cwd": {"type": "string", "description": "Directory inside the vault workspace (default: session cwd)"},
         },
