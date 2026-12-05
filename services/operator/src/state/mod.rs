@@ -34,6 +34,7 @@ mod deferred_v5;
 mod identity;
 mod limits;
 mod methods_chain;
+mod methods_chain_producer;
 mod methods_identity;
 mod methods_leases;
 mod methods_ledger;

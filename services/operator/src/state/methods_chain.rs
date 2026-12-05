@@ -605,6 +605,12 @@ impl OperatorState {
             let set = hub.ledger().validator_set().clone();
             slot.validators = Some(set);
         }
+        // Re-sent by the producer until the height is decided (ADR-019).
+        slot.own_vote = Some(crate::chain_producer_v5::OwnMessageV5 {
+            height,
+            envelope: envelope.clone(),
+            last_sent_ms: observed_ms,
+        });
         Some(envelope)
     }
 
@@ -693,12 +699,26 @@ impl OperatorState {
         (outcome, vote)
     }
 
+    /// The height of this operator's v5 vote lock, if it holds one. An
+    /// unreadable lock is an error, so callers refuse rather than endorse.
+    /// A plain read for the producer's early check; `lock_vote_v5` checks
+    /// again under the lock file before anything is signed.
+    pub(super) fn vote_lock_height_v5(&self) -> Result<Option<u64>, String> {
+        match fs::read(self.data_dir.join(V5_VOTE_LOCK_FILE)) {
+            Ok(raw) => serde_json::from_slice::<VoteLockV5>(&raw)
+                .map(|lock| Some(lock.height))
+                .map_err(|e| format!("unreadable v5 vote lock: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("unreadable v5 vote lock: {e}")),
+        }
+    }
+
     /// Records the v5 vote lock before an endorsement is signed. Allowed:
     /// no lock yet, a lock at a lower height, or the same height and block
     /// hash. Anything else, and a lock that cannot be read, refuses. The
     /// read, check and write hold the lock file's exclusive lock, so two
     /// operator processes on one data directory cannot both pass.
-    fn lock_vote_v5(&self, height: u64, block_hash: &[u8; 32]) -> Result<(), String> {
+    pub(super) fn lock_vote_v5(&self, height: u64, block_hash: &[u8; 32]) -> Result<(), String> {
         let path = self.data_dir.join(V5_VOTE_LOCK_FILE);
         let block_hash = hex::encode(block_hash);
         with_lock_file(&path, || {

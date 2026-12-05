@@ -20,11 +20,13 @@ use ciphervault_chain::{
     SOVEREIGN_CHAIN_ID_STR,
 };
 use ciphervault_crypto::generate_signing_key;
+use ciphervault_operator::chain_producer_v5::{self, ProducerConfigV5};
 use ciphervault_operator::state::ChainAdmissionV5;
 use ciphervault_operator::swarm::behaviour::GOSSIP_MAX_TRANSMIT_SIZE;
 use ciphervault_operator::swarm::repair::RepairConfig;
 use ciphervault_operator::swarm::{boot_swarm, ChainStats, SwarmHandle, SwarmNodeConfig};
 use ciphervault_operator::OperatorState;
+use ciphervault_storage::types::PeerDescriptor;
 
 static NODE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1199,4 +1201,116 @@ async fn v5_operator_behind_votes_after_catching_up() {
         );
     }
     assert!(state_a.chain_hub_height_v5() >= Some(1), "A caught up");
+}
+
+/// CHAIN-06 slice B: operator validators commit submitted transactions on
+/// their own. Four validators, quorum 3: operators A, B and C run the
+/// producer, and the fourth validator is offline, so its slots pass with no
+/// block. No device and no relay proposes. Each height gets exactly one
+/// block, with the submitted transaction in it, on every operator.
+#[tokio::test]
+async fn v5_operator_fleet_commits_submitted_transactions() {
+    let seeds = v5_vote_seeds(4);
+    let signers: Vec<HybridConsensusSigner> = seeds
+        .iter()
+        .map(|(ed, ml)| HybridConsensusSigner::from_seeds(*ed, *ml))
+        .collect();
+    let set = ValidatorSetV5::new(
+        signers
+            .iter()
+            .map(HybridConsensusSigner::validator_key)
+            .collect(),
+    )
+    .unwrap();
+    let offline = signers[3].validator_id();
+
+    let (node_a, state_a) = boot_node_with("chain-op-v5-prod-a", Some(seeds[0])).await;
+    let (node_b, state_b) = boot_node_with("chain-op-v5-prod-b", Some(seeds[1])).await;
+    let (node_c, state_c) = boot_node_with("chain-op-v5-prod-c", Some(seeds[2])).await;
+    let nodes = [
+        (&node_a, &state_a),
+        (&node_b, &state_b),
+        (&node_c, &state_c),
+    ];
+    for (node, state) in nodes {
+        install_v5_genesis(node, state, &signers, &set).await;
+    }
+    // The producer proposes only with a live peer, and liveness counts
+    // verified heartbeats from announced fleet peers, as in production.
+    for (_, receiver) in nodes {
+        for (_, sender) in nodes {
+            if !Arc::ptr_eq(receiver, sender) {
+                receiver
+                    .register_peer(PeerDescriptor::new(
+                        sender.operator_id.clone(),
+                        "http://127.0.0.1:1".to_string(),
+                        &sender.signing_key,
+                    ))
+                    .expect("announce accepted");
+            }
+        }
+    }
+    dial_and_wait(&node_a, &node_b).await;
+    dial_and_wait(&node_b, &node_c).await;
+    dial_and_wait(&node_a, &node_c).await;
+
+    // Three swarms and their producers share one test thread, and debug
+    // builds verify ML-DSA slowly. Half a slot must cover a proposal's
+    // delivery to the next proposer (ADR-019): at 400 ms slots it did not,
+    // two operators proposed at one height, and the height stalled.
+    let config = ProducerConfigV5 {
+        slot_ms: 2_000,
+        guard_ms: 200,
+        rebroadcast_ms: 600,
+    };
+    let producers: Vec<_> = nodes
+        .iter()
+        .map(|(node, state)| {
+            state.set_chain_producer_v5(config.clone());
+            chain_producer_v5::spawn(
+                (*state).clone(),
+                node.handle.clone(),
+                Duration::from_millis(20),
+            )
+        })
+        .collect();
+
+    let client = ConsensusSigner::from_bytes(&[0x5a; 32]);
+    for height in 1..=2u64 {
+        let salt = [height as u8; 32];
+        let head_cid = [0xa0 + height as u8; 32];
+        let mut tx = CommitmentTx {
+            version: 0,
+            vault_id: [0x44; 32],
+            salt,
+            head_cid,
+            commitment: CommitmentTx::calculate_commitment(&salt, &head_cid),
+            client_pubkey: [0u8; 32],
+            signature: [0u8; 64],
+            nonce: height,
+            timestamp_ms: 2_000,
+        };
+        client.sign_tx_v5(&mut tx, SOVEREIGN_CHAIN_ID_STR);
+        for (_, state) in nodes {
+            state.submit_chain_tx_v5(tx.clone(), "vault-fleet").unwrap();
+        }
+        for (_, state) in nodes {
+            wait_v5_height(state, height).await;
+        }
+        let blocks: Vec<CipherChainBlockV5> = nodes
+            .iter()
+            .map(|(_, state)| state.chain_block_range_v5(height, 1)[0].clone())
+            .collect();
+        assert!(blocks
+            .iter()
+            .all(|block| block.header.block_hash() == blocks[0].header.block_hash()));
+        assert_eq!(blocks[0].transactions, vec![tx]);
+        assert_ne!(blocks[0].header.proposer, offline);
+        for (_, state) in nodes {
+            assert_eq!(state.chain_pending_txs_v5(), 0);
+        }
+    }
+    for producer in producers {
+        producer.abort();
+    }
 }

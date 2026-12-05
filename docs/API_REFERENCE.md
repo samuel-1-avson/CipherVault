@@ -160,6 +160,28 @@ local CipherChain ledger (`verify-anchor`).
   "fork_rejected" | "equivocation_detected", detail: {...},
   gossip_published: bool }`. Admission failures are 400, consensus
   rejections 422.
+- `POST /v1/chain/v5/publish` with a JSON `ChainSyncEnvelopeV5` (ADR-019).
+  Same admission as v5 gossip (v5 set member + valid hybrid seal +
+  sovereign chain id), same answers as the v4 route, plus `voted: bool`:
+  on a new or repeated pending proposal it has not endorsed yet, an
+  operator in the set votes (ADR-018) and relays the vote with the
+  envelope when the swarm is up. `voted` is also true when the message
+  lets the operator vote on a proposal it kept while it was behind.
+
+### CipherChain v5 transaction intake (vault session, write)
+
+- `POST /v1/chain/v5/tx` with one JSON `CommitmentTx` signed in the v5
+  domain (ADR-017, ADR-019). Needs `Authorization: Bearer <session>` and
+  `X-CipherVault-Id`. The operator queues it for its own proposals; it is
+  not gossiped, so a client posts it to every operator it knows.
+  `202 { status: "queued", pending }`; 400 invalid (signature, version,
+  spent nonce); 401 no session; 409 commitment already pending or
+  anchored; 429 pool full (1,024) or 16 pending for this device; 503 no
+  complete v5 replica or the operator is not in the v5 set. The pool is
+  memory-only: a restart drops it, and the client resubmits.
+
+### Chain sync reads
+
 - Catch-up and bootstrap reads are P2P-only (`GetChainBlocks`,
   `GetChainBlocksV5` and `GetChainOriginV5` below), not HTTP.
 

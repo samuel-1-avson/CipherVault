@@ -64,6 +64,17 @@ v1-v4 blocks until the explicit activation boundary.
 - An operator that is behind keeps an admitted proposal it cannot check
   yet, in memory and at most one per proposer. It votes on it once
   catch-up or bootstrap reaches its parent. A restart drops it.
+- A validator also proposes (ADR-019). It takes v5-signed transactions on
+  `POST /v1/chain/v5/tx` (vault session required, memory-only pool) and
+  proposes up to 32 of them in its own time slot: 6 s slots in set order,
+  starting at the parent block's time, with a 1 s guard at the start. It
+  proposes only with a live peer and when no proposal for the height is
+  pending. Its proposal goes through the same vote lock as a vote, so it
+  never proposes at a height it voted on. It re-sends its pending proposal
+  and vote every 2 s until the height is decided.
+- Keep validator clocks within the 1 s guard (NTP). Larger skew lets two
+  validators propose at one height, which splits the votes and stalls the
+  height (no view change, ADR-013).
 - `chain activate-pq` is the local single-validator activation path. It links
   the activation block to the v4 parent and reuses the v4 state root.
 - Multi-party v5 activation still requires the signature ceremony; do not

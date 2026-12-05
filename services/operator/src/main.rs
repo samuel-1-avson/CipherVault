@@ -552,6 +552,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
         .map_err(|e| format!("failed to boot P2P swarm: {e}"))?;
         state.set_swarm_handle(handle.clone());
+        // CipherChain v5 producer (ADR-019). Idle unless this operator is a
+        // v5 validator with a complete replica and pending transactions.
+        ciphervault_operator::chain_producer_v5::spawn(
+            state.clone(),
+            handle.clone(),
+            Duration::from_secs(1),
+        );
         println!("  P2P Peer ID:     {}", handle.peer_id);
         for addr in handle.listeners().await.unwrap_or_default() {
             println!("  P2P Listening:   {addr}");
