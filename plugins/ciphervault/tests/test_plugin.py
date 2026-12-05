@@ -755,9 +755,21 @@ def test_release_asset_selection(monkeypatch):
     assert sha == cv.RELEASE_ASSETS["windows-amd64"][1]
     monkeypatch.setattr(cv.sys, "platform", "linux")
     monkeypatch.setattr(cv.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(cv.platform, "libc_ver", lambda: ("glibc", "2.39"))
     asset, sha, dest = cv._release_asset()
     assert asset == "ciphervault-linux-amd64" and dest == "ciphervault"
     assert sha == cv.RELEASE_ASSETS["linux-amd64"][1]
+    monkeypatch.setattr(cv.platform, "libc_ver", lambda: ("musl", "1.2.5"))
+    asset, sha, dest = cv._release_asset()
+    assert asset == "ciphervault-linux-amd64-musl" and dest == "ciphervault"
+    assert sha == cv.RELEASE_ASSETS["linux-amd64-musl"][1]
+    for machine in ("aarch64", "arm64"):
+        monkeypatch.setattr(cv.platform, "machine", lambda m=machine: m)
+        asset, sha, dest = cv._release_asset()
+        assert asset == "ciphervault-linux-arm64" and dest == "ciphervault"
+        assert sha == cv.RELEASE_ASSETS["linux-arm64"][1]
+    monkeypatch.setattr(cv.platform, "machine", lambda: "riscv64")
+    assert cv._release_asset() is None
     monkeypatch.setattr(cv.sys, "platform", "darwin")
     for machine, key in (("arm64", "macos-arm64"), ("x86_64", "macos-amd64")):
         monkeypatch.setattr(cv.platform, "machine", lambda m=machine: m)
@@ -785,11 +797,17 @@ def test_pinned_release_is_guard_compatible_and_hash_pinned():
 
 
 def test_every_supported_platform_has_a_pinned_release_asset():
-    # The pinned release publishes Windows x64, Linux x64, and macOS arm64/Intel CLIs.
-    assert set(cv.RELEASE_ASSETS) == {"windows-amd64", "linux-amd64", "macos-arm64", "macos-amd64"}
+    # The pinned release publishes Windows x64, Linux x64 (glibc and musl),
+    # Linux arm64, and macOS arm64/Intel CLIs.
+    assert set(cv.RELEASE_ASSETS) == {
+        "windows-amd64", "linux-amd64", "linux-amd64-musl", "linux-arm64",
+        "macos-arm64", "macos-amd64",
+    }
+    assert cv.RELEASE_ASSETS["linux-arm64"][0] == "ciphervault-linux-arm64"
+    assert cv.RELEASE_ASSETS["linux-amd64-musl"][0] == "ciphervault-linux-amd64-musl"
     assert cv.RELEASE_ASSETS["macos-arm64"][0] == "ciphervault-macos-arm64"
     assert cv.RELEASE_ASSETS["macos-amd64"][0] == "ciphervault-macos-amd64"
-    assert len({sha for _asset, sha in cv.RELEASE_ASSETS.values()}) == 4
+    assert len({sha for _asset, sha in cv.RELEASE_ASSETS.values()}) == 6
 
 
 def test_bootstrap_names_published_platforms_when_none_fits(monkeypatch, tmp_path):

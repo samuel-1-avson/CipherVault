@@ -144,9 +144,13 @@ hermes ciphervault doctor
 ```
 
 The catalog installs the version it pins, which can lag this repository (it was
-v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.3 and all 14
+v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.4 and all 14
 tools, copy `plugins/ciphervault/` into `$HERMES_HOME/plugins/ciphervault/`
 (default `~/.hermes`), then run `hermes plugins enable ciphervault`.
+
+v0.8.4 adds checksum-pinned bootstrap for Linux arm64 and Linux x64 musl
+(Alpine), alongside Windows x64, Linux x64 glibc, and macOS arm64/Intel. A
+platform without a pin still fails closed and names the published ones.
 
 In Hermes Desktop, open **CipherVault: vault status** from the command
 palette, then **Add secret**. The **Destination file** picker follows the

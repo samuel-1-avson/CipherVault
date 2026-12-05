@@ -37,6 +37,14 @@ RELEASE_ASSETS = {
         "ciphervault-linux-amd64",
         "f18e4de9133168b452d4f810ac4fee1606c0d55b5e75b8fc81effc233b2e678e",
     ),
+    "linux-amd64-musl": (
+        "ciphervault-linux-amd64-musl",
+        "319c684cf14cc8e17117ac24e4177851c816a08f3261b2630a00671dcc3ce300",
+    ),
+    "linux-arm64": (
+        "ciphervault-linux-arm64",
+        "e41791bca8ff60e788019e699b9f3b2f28464796d07838a08e56ac8501cae28c",
+    ),
     "macos-arm64": (
         "ciphervault-macos-arm64",
         "1d3562891b9c9d7ec6c370a3ccf54668bd653b82d9a91cb29242064d7fdbd344",
@@ -167,9 +175,22 @@ def find_binary():
 _PLATFORM_LABELS = {
     "windows-amd64": "Windows x64",
     "linux-amd64": "Linux x64",
+    "linux-amd64-musl": "Linux x64 (musl)",
+    "linux-arm64": "Linux arm64",
     "macos-arm64": "macOS arm64",
     "macos-amd64": "macOS Intel",
 }
+
+
+def _linux_release_key():
+    """Pin key for this Linux host: arm64 or x64, and glibc vs musl."""
+    machine = platform.machine()
+    if machine in ("aarch64", "arm64"):
+        return "linux-arm64"
+    if machine not in ("x86_64", "AMD64"):
+        return None
+    libc, _version = platform.libc_ver()
+    return "linux-amd64-musl" if libc == "musl" else "linux-amd64"
 
 
 def _release_asset():
@@ -177,8 +198,11 @@ def _release_asset():
     None when the pinned release publishes no binary for it."""
     if sys.platform == "win32":
         key, dest = "windows-amd64", "ciphervault.exe"
-    elif sys.platform.startswith("linux") and platform.machine() in ("x86_64", "AMD64"):
-        key, dest = "linux-amd64", "ciphervault"
+    elif sys.platform.startswith("linux"):
+        key = _linux_release_key()
+        if key is None:
+            return None
+        dest = "ciphervault"
     elif sys.platform == "darwin":
         key = "macos-arm64" if platform.machine() == "arm64" else "macos-amd64"
         dest = "ciphervault"
