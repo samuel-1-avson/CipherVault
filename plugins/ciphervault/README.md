@@ -156,13 +156,13 @@ before you save. The save and seal behavior is unchanged in v0.8.2.
 
 v0.8.0 adds a 13th tool, `ciphervault_restore_preview`, and the
 `history_limit` and `watcher_health` options of `ciphervault_status`. All
-three need CLI flags that no published CLI release has yet: `history --json
---limit`, `restore --dry-run --json`, and `status --json --watcher`. The
-pinned v1.0.38 lacks them. With it, these options return
-`error_code: "cli_unsupported"`, and the plain status and every other tool
-work as before. `hermes ciphervault doctor` reports them under
-`optional_capabilities` without failing. Until a CLI release ships them,
-build the CLI from this source and point `CIPHERVAULT_BIN` at it.
+three need the CLI flags `history --json --limit`, `restore --dry-run
+--json`, and `status --json --watcher`, first shipped in v1.0.39 (the pinned
+release). An older CLI returns
+`error_code: "cli_unsupported"` for those options, and the plain status and
+every other tool work as before. `hermes ciphervault doctor` reports them
+under `optional_capabilities` without failing. With an older CLI, build the
+CLI from this source and point `CIPHERVAULT_BIN` at it.
 
 A typical exchange: *"Show me a recent backup and tell me what restoring it
 would change."* The agent calls `ciphervault_status` with `history_limit: 5`,
@@ -239,7 +239,7 @@ its structured `stdout`/`stderr`/`exit_code`. If the receipt cannot be
 written, stdout/stderr are withheld; exit code and counts are kept.
 Visible-text lookups (`check_text` on a terminal output, not the whole
 result envelope) need a CLI whose `agent-log check` matches
-`content_sha256`: v1.0.34 (pinned) or later. With v1.0.33, exact
+`content_sha256`: v1.0.34 or later. With v1.0.33, exact
 whole-result lookups still work.
 
 Binary resolution: plugin setting `binary_path` → `$CIPHERVAULT_BIN` →
@@ -258,8 +258,8 @@ For required-MFA accounts, use a CLI build containing hosted MFA step-up
 support: `ciphervault auth connect` authenticates the account first and
 asks for a fresh unused authenticator code in your own terminal, with
 input hidden. Local `auth login` and browser MFA do not authorize that
-CLI session. The pinned v1.0.34 release (and v1.0.33) includes this connection fix;
-v1.0.32 and earlier do not. Never send codes
+CLI session. The pinned v1.0.39 release includes this connection fix, as do
+v1.0.33 and later; v1.0.32 and earlier do not. Never send codes
 or session credentials through agent tools, chat, arguments, or environment
 variables. Keep MFA enabled. Account linking is not proof of fleet backup;
 only a verified replicated push and recovery drill prove recoverability.

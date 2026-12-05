@@ -1,26 +1,26 @@
 class Ciphervault < Formula
   desc "Decentralized, zero-knowledge encrypted version control for confidential files"
   homepage "https://github.com/samuel-1-avson/CipherVault"
-  version "1.0.38"
+  version "1.0.39"
   license "MIT OR Apache-2.0"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.38/ciphervault-v1.0.38-aarch64-apple-darwin.tar.gz"
-      sha256 "515b39070b444701b31113d3cb51c39089431c1297bd819d58a08f1a9bb0c630"
+      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.39/ciphervault-v1.0.39-aarch64-apple-darwin.tar.gz"
+      sha256 "96231153dc39388d5213c46d8ffc82da6ea8bc144ded57f0cd162786ee29dfa4"
     else
-      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.38/ciphervault-v1.0.38-x86_64-apple-darwin.tar.gz"
-      sha256 "0466283a4b348135a70a63bee861f4f86722c138fd3626083a24050c6dc5d555"
+      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.39/ciphervault-v1.0.39-x86_64-apple-darwin.tar.gz"
+      sha256 "8c3257600df42a140c4228fa3f7b679d26a199d024132d8849de8065a4289b7e"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.38/ciphervault-v1.0.38-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "5d24140a71a6f03e1741ce887a3def6b143faa7c9fe46a89a2a4f2bb76bc089c"
+      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.39/ciphervault-v1.0.39-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "63099691ed2cfed94b6b1c28fb3294272d78a2cc6b5db9f3114686646de1f735"
     else
-      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.38/ciphervault-v1.0.38-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "f24e7d6661f12ac54f5c594a58ca6dbf7371c533796226de2f110edad52d0db3"
+      url "https://github.com/samuel-1-avson/CipherVault/releases/download/v1.0.39/ciphervault-v1.0.39-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "f9daae383c22c68c96174a18e73c3c0eac5a1b333c0f07ca807b2594172ae84c"
     end
   end
 
