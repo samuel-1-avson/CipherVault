@@ -719,35 +719,46 @@ impl OperatorState {
     /// read, check and write hold the lock file's exclusive lock, so two
     /// operator processes on one data directory cannot both pass.
     pub(super) fn lock_vote_v5(&self, height: u64, block_hash: &[u8; 32]) -> Result<(), String> {
-        let path = self.data_dir.join(V5_VOTE_LOCK_FILE);
-        let block_hash = hex::encode(block_hash);
-        with_lock_file(&path, || {
-            match fs::read(&path) {
-                Ok(raw) => {
-                    let lock: VoteLockV5 = serde_json::from_slice(&raw)
-                        .map_err(|e| format!("unreadable v5 vote lock: {e}"))?;
-                    if lock.height > height {
-                        return Err(format!("already voted at height {}", lock.height));
-                    }
-                    if lock.height == height {
-                        return if lock.block_hash == block_hash {
-                            Ok(())
-                        } else {
-                            Err(format!(
-                                "already voted for another block at height {height}"
-                            ))
-                        };
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("unreadable v5 vote lock: {e}")),
-            }
-            let bytes = serde_json::to_vec(&VoteLockV5 { height, block_hash })
-                .map_err(|e| e.to_string())?;
-            crate::log_store::write_atomic(&path, &bytes).map_err(|e| e.to_string())
-        })
-        .map_err(|e| format!("v5 vote lock file unavailable: {e}"))?
+        lock_vote_v5_in(&self.data_dir, height, block_hash)
     }
+}
+
+/// `OperatorState::lock_vote_v5` for the operator whose data directory is
+/// `data_dir`. The activation ceremony (ADR-020) signs through it from a
+/// separate process, so the daemon and the ceremony share one lock.
+pub(crate) fn lock_vote_v5_in(
+    data_dir: &std::path::Path,
+    height: u64,
+    block_hash: &[u8; 32],
+) -> Result<(), String> {
+    let path = data_dir.join(V5_VOTE_LOCK_FILE);
+    let block_hash = hex::encode(block_hash);
+    with_lock_file(&path, || {
+        match fs::read(&path) {
+            Ok(raw) => {
+                let lock: VoteLockV5 = serde_json::from_slice(&raw)
+                    .map_err(|e| format!("unreadable v5 vote lock: {e}"))?;
+                if lock.height > height {
+                    return Err(format!("already voted at height {}", lock.height));
+                }
+                if lock.height == height {
+                    return if lock.block_hash == block_hash {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "already voted for another block at height {height}"
+                        ))
+                    };
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("unreadable v5 vote lock: {e}")),
+        }
+        let bytes =
+            serde_json::to_vec(&VoteLockV5 { height, block_hash }).map_err(|e| e.to_string())?;
+        crate::log_store::write_atomic(&path, &bytes).map_err(|e| e.to_string())
+    })
+    .map_err(|e| format!("v5 vote lock file unavailable: {e}"))?
 }
 
 /// Runs `f` while holding an exclusive advisory lock on `<path>.lock`, and
@@ -770,7 +781,10 @@ fn with_lock_file<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> std::io::
 
 /// The operator's v5 consensus seed (ADR-018): the Ed25519 seed, then the
 /// ML-DSA-65 seed.
-const V5_VALIDATOR_SEED_FILE: &str = "validator_v5.seed";
+pub(crate) const V5_VALIDATOR_SEED_FILE: &str = "validator_v5.seed";
+
+/// Length of [`V5_VALIDATOR_SEED_FILE`]: two 32-byte seeds.
+pub(crate) const V5_VALIDATOR_SEED_LEN: usize = 64;
 
 /// The v5 voter's lock (ADR-018). It sits beside the consensus seed, not in
 /// `chain/`, so restoring the chain directory from a backup cannot erase it.
@@ -800,12 +814,12 @@ fn load_or_create_operator_ml_dsa_seed(data_dir: &std::path::Path) -> [u8; 32] {
 /// It is independent of the operator identity keys: a compromise of the
 /// key that signs receipts and leases does not grant consensus authority,
 /// and the consensus key can rotate without changing the identity.
-fn load_or_create_chain_signer_v5(
+pub(crate) fn load_or_create_chain_signer_v5(
     data_dir: &std::path::Path,
 ) -> ciphervault_chain::HybridConsensusSigner {
     let seed = load_or_create_secret_seed(
         &data_dir.join(V5_VALIDATOR_SEED_FILE),
-        64,
+        V5_VALIDATOR_SEED_LEN,
         "operator v5 consensus seed",
     );
     let (ed25519_seed, ml_dsa_seed) = seed.split_at(32);

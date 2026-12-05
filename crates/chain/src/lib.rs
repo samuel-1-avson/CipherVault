@@ -23,7 +23,8 @@ pub use consensus::{ConsensusSigner, HybridConsensusSigner, ValidatorSet, Valida
 pub use error::ChainError;
 pub use ledger::{CommitmentRecord, SovereignLedger, GENESIS_VALIDATORS_FILE};
 pub use ledger_v5::{
-    InitialStateV5, SovereignLedgerV5, V5_GENESIS_VALIDATORS_FILE, V5_INITIAL_STATE_FILE,
+    ActivationBaseV5, ActivationProposalV5, InitialStateV5, SovereignLedgerV5,
+    V5_GENESIS_VALIDATORS_FILE, V5_INITIAL_STATE_FILE,
 };
 pub use light_client::{SovereignLightClient, SovereignVerificationResult};
 pub use light_client_v5::SovereignLightClientV5;

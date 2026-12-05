@@ -49,6 +49,9 @@ mod tests;
 
 pub use identity::*;
 pub use limits::*;
+pub(crate) use methods_chain::{
+    load_or_create_chain_signer_v5, lock_vote_v5_in, V5_VALIDATOR_SEED_FILE, V5_VALIDATOR_SEED_LEN,
+};
 
 #[derive(Clone, Debug)]
 struct ChallengeRecord {

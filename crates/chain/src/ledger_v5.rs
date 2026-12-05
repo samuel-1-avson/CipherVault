@@ -107,6 +107,208 @@ fn nonce_table_root(nonces: &HashMap<[u8; 32], u64>) -> [u8; 32] {
     root
 }
 
+/// The v4 tip a v5 activation extends, and the v4 state it imports
+/// (ADR-020). Every party to the activation ceremony derives it from its
+/// own verified copy of the v4 chain, never from the proposal file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationBaseV5 {
+    /// The v4 chain id, which the v5 chain keeps.
+    pub chain_id: String,
+    pub parent_height: u64,
+    pub parent_hash: [u8; 32],
+    pub parent_timestamp_ms: u64,
+    pub state_root: [u8; 32],
+    /// Commitment leaves in state-tree order.
+    pub commitments: Vec<[u8; 32]>,
+    /// Raw commitment keys already used on the v4 chain.
+    pub commitment_keys: Vec<[u8; 32]>,
+    /// Last committed nonce per client key.
+    pub nonces: HashMap<[u8; 32], u64>,
+}
+
+impl ActivationBaseV5 {
+    /// Reads the tip and the state of a loaded, verified v4 ledger.
+    pub fn from_v4(v4: &crate::ledger::SovereignLedger) -> Self {
+        let tip = &v4.latest_block().header;
+        Self {
+            chain_id: v4.chain_id().to_string(),
+            parent_height: v4.height(),
+            parent_hash: tip.block_hash(),
+            parent_timestamp_ms: tip.timestamp_ms,
+            state_root: v4.state_root(),
+            commitments: v4.cumulative_commitments().to_vec(),
+            commitment_keys: v4.commitment_keys(),
+            nonces: v4.nonce_table().clone(),
+        }
+    }
+
+    /// The activation nonce root this state yields.
+    pub fn nonce_root(&self) -> [u8; 32] {
+        nonce_table_root(&self.nonces)
+    }
+}
+
+/// An unsigned multi-party v5 activation (ADR-020): the first v5 block,
+/// linked to a v4 tip, for the members of the new set to sign one by one.
+/// The hex fields repeat the header for human review. A signer or an
+/// assembler trusts none of it: [`Self::check`] rebuilds the whole proposal
+/// from its own v4 chain and refuses any difference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationProposalV5 {
+    pub chain_id: String,
+    /// CVSP public keys of the new set, hex, in canonical set order.
+    pub validators: Vec<String>,
+    pub parent_height: u64,
+    pub parent_hash: String,
+    pub parent_state_root: String,
+    pub nonce_root: String,
+    /// The unsigned activation header every member signs.
+    pub header: BlockHeaderV5,
+}
+
+impl ActivationProposalV5 {
+    /// Builds the proposal for `base`, on the v4 chain's id. The proposer
+    /// defaults to the first member in canonical order and must sign. The
+    /// set must be all CVSP.
+    pub fn new(
+        keys: Vec<ValidatorKey>,
+        proposer: Option<[u8; 32]>,
+        timestamp_ms: u64,
+        base: &ActivationBaseV5,
+    ) -> Result<Self, ChainError> {
+        let set = ValidatorSetV5::new(keys)?;
+        let proposer = proposer.unwrap_or(set.ids()[0]);
+        if !set.contains_id(&proposer) {
+            return Err(ChainError::InvalidProposer(format!(
+                "activation proposer {} is not in the proposed set",
+                hex::encode(proposer)
+            )));
+        }
+        if base.parent_hash == [0u8; 32] {
+            return Err(ChainError::InvalidGenesis(
+                "v5 activation requires a non-zero parent hash".to_string(),
+            ));
+        }
+        let tree_root = MerkleTree::new(base.commitments.clone()).root();
+        if tree_root != base.state_root {
+            return Err(ChainError::InvalidStateRoot {
+                expected: hex::encode(tree_root),
+                found: hex::encode(base.state_root),
+            });
+        }
+        if timestamp_ms <= base.parent_timestamp_ms {
+            return Err(ChainError::InvalidTimestamp {
+                block: timestamp_ms,
+                prev: base.parent_timestamp_ms,
+            });
+        }
+        let height = base
+            .parent_height
+            .checked_add(1)
+            .ok_or_else(|| ChainError::InvalidGenesis("v4 parent height overflows".to_string()))?;
+        let nonce_root = base.nonce_root();
+        let header = BlockHeaderV5 {
+            version: BLOCK_VERSION_V5,
+            chain_id: base.chain_id.clone(),
+            height,
+            prev_block_hash: base.parent_hash,
+            state_root: base.state_root,
+            tx_root: EMPTY_TREE_ROOT,
+            timestamp_ms,
+            proposer,
+            validator_set_hash: set.set_hash(),
+            activation_nonce_root: Some(nonce_root),
+            next_validator_keys: None,
+            hybrid_signatures: Vec::new(),
+        };
+        Ok(Self {
+            chain_id: base.chain_id.clone(),
+            validators: set.keys().iter().map(|key| hex::encode(&key.key)).collect(),
+            parent_height: base.parent_height,
+            parent_hash: hex::encode(base.parent_hash),
+            parent_state_root: hex::encode(base.state_root),
+            nonce_root: hex::encode(nonce_root),
+            header,
+        })
+    }
+
+    /// The v5 set the proposal names.
+    pub fn validator_set(&self) -> Result<ValidatorSetV5, ChainError> {
+        let mut keys = Vec::with_capacity(self.validators.len());
+        for (i, raw) in self.validators.iter().enumerate() {
+            let bytes = hex::decode(raw.trim_start_matches("0x")).map_err(|e| {
+                ChainError::InvalidGenesis(format!("activation validator {i} is not hex: {e}"))
+            })?;
+            keys.push(ValidatorKey::cvsp(bytes)?);
+        }
+        ValidatorSetV5::new(keys)
+    }
+
+    /// Checks the proposal against the caller's own v4 tip and returns the
+    /// v5 set. It must be exactly the proposal the caller would build for
+    /// that tip, with the same set, proposer and timestamp, and no
+    /// signatures. A mismatch names every field that differs.
+    pub fn check(&self, base: &ActivationBaseV5) -> Result<ValidatorSetV5, ChainError> {
+        if !self.header.hybrid_signatures.is_empty() {
+            return Err(ChainError::InvalidGenesis(format!(
+                "an activation proposal is unsigned, but this one carries {} signatures",
+                self.header.hybrid_signatures.len()
+            )));
+        }
+        let set = self.validator_set()?;
+        let expected = Self::new(
+            set.keys().to_vec(),
+            Some(self.header.proposer),
+            self.header.timestamp_ms,
+            base,
+        )?;
+        let (got, want) = (&self.header, &expected.header);
+        let mut differs = Vec::new();
+        if self.chain_id != expected.chain_id || got.chain_id != want.chain_id {
+            differs.push("chain id");
+        }
+        if self.parent_height != expected.parent_height || got.height != want.height {
+            differs.push("parent height");
+        }
+        if self.parent_hash != expected.parent_hash || got.prev_block_hash != want.prev_block_hash {
+            differs.push("parent hash");
+        }
+        if self.parent_state_root != expected.parent_state_root || got.state_root != want.state_root
+        {
+            differs.push("state root");
+        }
+        if self.nonce_root != expected.nonce_root
+            || got.activation_nonce_root != want.activation_nonce_root
+        {
+            differs.push("nonce root");
+        }
+        if self.validators != expected.validators
+            || got.validator_set_hash != want.validator_set_hash
+        {
+            differs.push("validator set");
+        }
+        if got.tx_root != want.tx_root {
+            differs.push("transaction root");
+        }
+        if got.next_validator_keys != want.next_validator_keys {
+            differs.push("rotation");
+        }
+        if got.version != want.version {
+            differs.push("version");
+        }
+        if differs.is_empty() && self != &expected {
+            differs.push("header");
+        }
+        if !differs.is_empty() {
+            return Err(ChainError::InvalidGenesis(format!(
+                "activation proposal does not match this v4 chain: {} differ",
+                differs.join(", ")
+            )));
+        }
+        Ok(set)
+    }
+}
+
 /// In-memory and optionally disk-backed v5 chain.
 #[derive(Clone, Debug)]
 pub struct SovereignLedgerV5 {
@@ -346,6 +548,66 @@ impl SovereignLedgerV5 {
         validator_set.verify_header_signatures(&header)?;
         validator_set.verify_proposer_signature(&header)?;
 
+        Self::activated(
+            chain_id,
+            validator_set,
+            header,
+            initial_commitments,
+            initial_commitment_keys,
+            initial_nonces,
+            storage_path,
+        )
+    }
+
+    /// Assembles a multi-party activation (ADR-020) from a proposal and the
+    /// members' signatures. The proposal must match the assembler's own v4
+    /// tip ([`ActivationProposalV5::check`]), and the signatures must form a
+    /// quorum that includes the proposer. Persists like
+    /// [`Self::create_activation`]; refuses a directory that holds blocks.
+    pub fn assemble_activation(
+        proposal: &ActivationProposalV5,
+        signatures: Vec<crate::types::HybridBlockSignature>,
+        base: ActivationBaseV5,
+        storage_path: Option<PathBuf>,
+    ) -> Result<Self, ChainError> {
+        let validator_set = proposal.check(&base)?;
+        if let Some(path) = storage_path.as_ref() {
+            if dir_holds_blocks(path)? {
+                return Err(ChainError::InvalidGenesis(format!(
+                    "{} already holds blocks; assemble the activation into an empty directory",
+                    path.display()
+                )));
+            }
+        }
+        let mut header = proposal.header.clone();
+        header.hybrid_signatures = signatures;
+        header
+            .hybrid_signatures
+            .sort_by_key(|signature| signature.validator);
+        validator_set.verify_header_signatures(&header)?;
+
+        Self::activated(
+            &base.chain_id,
+            validator_set,
+            header,
+            base.commitments,
+            base.commitment_keys,
+            base.nonces,
+            storage_path,
+        )
+    }
+
+    /// The ledger rooted at a verified activation header, seeded with the
+    /// imported v4 state, persisted when it has a directory.
+    fn activated(
+        chain_id: &str,
+        validator_set: ValidatorSetV5,
+        header: BlockHeaderV5,
+        initial_commitments: Vec<[u8; 32]>,
+        initial_commitment_keys: Vec<[u8; 32]>,
+        initial_nonces: HashMap<[u8; 32], u64>,
+        storage_path: Option<PathBuf>,
+    ) -> Result<Self, ChainError> {
         let activation = CipherChainBlockV5 {
             header,
             transactions: Vec::new(),
@@ -354,12 +616,12 @@ impl SovereignLedgerV5 {
             chain_id: chain_id.to_string(),
             validator_set,
             blocks: vec![activation.clone()],
-            cumulative_commitments: initial_commitments.clone(),
+            state_merkle_tree: MerkleTree::new(initial_commitments.clone()),
+            cumulative_commitments: initial_commitments,
             commitments_index: HashMap::new(),
             cid_to_commitment: HashMap::new(),
             known_commitments: initial_commitment_keys.into_iter().collect(),
             nonces: initial_nonces,
-            state_merkle_tree: state_tree,
             storage_path,
         };
         if let Some(path) = ledger.storage_path.as_ref() {

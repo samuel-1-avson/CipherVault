@@ -13,7 +13,7 @@ struct GenesisProposalFileV5 {
     header: BlockHeaderV5,
 }
 
-fn parse_validator_keys(raw: &str) -> Result<Vec<ValidatorKey>> {
+pub(crate) fn parse_validator_keys(raw: &str) -> Result<Vec<ValidatorKey>> {
     let mut keys = Vec::new();
     for (i, part) in raw
         .split([',', ';', ' ', '\n', '\t'])

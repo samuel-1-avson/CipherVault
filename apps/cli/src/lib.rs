@@ -1852,6 +1852,59 @@ enum ChainSubcommand {
         #[arg(long, help = "Activation timestamp in millis since epoch")]
         timestamp: u64,
     },
+
+    /// Propose a multi-party v5 activation from a v4 chain (ADR-020); the
+    /// members sign it with `ciphervault-operator sign-chain-activation-v5`
+    ActivatePropose {
+        #[arg(long, help = "Complete v4 chain directory the activation extends")]
+        v4_chain_dir: String,
+        #[arg(
+            long = "validator-key-file",
+            help = "File holding CVSP validator key hex, e.g. from `ciphervault-operator chain-v5-key` (repeatable)"
+        )]
+        validator_key_files: Vec<String>,
+        #[arg(
+            long,
+            help = "Proposer validator id (hex); defaults to the first member in canonical order"
+        )]
+        proposer: Option<String>,
+        #[arg(
+            long,
+            help = "Activation timestamp in millis since epoch (explicit so all parties agree)"
+        )]
+        timestamp: u64,
+        #[arg(
+            long,
+            default_value = "ciphervault-sovereign-1",
+            help = "Sovereign chain ID"
+        )]
+        chain_id: String,
+        #[arg(
+            long,
+            default_value = "activation_proposal_v5.json",
+            help = "Output proposal file"
+        )]
+        out: String,
+    },
+
+    /// Assemble a multi-party v5 activation from the members' signatures
+    /// (ADR-020), checked against this machine's own copy of the v4 chain
+    ActivateAssemble {
+        #[arg(help = "Proposal file from chain activate-propose")]
+        proposal: String,
+        #[arg(help = "Signature files from the members", required = true)]
+        signatures: Vec<String>,
+        #[arg(long, help = "Complete v4 chain directory the activation extends")]
+        v4_chain_dir: String,
+        #[arg(long, help = "New, empty v5 chain directory")]
+        chain_dir: String,
+        #[arg(
+            long,
+            default_value = "ciphervault-sovereign-1",
+            help = "Sovereign chain ID"
+        )]
+        chain_id: String,
+    },
 }
 
 #[derive(Subcommand)]

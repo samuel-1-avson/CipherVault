@@ -42,8 +42,9 @@ v1-v4 blocks until the explicit activation boundary.
   envelopes and keeps producing v4 blocks.
 - Every operator has its own v5 consensus key in `validator_v5.seed` in the
   data directory: owner-only, created at first start, never derived from the
-  operator identity keys. The startup banner prints its validator id. There
-  is no export command for the full key yet.
+  operator identity keys. The startup banner prints its validator id.
+  `ciphervault-operator --data-dir <dir> chain-v5-key` prints the public key
+  for a set (ADR-020). It creates the seed if the operator never started.
 - An operator whose key is pinned in the v5 set is a validator (ADR-018). It
   endorses the first valid proposal its replica accepts at the next height
   and gossips the vote. An operator outside the set relays and never signs.
@@ -76,9 +77,11 @@ v1-v4 blocks until the explicit activation boundary.
   validators propose at one height, which splits the votes and stalls the
   height (no view change, ADR-013).
 - `chain activate-pq` is the local single-validator activation path. It links
-  the activation block to the v4 parent and reuses the v4 state root.
-- Multi-party v5 activation still requires the signature ceremony; do not
-  run the local activation path on a production multi-validator chain.
+  the activation block to the v4 parent and reuses the v4 state root. Never
+  run it on a production multi-validator chain.
+- A fleet activates v5 through the multi-party ceremony (ADR-020, below).
+  An operator signs an activation only against its own complete v4 replica,
+  only after confirming the activation hash, and under its v5 vote lock.
 
 ## Pre-activation checklist
 
@@ -114,7 +117,7 @@ ciphervault chain-explorer --suite pq --query <height|hash|commitment>
 ciphervault anchor-pq
 ```
 
-Multi-party v5 ceremony:
+Multi-party v5 genesis (a new chain with no v4 history):
 
 ```text
 ciphervault genesis propose-pq <hex,hex,...> --timestamp <ms> --chain-id <id>
@@ -122,8 +125,63 @@ ciphervault genesis sign-pq genesis_proposal_v5.json
 ciphervault genesis assemble-pq genesis_proposal_v5.json <sig...> --chain-dir <dir>
 ```
 
+Multi-party v5 activation of a fleet's v4 chain (ADR-020):
+
+1. Each member exports its key:
+   `ciphervault-operator --data-dir <dir> chain-v5-key > <op>.v5.key`.
+   Collect the key files.
+2. Stop v4 production: no anchoring and no v4 proposals. The ceremony
+   cannot stop a v4 chain that keeps going. If it moves, every honest
+   signer refuses the proposal; if it moves after assembly, v4 and v5
+   fork from the old tip.
+3. The coordinator proposes from a complete copy of the v4 chain:
+
+   ```text
+   ciphervault chain activate-propose --v4-chain-dir <v4> \
+     --validator-key-file <op1>.v5.key --validator-key-file <op2>.v5.key ... \
+     --timestamp <ms> [--proposer <validator id>] --out activation_proposal_v5.json
+   ```
+
+   It prints the set hash, the parent and the activation hash.
+4. Every member confirms the **activation hash** out of band, for example
+   by reading it back on a call. Do not settle for the set hash: two
+   proposals that differ only in timestamp share signatures.
+5. Each member operator signs against its own replica:
+
+   ```text
+   ciphervault-operator --data-dir <dir> sign-chain-activation-v5 activation_proposal_v5.json \
+     --activation-hash <hash> --out <op>.sig.json
+   ```
+
+   It refuses a proposal that does not match its v4 tip, and a timestamp
+   more than 60 s ahead of its clock. It writes the v5 vote lock for the
+   activation height. A second, different activation at that height is
+   then refused. Re-signing the same one is fine.
+6. Anyone with a complete v4 copy assembles a quorum of signatures,
+   including the proposer's, into an empty directory:
+
+   ```text
+   ciphervault chain activate-assemble activation_proposal_v5.json <sig...> \
+     --v4-chain-dir <v4> --chain-dir <v5>
+   ```
+
+7. Cut over each operator:
+   1. stop it;
+   2. move `chain/` to the pre-activation backup;
+   3. install the assembled directory as `chain/`, or pin
+      `genesis_validators_v5.json` in an empty `chain/` and bootstrap from a
+      peer;
+   4. remove its v4 validator configuration;
+   5. start it.
+
 The activation block is the first v5 block. It must link to the v4 parent by
 hash and reuse its state root; otherwise abort and restore the v4 backup.
+
+An abandoned ceremony leaves each signer's vote lock at the activation
+height. To redo it, re-use the same proposal, or let v4 advance one block
+so the height moves. Delete a lock only if no one holds a quorum of
+signatures for the first proposal, since anyone holding them can assemble
+it.
 
 ## Rollback and backup
 
@@ -172,7 +230,8 @@ After every migration, operator upgrade, compaction or v5 activation:
 
 - Operator-side expiry receipts and the three-operator drill remain a
   deployment exercise.
-- v5 CLI/operator activation surfaces are not wired; the library paths and
-  tests are the current evidence.
+- The multi-party activation ceremony (ADR-020) has only in-process
+  evidence. The tests drive the operator library and the CLI functions. The
+  operator subcommands and the cutover have not run on a fleet.
 - The CI runner is unavailable on this repository; local MSVC results are the
   review basis.
