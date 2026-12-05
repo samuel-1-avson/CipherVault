@@ -9,13 +9,17 @@
 //! proposer endorsement only). Validators vet it with
 //! [`SovereignLedger::check_block`] and gossip [`ChainSyncMsg::Vote`]
 //! carrying a header endorsement (proposers self-vote). Any hub that
-//! collects 2N/3+1 endorsements over one proposal assembles the certificate
-//! and commits. Hubs that missed the round ingest
-//! [`ChainSyncMsg::CertifiedBlock`] and commit after re-verifying quorum.
+//! collects an endorsement from every member over one proposal assembles
+//! the certificate and commits. Hubs that missed the round ingest
+//! [`ChainSyncMsg::CertifiedBlock`] and commit after re-verifying quorum and
+//! that every member signed.
 //!
 //! Votes bind to the *proposal* hash. The committed block hash additionally
 //! covers the collected certificate, with signatures in canonical validator
-//! order so every honest node assembles the identical block.
+//! order. Because the hash covers the certificate, a hub waits for every
+//! member rather than the first 2N/3+1 it hears (ADR-022): any smaller quorum
+//! is one of several valid certificates, each with its own hash. Sets of
+//! three or fewer need every member for a quorum anyway.
 
 use std::collections::{HashMap, HashSet};
 
@@ -154,6 +158,32 @@ fn same_members(a: &ValidatorSet, b: &ValidatorSet) -> bool {
     left.sort_unstable();
     right.sort_unstable();
     left == right
+}
+
+/// ADR-022: a v1-v4 block hash covers its certificate, so a quorum smaller
+/// than the whole set is one of several valid certificates for the same
+/// proposal, each with its own hash. A hub therefore commits or adopts a
+/// block above genesis only when every member of `set`, the set that
+/// certifies it, has signed. Sets of three or fewer need every member for a
+/// quorum anyway, so for them nothing changes. Genesis is exempt: its
+/// ceremony has a single assembler and members confirm its hash out of band.
+fn require_every_member(set: &ValidatorSet, header: &BlockHeader) -> Result<(), ChainError> {
+    if header.height == 0 {
+        return Ok(());
+    }
+    let signed: HashSet<[u8; 32]> = header
+        .signatures
+        .iter()
+        .map(|sig| sig.validator)
+        .filter(|validator| set.contains(validator))
+        .collect();
+    if signed.len() < set.len() {
+        return Err(ChainError::InsufficientQuorum {
+            required: set.len(),
+            actual: signed.len(),
+        });
+    }
+    Ok(())
 }
 
 /// Conflicting signed messages from one validator at one height: two votes
@@ -296,9 +326,10 @@ impl VoteCollector {
             vote.endorsement.validator,
             (vote.endorsement.clone(), vote.observed_ms),
         );
+        // ADR-022: the hub commits once every member has signed.
         VoteOutcome::Accepted {
             count: voters.len(),
-            required: self.validator_set.quorum_threshold(),
+            required: self.validator_set.len(),
         }
     }
 }
@@ -364,12 +395,14 @@ impl ChainSyncHub {
 
     /// Adopts a fully-certified block as an unanchored tip (federated
     /// catch-up). The hub stays incomplete until [`Self::backfill`] runs.
+    /// Above genesis the tip must carry every member's signature (ADR-022).
     pub fn adopt_tip(
         chain_id: &str,
         validator_set: ValidatorSet,
         tip: CipherChainBlock,
         storage: Option<std::path::PathBuf>,
     ) -> Result<Self, ChainError> {
+        require_every_member(&validator_set, &tip.header)?;
         let ledger = SovereignLedger::from_certified_tip(chain_id, validator_set, tip, storage)?;
         // The tip's own rotation (if any) is already applied to the ledger.
         let collector = VoteCollector::new(ledger.validator_set().clone());
@@ -391,8 +424,10 @@ impl ChainSyncHub {
     /// if it contains this replica's own tip (certified by the set this
     /// replica trusts) and derives that same validator set at the tip, so a
     /// peer can extend the chain but never replace it or change who signs
-    /// it. Everything is validated in memory before anything touches disk;
-    /// on any error the replica is left exactly as it was.
+    /// it. Blocks beyond the tip are new to this replica and must carry
+    /// every member's signature (ADR-022). Everything is validated in memory
+    /// before anything touches disk; on any error the replica is left
+    /// exactly as it was.
     pub fn backfill(
         &mut self,
         blocks: Vec<CipherChainBlock>,
@@ -427,6 +462,16 @@ impl ChainSyncHub {
                 "backfilled history derives a different validator set at height {anchor_height} \
                  than the one this replica trusts"
             )));
+        }
+        // ADR-022: what lies beyond our tip is new to this replica, so it
+        // needs the same every-member certificate a commit here would.
+        for block in ledger
+            .blocks()
+            .iter()
+            .filter(|block| block.header.height > anchor_height)
+        {
+            let certifying = ledger.validator_set_after(block.header.height - 1, &genesis_set)?;
+            require_every_member(&certifying, &block.header)?;
         }
         if let Some(dir) = storage {
             ledger.persist_history(dir, &genesis_set)?;
@@ -611,8 +656,9 @@ impl ChainSyncHub {
     }
 
     /// Tries to assemble a certificate from collected votes and commit.
-    /// Certificate signatures are sorted by validator for determinism so all
-    /// honest hubs assemble the identical block.
+    /// Certificate signatures are sorted by validator for determinism, and
+    /// the hub waits for every member's signature (ADR-022), so all honest
+    /// hubs assemble the identical block whatever order votes arrive in.
     fn attempt_commit(&mut self, height: u64, proposal_hash: [u8; 32]) -> Option<IngestOutcome> {
         // Incomplete replicas collect votes but never assemble: their
         // nonce/state view cannot rule out replays until backfilled.
@@ -622,7 +668,6 @@ impl ChainSyncHub {
         let key = (height, proposal_hash);
         let proposal = self.proposals.get(&key)?.clone();
         let collected = self.collector.votes_for(height, &proposal_hash)?;
-        let quorum = self.ledger.validator_set().quorum_threshold();
         let mut block = proposal;
         let mut seen: HashSet<[u8; 32]> = block
             .header
@@ -664,7 +709,9 @@ impl ChainSyncHub {
             seen.insert(sig.validator);
             block.header.signatures.push(sig);
         }
-        if block.header.signatures.len() < quorum {
+        // ADR-022: the first quorum a hub hears depends on gossip order, and
+        // the hash covers the certificate, so wait for every member.
+        if require_every_member(self.ledger.validator_set(), &block.header).is_err() {
             return None;
         }
         block.header.signatures.sort_by_key(|sig| sig.validator);
@@ -721,6 +768,12 @@ impl ChainSyncHub {
             .verify_header_signatures(&block.header)
         {
             return IngestOutcome::Rejected(format!("quorum verification failed: {e}"));
+        }
+        if let Err(e) = require_every_member(self.ledger.validator_set(), &block.header) {
+            return IngestOutcome::Rejected(format!(
+                "certified block at height {height} is not signed by every member ({e}); \
+                 a v4 hub commits only a certificate from every member (ADR-022)"
+            ));
         }
         match self.ledger.commit_block(block) {
             Ok(()) => {
@@ -1972,9 +2025,19 @@ mod tests {
             }
             chain.commit_block(block).unwrap();
         }
-        let mut hub =
-            ChainSyncHub::adopt_tip(CHAIN_ID, set.clone(), chain.latest_block().clone(), None)
-                .unwrap();
+        // ADR-022: `adopt_tip` now refuses a tip without every member's
+        // signature. Open the replica as a node that adopted this tip before
+        // that rule would hold it: history up to its own tip keeps the old
+        // rule, and CC-05 must still hold for it.
+        let tip_ledger = SovereignLedger::from_certified_tip(
+            CHAIN_ID,
+            set.clone(),
+            chain.latest_block().clone(),
+            None,
+        )
+        .unwrap();
+        let mut hub = ChainSyncHub::new(tip_ledger);
+        hub.mark_syncing();
 
         let narrowed =
             ValidatorSet::new(signers[..3].iter().map(|s| s.public_key()).collect()).unwrap();
@@ -2032,5 +2095,177 @@ mod tests {
         assert_eq!(complete.height(), 3);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ADR-022: a block at the next height, endorsed at the proposal time by
+    /// the proposer (`signers[0]`) and by the members at `others`.
+    fn endorsed_block(
+        ledger: &SovereignLedger,
+        signers: &[ConsensusSigner],
+        client: &ConsensusSigner,
+        others: &[usize],
+    ) -> CipherChainBlock {
+        let mut block = ledger
+            .propose_block(
+                &signers[0],
+                vec![client_tx(client, 0x5a, 0x5b, 1)],
+                2_000,
+                None,
+            )
+            .unwrap();
+        for i in others {
+            let endorsement = signers[*i].sign_header(&block.header);
+            block.header.signatures.push(endorsement);
+        }
+        block.header.signatures.sort_by_key(|sig| sig.validator);
+        block
+    }
+
+    /// ADR-022. Four members, quorum three. The v4 block hash covers the
+    /// certificate, so hubs that hear the same votes in different orders
+    /// must not each commit the first quorum they collect: they would store
+    /// different blocks at one height. They commit once every member has
+    /// signed, and then all commit the same block.
+    #[test]
+    fn hubs_that_hear_votes_in_different_orders_commit_one_block() {
+        let (signers, _set, mut hubs) = setup(4);
+        let client = ConsensusSigner::generate();
+        let proposal_block = hubs[0]
+            .ledger()
+            .propose_block(
+                &signers[0],
+                vec![client_tx(&client, 0x61, 0x62, 1)],
+                2_000,
+                None,
+            )
+            .unwrap();
+        let proposal_raw = raw(&ChainSyncEnvelope::seal(
+            &signers[0],
+            ChainSyncMsg::Proposal(ProposalMsg {
+                block: proposal_block.clone(),
+            }),
+        ));
+        // Different observed times, so a subset's median differs as well.
+        let votes: Vec<Vec<u8>> = [(1usize, 2_002u64), (2, 2_004), (3, 2_006)]
+            .iter()
+            .map(|(i, at)| raw(&vote_for_at(&signers[*i], &proposal_block.header, *at)))
+            .collect();
+        let orders = [[0usize, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1]];
+        for (hub, order) in hubs.iter_mut().zip(orders) {
+            assert!(matches!(
+                hub.ingest(&proposal_raw),
+                IngestOutcome::ProposalAccepted { .. }
+            ));
+            for (n, i) in order.iter().enumerate() {
+                let outcome = hub.ingest(&votes[*i]);
+                if n + 1 < order.len() {
+                    assert!(
+                        matches!(outcome, IngestOutcome::VoteCollected { .. }),
+                        "order {order:?}: vote {n} gave {outcome:?}"
+                    );
+                    assert_eq!(hub.ledger().height(), 0, "order {order:?}");
+                } else {
+                    assert!(
+                        matches!(outcome, IngestOutcome::Committed { height: 1, .. }),
+                        "order {order:?}: last vote gave {outcome:?}"
+                    );
+                }
+            }
+        }
+        let first = hubs[0].ledger().latest_block().header.clone();
+        assert_eq!(first.signatures.len(), 4);
+        // Upper median of 2_000 (proposer), 2_002, 2_004 and 2_006.
+        assert_eq!(first.timestamp_ms, 2_004);
+        for hub in &hubs[1..] {
+            assert_eq!(
+                hub.ledger().latest_block().header.block_hash(),
+                first.block_hash()
+            );
+        }
+    }
+
+    /// ADR-022: a quorum certificate that leaves a member out is valid
+    /// evidence, but anyone holding the gossiped votes can assemble another
+    /// one with a different hash, so a hub does not commit it.
+    #[test]
+    fn a_hub_does_not_commit_a_certificate_missing_a_member() {
+        let (signers, set, mut hubs) = setup(4);
+        let client = ConsensusSigner::generate();
+        let partial = endorsed_block(hubs[0].ledger(), &signers, &client, &[1, 2]);
+        set.verify_header_signatures(&partial.header).unwrap();
+        let partial_raw = raw(&ChainSyncEnvelope::seal(
+            &signers[1],
+            ChainSyncMsg::CertifiedBlock(partial),
+        ));
+        match hubs[1].ingest(&partial_raw) {
+            IngestOutcome::Rejected(reason) => {
+                assert!(reason.contains("every member"), "{reason}")
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert_eq!(hubs[1].ledger().height(), 0);
+
+        let full = endorsed_block(hubs[0].ledger(), &signers, &client, &[1, 2, 3]);
+        let full_raw = raw(&ChainSyncEnvelope::seal(
+            &signers[1],
+            ChainSyncMsg::CertifiedBlock(full),
+        ));
+        assert!(matches!(
+            hubs[1].ingest(&full_raw),
+            IngestOutcome::Committed { height: 1, .. }
+        ));
+    }
+
+    /// ADR-022: a fresh node adopts a tip above genesis only when every
+    /// member signed it, or it could adopt a variant no other hub holds.
+    #[test]
+    fn adopting_a_tip_above_genesis_needs_every_member() {
+        let (signers, set, hubs) = setup(4);
+        let client = ConsensusSigner::generate();
+        let partial = endorsed_block(hubs[0].ledger(), &signers, &client, &[1, 2]);
+        let err = ChainSyncHub::adopt_tip(CHAIN_ID, set.clone(), partial, None).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ChainError::InsufficientQuorum {
+                    required: 4,
+                    actual: 3
+                }
+            ),
+            "{err:?}"
+        );
+        let full = endorsed_block(hubs[0].ledger(), &signers, &client, &[1, 2, 3]);
+        let hub = ChainSyncHub::adopt_tip(CHAIN_ID, set, full, None).unwrap();
+        assert_eq!(hub.ledger().height(), 1);
+    }
+
+    /// ADR-022: history a peer serves beyond this replica's tip is new to
+    /// it, so it needs every member's signature too. History up to the tip
+    /// is pinned by the hash link and keeps the old rule.
+    #[test]
+    fn backfill_refuses_new_blocks_missing_a_member() {
+        let (signers, set, mut hubs) = setup(4);
+        let client = ConsensusSigner::generate();
+        let ledger = hubs[0].ledger().clone();
+        let genesis = ledger.block_at_height(0).unwrap().clone();
+        let partial = endorsed_block(&ledger, &signers, &client, &[1, 2]);
+        let err = hubs[0]
+            .backfill(vec![genesis.clone(), partial], set.clone())
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ChainError::InsufficientQuorum {
+                    required: 4,
+                    actual: 3
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(hubs[0].ledger().height(), 0);
+
+        let full = endorsed_block(&ledger, &signers, &client, &[1, 2, 3]);
+        hubs[0].backfill(vec![genesis, full], set).unwrap();
+        assert_eq!(hubs[0].ledger().height(), 1);
     }
 }
