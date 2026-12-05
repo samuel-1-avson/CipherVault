@@ -69,7 +69,7 @@ and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
   - for block v4+, the block time as the median of validator-signed samples.
 
   It exits non-zero on any failure.
-- **What an anchor proves:** a solo anchor (this device is the only validator) is tamper-evident against anyone without this device's key, not independent third-party evidence. Multi-validator fleet anchoring does not commit yet, because operators do not cast votes.
+- **What an anchor proves:** a solo anchor (this device is the only validator) is tamper-evident against anyone without this device's key, not independent third-party evidence. Multi-validator fleet anchoring does not commit yet. v4 operators do not vote. v5 operators pinned in a set do vote (ADR-018, proposed), but no v5 fleet producer exists.
 - **Block time:** only v1 and v4+ block times are signed. v2/v3 times are reported as unsigned.
 - **Operators:** catch-up history and peer-supplied genesis sets are untrusted: a replica accepts history only if it contains its own tip and derives the same validator set there. Ledger writes are atomic (temp file, fsync, rename).
 

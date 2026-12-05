@@ -1025,15 +1025,35 @@ fn accept_chain_message(
     }
 }
 
-/// Classifies one inbound v5 chain-sync payload and feeds the v5 hub.
-/// Returns the gossipsub verdict plus a fetch target: the claimed height
-/// when the v5 replica is behind (`NeedCatchup`) or does not exist yet
-/// (bootstrap).
+/// Verdict on one inbound v5 chain-sync payload.
+struct ChainVerdictV5 {
+    acceptance: libp2p::gossipsub::MessageAcceptance,
+    /// Fetch target: the claimed height when the v5 replica is behind
+    /// (`NeedCatchup`) or does not exist yet (bootstrap).
+    catchup: Option<u64>,
+    /// This operator's sealed votes to publish on the v5 topic (CHAIN-06):
+    /// for the proposal just accepted, and for any kept proposal that the
+    /// message let it replay.
+    votes: Vec<ciphervault_chain::ChainSyncEnvelopeV5>,
+}
+
+impl ChainVerdictV5 {
+    fn new(acceptance: libp2p::gossipsub::MessageAcceptance) -> Self {
+        Self {
+            acceptance,
+            catchup: None,
+            votes: Vec::new(),
+        }
+    }
+}
+
+/// Classifies one inbound v5 chain-sync payload and feeds the v5 hub. An
+/// accepted proposal gets this operator's vote when it is a validator.
 fn accept_chain_message_v5(
     state: &OperatorState,
     loop_state: &mut LoopState,
     data: &[u8],
-) -> (libp2p::gossipsub::MessageAcceptance, Option<u64>) {
+) -> ChainVerdictV5 {
     use crate::state::ChainAdmissionV5;
     use ciphervault_chain::sync::IngestOutcome;
     use libp2p::gossipsub::MessageAcceptance;
@@ -1042,44 +1062,83 @@ fn accept_chain_message_v5(
         Ok(envelope) => envelope,
         Err(_) => {
             stats.rejected += 1;
-            return (MessageAcceptance::Reject, None);
+            return ChainVerdictV5::new(MessageAcceptance::Reject);
         }
     };
     let (sender, msg) = match state.admit_chain_envelope_v5(&envelope) {
         ChainAdmissionV5::Admitted { sender, msg } => (sender, msg),
         ChainAdmissionV5::Reject(_) => {
             stats.rejected += 1;
-            return (MessageAcceptance::Reject, None);
+            return ChainVerdictV5::new(MessageAcceptance::Reject);
         }
         ChainAdmissionV5::Ignore => {
             stats.ignored += 1;
-            return (MessageAcceptance::Ignore, None);
+            return ChainVerdictV5::new(MessageAcceptance::Ignore);
         }
     };
     // No replica yet: relay well-formed v5 traffic without consensus effect,
     // and report the claimed height so the node bootstraps (CHAIN-05). The
-    // envelope already passed admission under the pinned set.
+    // envelope already passed admission under the pinned set. Ingest keeps
+    // a proposal for replay after the bootstrap (ADR-018) and refuses the
+    // rest.
     if state.chain_hub_height_v5().is_none() {
         stats.accepted += 1;
-        return (MessageAcceptance::Accept, Some(msg.height()));
+        let height = msg.height();
+        let _ = state.ingest_chain_msg_v5(sender, msg);
+        return ChainVerdictV5 {
+            catchup: Some(height),
+            ..ChainVerdictV5::new(MessageAcceptance::Accept)
+        };
     }
-    match state.ingest_chain_msg_v5(sender, msg) {
-        IngestOutcome::Committed { .. }
-        | IngestOutcome::ProposalAccepted { .. }
+    // An accepted proposal, or a repeated copy of one still pending that
+    // this operator has not endorsed, gets its vote (ADR-018). So does a
+    // kept proposal that this message lets the replica reach.
+    let (outcome, votes) = state.ingest_and_vote_chain_msg_v5(sender, msg);
+    match outcome {
+        IngestOutcome::ProposalAccepted { .. }
+        | IngestOutcome::Committed { .. }
         | IngestOutcome::VoteCollected { .. }
         | IngestOutcome::Duplicate
         | IngestOutcome::EquivocationDetected(_)
         | IngestOutcome::Stale => {
             stats.accepted += 1;
-            (MessageAcceptance::Accept, None)
+            ChainVerdictV5 {
+                votes,
+                ..ChainVerdictV5::new(MessageAcceptance::Accept)
+            }
         }
         IngestOutcome::NeedCatchup { height, .. } => {
             stats.accepted += 1;
-            (MessageAcceptance::Accept, Some(height))
+            ChainVerdictV5 {
+                catchup: Some(height),
+                votes,
+                ..ChainVerdictV5::new(MessageAcceptance::Accept)
+            }
         }
         IngestOutcome::ForkRejected { .. } | IngestOutcome::Rejected(_) => {
             stats.rejected += 1;
-            (MessageAcceptance::Reject, None)
+            ChainVerdictV5 {
+                votes,
+                ..ChainVerdictV5::new(MessageAcceptance::Reject)
+            }
+        }
+    }
+}
+
+/// Publishes this operator's sealed v5 votes on the v5 topic. A failed
+/// publish loses that endorsement (the lock stays); the height can still
+/// certify with the other validators.
+fn publish_chain_votes_v5(
+    swarm: &mut Swarm<Behaviour>,
+    votes: Vec<ciphervault_chain::ChainSyncEnvelopeV5>,
+) {
+    let topic = libp2p::gossipsub::IdentTopic::new(ciphervault_chain::CHAIN_SYNC_V5_TOPIC);
+    for vote in votes {
+        let Ok(raw) = serde_json::to_vec(&vote) else {
+            continue;
+        };
+        if let Err(e) = swarm.behaviour_mut().gossipsub.publish(topic.clone(), raw) {
+            eprintln!("swarm: v5 vote publish failed: {e}");
         }
     }
 }
@@ -1182,6 +1241,9 @@ fn handle_chain_catchup_v5_response(
         }
         _ => return,
     };
+    // A proposal that arrived ahead of the replica may now extend its tip
+    // (ADR-018): replay it and publish the vote.
+    publish_chain_votes_v5(swarm, state.replay_deferred_chain_v5());
     if window == behaviour::CHAIN_BLOCKS_V5_WINDOW && height < fetch.target {
         fetch.origin = false;
         fetch.from_height = height + 1;
@@ -1935,13 +1997,14 @@ async fn handle_swarm_event(
                     libp2p::gossipsub::IdentTopic::new(ciphervault_chain::CHAIN_SYNC_V5_TOPIC)
                         .hash();
                 let mut catchup_v5_target = None;
+                let mut votes_v5 = Vec::new();
                 let (acceptance, backfill_target) = if message.topic == chain_hash {
                     accept_chain_message(state, loop_state, &message.data)
                 } else if message.topic == chain_v5_hash {
-                    let (acceptance, target) =
-                        accept_chain_message_v5(state, loop_state, &message.data);
-                    catchup_v5_target = target;
-                    (acceptance, None)
+                    let verdict = accept_chain_message_v5(state, loop_state, &message.data);
+                    catchup_v5_target = verdict.catchup;
+                    votes_v5 = verdict.votes;
+                    (verdict.acceptance, None)
                 } else {
                     (
                         accept_control_message(state, loop_state, &message.data),
@@ -1959,6 +2022,8 @@ async fn handle_swarm_event(
                     .behaviour_mut()
                     .gossipsub
                     .report_message_validation_result(&message_id, &propagation_source, acceptance);
+                // Our votes leave after the proposal they endorse is relayed.
+                publish_chain_votes_v5(swarm, votes_v5);
             }
         }
         SwarmEvent::Behaviour(behaviour::BehaviourEvent::Mdns(mdns_event)) => {
