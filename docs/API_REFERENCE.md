@@ -160,7 +160,8 @@ local CipherChain ledger (`verify-anchor`).
   "fork_rejected" | "equivocation_detected", detail: {...},
   gossip_published: bool }`. Admission failures are 400, consensus
   rejections 422.
-- Catch-up reads are P2P-only (`GetChainBlocks` below), not HTTP.
+- Catch-up reads are P2P-only (`GetChainBlocks` and `GetChainBlocksV5`
+  below), not HTTP.
 
 ## P2P RPC (`/ciphervault/operator/1.0.0`, CBOR)
 
@@ -179,6 +180,7 @@ identical to HTTP by construction. Responses mirror HTTP including
 | AppendRecovery / GetRecovery | recovery routes |
 | AnnouncePeer / GetPeers / GetPendingApprovals | peer + approval routes |
 | GetChainBlocks (P2P-only) | none — chain catch-up, 256-block windows + genesis set |
+| GetChainBlocksV5 (P2P-only) | none — v5 catch-up of a replica that is behind, 32-block windows; the fetcher verifies each block under the set derived from its own history |
 | RepairPush (P2P-only) | none — mesh repair, operator-signed, budget-paced |
 
 `RepairPush` is NOT session-authed: the receiver checks known-sender +

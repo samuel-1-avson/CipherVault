@@ -13,11 +13,12 @@ use std::time::Duration;
 
 use ciphervault_chain::sync::{ChainSyncEnvelope, ChainSyncMsg, ProposalMsg, VoteMsg};
 use ciphervault_chain::{
-    BlockHeader, ChainSyncEnvelopeV5, ChainSyncMsgV5, CipherChainBlock, CommitmentTx,
-    ConsensusSigner, HybridConsensusSigner, SovereignLedger, SovereignLedgerV5, ValidatorSet,
-    ValidatorSetV5, SOVEREIGN_CHAIN_ID_STR,
+    BlockHeader, ChainSyncEnvelopeV5, ChainSyncMsgV5, CipherChainBlock, CipherChainBlockV5,
+    CommitmentTx, ConsensusSigner, HybridConsensusSigner, SovereignLedger, SovereignLedgerV5,
+    ValidatorSet, ValidatorSetV5, SOVEREIGN_CHAIN_ID_STR,
 };
 use ciphervault_crypto::generate_signing_key;
+use ciphervault_operator::state::ChainAdmissionV5;
 use ciphervault_operator::swarm::behaviour::GOSSIP_MAX_TRANSMIT_SIZE;
 use ciphervault_operator::swarm::repair::RepairConfig;
 use ciphervault_operator::swarm::{boot_swarm, ChainStats, SwarmHandle, SwarmNodeConfig};
@@ -532,4 +533,230 @@ async fn v5_certificate_propagates_and_commits() {
 
     publish_chain_v5_until_ok(&node_a, raw).await;
     wait_v5_height(&state_b, 1).await;
+}
+
+/// Adds endorsements from `signers` at the header time, so the certificate's
+/// median time equals the header time.
+fn certify_v5(
+    mut block: CipherChainBlockV5,
+    signers: &[&HybridConsensusSigner],
+) -> CipherChainBlockV5 {
+    for signer in signers {
+        let id = signer.validator_id();
+        if block
+            .header
+            .hybrid_signatures
+            .iter()
+            .any(|sig| sig.validator == id)
+        {
+            continue;
+        }
+        let sig = signer.sign_header(&block.header).unwrap();
+        block.header.hybrid_signatures.push(sig);
+    }
+    block
+        .header
+        .hybrid_signatures
+        .sort_by_key(|sig| sig.validator);
+    block
+}
+
+/// Persists a v5 chain in `dir`: genesis under `signers[0..4]`, then blocks
+/// 1..=`tip`. Block 2 rotates `signers[3]` out for `signers[4]`, and every
+/// later block carries `signers[4]`'s endorsement, so it verifies only
+/// under the rotated set. Returns every block and the rotated set.
+fn persist_v5_history_with_rotation(
+    dir: &std::path::Path,
+    signers: &[HybridConsensusSigner],
+    genesis_set: &ValidatorSetV5,
+    tip: u64,
+) -> (Vec<CipherChainBlockV5>, ValidatorSetV5) {
+    assert!(tip >= 2, "the history must include the rotation block");
+    std::fs::create_dir_all(dir).unwrap();
+    let founders: Vec<&HybridConsensusSigner> = signers[..4].iter().collect();
+    let mut ledger = SovereignLedgerV5::create_genesis(
+        SOVEREIGN_CHAIN_ID_STR,
+        genesis_set.clone(),
+        &founders,
+        1_000,
+        Some(dir.to_path_buf()),
+    )
+    .unwrap();
+    let rotated_keys: Vec<_> = [&signers[0], &signers[1], &signers[2], &signers[4]]
+        .iter()
+        .map(|signer| signer.validator_key())
+        .collect();
+    let rotated_set = ValidatorSetV5::new(rotated_keys.clone()).unwrap();
+    for height in 1..=tip {
+        let rotation = (height == 2).then(|| rotated_keys.clone());
+        let block = ledger
+            .propose_block(&signers[0], vec![], 1_000 + height * 1_000, rotation)
+            .unwrap();
+        let quorum = if height <= 2 {
+            [&signers[0], &signers[1], &signers[2]]
+        } else {
+            [&signers[0], &signers[1], &signers[4]]
+        };
+        ledger.commit_block(certify_v5(block, &quorum)).unwrap();
+    }
+    assert_eq!(ledger.height(), tip);
+    assert_eq!(ledger.validator_set().set_hash(), rotated_set.set_hash());
+    (ledger.blocks().to_vec(), rotated_set)
+}
+
+/// Copies a persisted v5 chain directory up to and including `max_height`:
+/// the state a node leaves on disk when it goes offline at that height.
+fn copy_v5_prefix(from: &std::path::Path, to: &std::path::Path, max_height: u64) {
+    std::fs::create_dir_all(to.join("blocks")).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+    for height in 0..=max_height {
+        let name = format!("{height:012}.json");
+        std::fs::copy(
+            from.join("blocks").join(&name),
+            to.join("blocks").join(&name),
+        )
+        .unwrap();
+    }
+}
+
+/// CHAIN-05: a v5 operator that restarts behind the fleet fetches the
+/// missing range from a peer, verifies it under the set derived from its
+/// own history (following an in-range rotation), persists it, and moves
+/// admission to the rotated set.
+#[tokio::test]
+async fn v5_restarted_node_catches_up_across_a_rotation() {
+    let signers: Vec<HybridConsensusSigner> = (1..=5u8)
+        .map(|i| HybridConsensusSigner::from_seeds([i; 32], [0x80 + i; 32]))
+        .collect();
+    let genesis_set = ValidatorSetV5::new(
+        signers[..4]
+            .iter()
+            .map(HybridConsensusSigner::validator_key)
+            .collect(),
+    )
+    .unwrap();
+
+    // Node A holds the fleet history: genesis and blocks 1..=4.
+    let (node_a, state_a) = boot_node("chain-op-v5-current").await;
+    let a_chain = node_a.dir.join("chain");
+    let (history, rotated_set) =
+        persist_v5_history_with_rotation(&a_chain, &signers, &genesis_set, 4);
+    node_a
+        .handle
+        .set_chain_validators_v5(genesis_set.clone())
+        .await
+        .unwrap();
+    state_a.set_chain_validators_v5(genesis_set.clone());
+    assert_eq!(state_a.chain_hub_height_v5(), Some(4));
+
+    // Node B went offline at height 1 and restarts from its own disk. It
+    // missed blocks 2..=4, including the rotation.
+    let (node_b, state_b) = boot_node("chain-op-v5-lagging").await;
+    let b_chain = node_b.dir.join("chain");
+    copy_v5_prefix(&a_chain, &b_chain, 1);
+    node_b
+        .handle
+        .set_chain_validators_v5(genesis_set.clone())
+        .await
+        .unwrap();
+    state_b.set_chain_validators_v5(genesis_set.clone());
+    assert_eq!(state_b.chain_hub_height_v5(), Some(1));
+
+    dial_and_wait(&node_a, &node_b).await;
+
+    // The fleet gossips its certified tip. B cannot verify height 4 from
+    // height 1; it must fetch blocks 2..=4 and verify each one.
+    let tip = history.last().unwrap().clone();
+    let tip_raw = serde_json::to_vec(
+        &ChainSyncEnvelopeV5::seal(&signers[0], ChainSyncMsgV5::CertifiedBlock(tip.clone()))
+            .unwrap(),
+    )
+    .unwrap();
+    publish_chain_v5_until_ok(&node_a, tip_raw).await;
+
+    wait_v5_height(&state_b, 4).await;
+    assert!(state_b.chain_hub_complete_v5());
+
+    // Admission follows the chain: the joined validator is admitted and the
+    // rotated-out one is not.
+    let probe = ChainSyncMsgV5::CertifiedBlock(tip.clone());
+    let joined = ChainSyncEnvelopeV5::seal(&signers[4], probe.clone()).unwrap();
+    let removed = ChainSyncEnvelopeV5::seal(&signers[3], probe).unwrap();
+    assert!(matches!(
+        state_b.admit_chain_envelope_v5(&joined),
+        ChainAdmissionV5::Admitted { .. }
+    ));
+    assert!(matches!(
+        state_b.admit_chain_envelope_v5(&removed),
+        ChainAdmissionV5::Reject(_)
+    ));
+
+    // A second restart replays the caught-up range from disk.
+    let reloaded = SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, b_chain).unwrap();
+    assert_eq!(reloaded.height(), 4);
+    assert_eq!(
+        reloaded.latest_block().header.block_hash(),
+        tip.header.block_hash()
+    );
+    assert_eq!(reloaded.validator_set().set_hash(), rotated_set.set_hash());
+}
+
+/// CHAIN-05: a gap wider than one `GetChainBlocksV5` window (32 blocks) is
+/// fetched as consecutive windows from one trigger.
+#[tokio::test]
+async fn v5_catch_up_spans_multiple_windows() {
+    const TIP: u64 = 40;
+    let signers: Vec<HybridConsensusSigner> = (1..=5u8)
+        .map(|i| HybridConsensusSigner::from_seeds([i; 32], [0x80 + i; 32]))
+        .collect();
+    let genesis_set = ValidatorSetV5::new(
+        signers[..4]
+            .iter()
+            .map(HybridConsensusSigner::validator_key)
+            .collect(),
+    )
+    .unwrap();
+
+    let (node_a, state_a) = boot_node("chain-op-v5-long").await;
+    let a_chain = node_a.dir.join("chain");
+    let (history, _rotated_set) =
+        persist_v5_history_with_rotation(&a_chain, &signers, &genesis_set, TIP);
+    node_a
+        .handle
+        .set_chain_validators_v5(genesis_set.clone())
+        .await
+        .unwrap();
+    state_a.set_chain_validators_v5(genesis_set.clone());
+    assert_eq!(state_a.chain_hub_height_v5(), Some(TIP));
+
+    // Node B holds genesis only.
+    let (node_b, state_b) = boot_node("chain-op-v5-genesis-only").await;
+    copy_v5_prefix(&a_chain, &node_b.dir.join("chain"), 0);
+    node_b
+        .handle
+        .set_chain_validators_v5(genesis_set.clone())
+        .await
+        .unwrap();
+    state_b.set_chain_validators_v5(genesis_set.clone());
+    assert_eq!(state_b.chain_hub_height_v5(), Some(0));
+
+    dial_and_wait(&node_a, &node_b).await;
+
+    let tip = history.last().unwrap().clone();
+    let tip_raw = serde_json::to_vec(
+        &ChainSyncEnvelopeV5::seal(&signers[0], ChainSyncMsgV5::CertifiedBlock(tip.clone()))
+            .unwrap(),
+    )
+    .unwrap();
+    publish_chain_v5_until_ok(&node_a, tip_raw).await;
+
+    wait_v5_height(&state_b, TIP).await;
+    assert_eq!(
+        state_b.chain_block_range_v5(TIP, 1)[0].header.block_hash(),
+        tip.header.block_hash()
+    );
 }
