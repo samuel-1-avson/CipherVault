@@ -1,5 +1,8 @@
 # CV-PQ-1 release notes (draft)
 
+These contents ship in CipherVault 1.0.39; see `dist/RELEASE_NOTES.md` for the
+release entry and the compatibility warning.
+
 CipherVault now has two chain suites:
 
 - **v4**: Ed25519 validator keys and signatures, unchanged wire format and

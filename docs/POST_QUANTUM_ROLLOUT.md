@@ -21,6 +21,29 @@ Status: working runbook for CV-PQ-1 and CipherChain v5. Commands marked
 Old nodes reject v5 blocks as an unknown version. v5 nodes must keep accepting
 v1-v4 blocks until the explicit activation boundary.
 
+### Client and operator versions (1.0.39 rollout)
+
+| Combination | Result |
+|---|---|
+| client ≤1.0.38 × operator 1.0.39 | **Pushes fail**: the operator's lease receipt is `cvpq1:<hex>` and the old client cannot decode it. Found by code reading, not run end to end. |
+| client 1.0.39 (PQ vault) × operator ≤1.0.38 | Expected rejection (inferred, not tested). |
+| client 1.0.39 × operator 1.0.39 | Works: the client verifies legacy Ed25519 and hybrid receipts. |
+
+Rollout order:
+
+1. Before upgrading any operator, check every recovery-log locator for a
+   `<locator>.pre-compact` or `<locator>.pre-expire` file whose live log is
+   missing. 1.0.39 restores one leftover automatically; it fails closed if
+   both exist.
+2. Upgrade every operator on `legacy` receipts (the 1.0.39 default). This
+   also deploys PR #113.
+3. Upgrade clients.
+4. Flip the operators to `hybrid` (`CIPHERVAULT_RECEIPT_SUITE=hybrid`) and
+   restart them one at a time, checking a push after each. Keep `legacy` as
+   the rollback.
+5. Run `ciphervault migrate pq` last. PR #113 must be on every operator
+   before any client migrates.
+
 ## Operator runtime
 
 - A v5 operator detects `chain/genesis_validators_v5.json` on boot, opens the
