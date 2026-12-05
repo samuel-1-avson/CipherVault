@@ -288,8 +288,8 @@ impl ValidatorSetV5 {
     }
 
     /// Verifies a fully assembled v5 header: set commitment, proposer,
-    /// quorum, duplicate IDs, both signature halves, the median time and a
-    /// mandatory proposer endorsement.
+    /// quorum, duplicate IDs, both signature halves, every signature at the
+    /// block time (ADR-021) and a mandatory proposer endorsement.
     pub fn verify_header_signatures(&self, header: &BlockHeaderV5) -> Result<(), ChainError> {
         self.verify_signature_set(header, &header.hybrid_signatures)?;
         self.verify_proposer_signature(header)
@@ -345,7 +345,6 @@ impl ValidatorSetV5 {
         }
 
         let mut seen = HashSet::new();
-        let mut observed = Vec::with_capacity(signatures.len());
         for sig in signatures {
             if !self.contains_id(&sig.validator) {
                 return Err(ChainError::UnauthorizedValidator(hex::encode(
@@ -357,6 +356,7 @@ impl ValidatorSetV5 {
                     sig.validator,
                 )));
             }
+            check_signed_at_block_time(header, sig)?;
             let key = self
                 .key_for_id(&sig.validator)
                 .ok_or_else(|| ChainError::UnauthorizedValidator(hex::encode(sig.validator)))?;
@@ -372,20 +372,12 @@ impl ValidatorSetV5 {
                         hex::encode(sig.validator)
                     ))
                 })?;
-            observed.push(sig.observed_ms.ok_or_else(|| {
-                ChainError::InvalidSignature(format!(
-                    "version 5 signature from {} carries no observed time",
-                    hex::encode(sig.validator)
-                ))
-            })?);
         }
-        verify_signed_median(header.timestamp_ms, &mut observed)?;
         Ok(())
     }
 
     /// Verifies a pre-quorum v5 proposal: the proposer must be in the set and
-    /// have endorsed the header at its own observed time. The proposer's
-    /// sample need not equal the finalized median.
+    /// have endorsed the header at the header's own time (ADR-021).
     pub fn verify_proposer_signature(&self, header: &BlockHeaderV5) -> Result<(), ChainError> {
         self.verify_proposer_signature_in(header, &header.hybrid_signatures)
     }
@@ -407,12 +399,14 @@ impl ValidatorSetV5 {
         let verifying_key = HybridVerificationKey::from_bytes(&key.key)
             .map_err(|e| ChainError::InvalidSignature(format!("invalid CVSP proposer key: {e}")))?;
         let mut saw = false;
+        let mut off_time = None;
         for sig in signatures {
             if sig.validator != header.proposer {
                 continue;
             }
             saw = true;
-            if sig.observed_ms.is_none() {
+            if let Err(e) = check_signed_at_block_time(header, sig) {
+                off_time = Some(e);
                 continue;
             }
             let Ok(payload) = header.payload_for_signature(sig) else {
@@ -425,6 +419,9 @@ impl ValidatorSetV5 {
                 return Ok(());
             }
         }
+        if let Some(e) = off_time {
+            return Err(e);
+        }
         if saw {
             return Err(ChainError::InvalidSignature(format!(
                 "proposer {} endorsement failed verification",
@@ -435,6 +432,26 @@ impl ValidatorSetV5 {
             "proposal carries no endorsement from proposer {}",
             hex::encode(header.proposer)
         )))
+    }
+}
+
+/// ADR-021: a v5 signature counts only at the block's own time, so any
+/// quorum of valid signatures certifies the same header and block hash.
+fn check_signed_at_block_time(
+    header: &BlockHeaderV5,
+    sig: &HybridBlockSignature,
+) -> Result<(), ChainError> {
+    match sig.observed_ms {
+        None => Err(ChainError::InvalidSignature(format!(
+            "version 5 signature from {} carries no observed time",
+            hex::encode(sig.validator)
+        ))),
+        Some(signed) if signed != header.timestamp_ms => Err(ChainError::SignatureNotAtBlockTime {
+            validator: hex::encode(sig.validator),
+            signed,
+            block: header.timestamp_ms,
+        }),
+        Some(_) => Ok(()),
     }
 }
 

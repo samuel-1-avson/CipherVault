@@ -43,6 +43,7 @@ mod methods_peers;
 mod methods_recovery;
 mod methods_sessions;
 mod methods_witness;
+mod vote_time_v5;
 
 #[cfg(test)]
 mod tests;

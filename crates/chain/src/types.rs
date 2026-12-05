@@ -21,10 +21,11 @@ pub const BLOCK_V5_SIGNING_DOMAIN: &[u8] = b"CIPHERVAULT_BLOCK_V5:";
 pub const BLOCK_V5_SIGNING_CONTEXT: &[u8] = b"ciphervault-chain-block-v5";
 
 /// First block version whose validator signatures each cover the signer's
-/// observed time (`BlockSignature::observed_ms`). From this version on the
-/// committed `timestamp_ms` must equal the median of those signed samples,
-/// so any verifier can recompute it. Versions 2 and 3 committed a median
-/// that no signature covered (review CC-02).
+/// observed time (`BlockSignature::observed_ms`). For v4 the committed
+/// `timestamp_ms` must equal the median of those signed samples, so any
+/// verifier can recompute it. Versions 2 and 3 committed a median that no
+/// signature covered (review CC-02). Version 5 instead requires every
+/// signature to be at the block time itself (ADR-021).
 pub const SIGNED_TIME_VERSION: u16 = 4;
 
 /// Canonical Sovereign Chain numeric identifier.
@@ -45,8 +46,10 @@ pub const TX_SIGNING_DOMAIN_V5: &[u8] = b"CIPHERVAULT_TX_V5:";
 
 /// Maximum skew between a proposal's suggested timestamp and a voter's
 /// local clock for the voter to endorse it. Bounds how far a Byzantine
-/// proposer can drag the pre-quorum suggestion; the committed median
-/// itself is robust to f < quorum/3 liars on its own.
+/// proposer can drag the pre-quorum suggestion. For v2-v4 the committed
+/// median is robust to f < quorum/3 liars on its own; for v5 the proposer's
+/// time is committed as is, so this voter bound is the whole time check
+/// (ADR-021 §3-4).
 pub const MAX_PROPOSAL_CLOCK_SKEW_MS: u64 = 60_000;
 
 /// Median of observed validator times (upper median, sorts in place).
@@ -64,7 +67,8 @@ pub fn median_timestamp_ms(times: &mut [u64]) -> u64 {
 /// Whether a voter should endorse a proposal's suggested timestamp given
 /// its local clock: strict skew bound, no grace. Voters enforce this
 /// before sealing a vote; the hub does not re-check (it has no clock
-/// abstraction and the quorum median is self-protecting).
+/// abstraction; for v2-v4 the quorum median is self-protecting). v5
+/// operators apply their own late/ahead policy (ADR-021 §3-4).
 pub fn proposal_time_acceptable(proposal_ms: u64, local_ms: u64) -> bool {
     proposal_ms.abs_diff(local_ms) <= MAX_PROPOSAL_CLOCK_SKEW_MS
 }
@@ -221,7 +225,8 @@ pub struct HybridBlockSignature {
     /// CVSP signature blob (3,378 bytes for CV-PQ-1).
     #[serde(default, with = "serde_b64")]
     pub signature: Vec<u8>,
-    /// The signer's observed wall-clock time; v5 signatures must carry it.
+    /// The time the signer signed. v5 signatures must carry it, and since
+    /// ADR-021 it must equal the header's `timestamp_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_ms: Option<u64>,
 }
@@ -281,7 +286,9 @@ impl BlockCertificateV5 {
 }
 
 impl BlockHeaderV5 {
-    /// Canonical v5 vote payload, excluding the finalized timestamp.
+    /// Canonical v5 vote payload: every header field except `timestamp_ms`,
+    /// then the signed time. Under ADR-021 a counting signature's time is
+    /// the header time, so the payload covers it either way.
     pub fn vote_bytes(&self, observed_ms: u64) -> Vec<u8> {
         let mut buf = Vec::with_capacity(256 + self.chain_id.len());
         buf.extend_from_slice(BLOCK_V5_SIGNING_DOMAIN);

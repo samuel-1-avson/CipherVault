@@ -11,7 +11,8 @@ use std::time::Duration;
 use ciphervault_chain::sync::IngestOutcome;
 use ciphervault_chain::{
     ChainSyncEnvelopeV5, ChainSyncMsgV5, CipherChainBlockV5, HybridConsensusSigner, ProposalMsgV5,
-    SovereignLedgerV5, ValidatorSetV5, VoteMsgV5, SOVEREIGN_CHAIN_ID_STR,
+    SovereignLedgerV5, ValidatorSetV5, VoteMsgV5, MAX_PROPOSAL_CLOCK_SKEW_MS,
+    SOVEREIGN_CHAIN_ID_STR,
 };
 use ciphervault_crypto::generate_signing_key;
 use ciphervault_operator::OperatorState;
@@ -20,6 +21,31 @@ static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const V5_VALIDATOR_SEED_FILE: &str = "validator_v5.seed";
 const V5_VOTE_LOCK_FILE: &str = "chain_vote_lock_v5.json";
+
+/// Operators judge a proposal's time by their own clock (ADR-021), so the
+/// fixtures use real time: genesis this long ago, and proposals a few
+/// seconds in the past (a vote at the operator's own clock would differ).
+const GENESIS_AGE_MS: u64 = 10 * 60_000;
+const PROPOSAL_AGE_MS: u64 = 5_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A proposal time on the operator's clock, after `parent_ms`.
+fn fresh_ms(parent_ms: u64) -> u64 {
+    (now_ms() - PROPOSAL_AGE_MS).max(parent_ms + 1)
+}
+
+/// One genesis time for the whole test binary, so every replica a test
+/// builds is of the same chain.
+fn genesis_ms() -> u64 {
+    static GENESIS_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GENESIS_MS.get_or_init(|| now_ms() - GENESIS_AGE_MS)
+}
 
 fn fresh_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -77,17 +103,27 @@ fn persist_genesis(dir: &Path, signers: &[HybridConsensusSigner]) {
         SOVEREIGN_CHAIN_ID_STR,
         set(signers),
         &refs,
-        1_000,
+        genesis_ms(),
         Some(chain_dir),
     )
     .unwrap();
 }
 
+/// A proposal on the operator's chain; `offset_ms` tells proposals apart.
 fn propose(dir: &Path, proposer: &HybridConsensusSigner, offset_ms: u64) -> CipherChainBlockV5 {
     let ledger = SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, dir.join("chain")).unwrap();
     let parent_ms = ledger.latest_block().header.timestamp_ms;
+    propose_at(dir, proposer, fresh_ms(parent_ms) + offset_ms)
+}
+
+fn propose_at(
+    dir: &Path,
+    proposer: &HybridConsensusSigner,
+    timestamp_ms: u64,
+) -> CipherChainBlockV5 {
+    let ledger = SovereignLedgerV5::load(SOVEREIGN_CHAIN_ID_STR, dir.join("chain")).unwrap();
     ledger
-        .propose_block(proposer, vec![], parent_ms + offset_ms, None)
+        .propose_block(proposer, vec![], timestamp_ms, None)
         .unwrap()
 }
 
@@ -139,6 +175,8 @@ fn operator_votes_once_per_height_and_keeps_the_lock_across_restarts() {
     assert_eq!(vote.header.block_hash(), first_hash);
     assert_eq!(vote.endorsement.validator, operator.validator_id());
     assert_eq!(vote.endorsement.observed_ms, Some(vote.observed_ms));
+    // ADR-021: the vote is at the proposal's time, not the operator's clock.
+    assert_eq!(vote.observed_ms, first.header.timestamp_ms);
     assert!(dir.join(V5_VOTE_LOCK_FILE).is_file());
 
     // The same vote is not sent twice, and the competing proposal at the
@@ -263,7 +301,7 @@ fn next_proposal(
 ) -> CipherChainBlockV5 {
     let parent_ms = ledger.latest_block().header.timestamp_ms;
     ledger
-        .propose_block(proposer, vec![], parent_ms + 1, None)
+        .propose_block(proposer, vec![], fresh_ms(parent_ms), None)
         .unwrap()
 }
 
@@ -467,5 +505,99 @@ fn operator_v5_consensus_key_is_persistent_and_independent() {
     let reopened = open_state(&dir, None);
     assert_eq!(reopened.chain_validator_key_v5(), key);
     drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR-021: the block time is the proposer's, so each voter bounds it by
+/// its own clock. A proposal stamped more than the allowed skew ahead, or
+/// already older than that when it arrives, gets no vote and no lock. One
+/// inside the window does.
+#[test]
+fn operator_refuses_a_proposal_outside_its_clock_window() {
+    let (seeds, signers) = signers(4);
+    let set = set(&signers);
+    let dir = fresh_dir("window");
+    let state = open_state(&dir, Some(seeds[0]));
+    persist_genesis(&dir, &signers);
+    state.set_chain_validators_v5(set.clone());
+
+    let now = now_ms();
+    let ahead = propose_at(&dir, &signers[1], now + MAX_PROPOSAL_CLOCK_SKEW_MS + 60_000);
+    let stale = propose_at(&dir, &signers[2], now - MAX_PROPOSAL_CLOCK_SKEW_MS - 60_000);
+    for (proposer, block) in [(&signers[1], &ahead), (&signers[2], &stale)] {
+        let (outcome, votes) =
+            state.ingest_and_vote_chain_msg_v5(proposer.validator_id(), proposal_msg(block));
+        assert!(
+            matches!(outcome, IngestOutcome::ProposalAccepted { height: 1, .. }),
+            "{outcome:?}"
+        );
+        assert!(votes.is_empty(), "no vote outside the clock window");
+        assert!(state.chain_vote_v5(1, block.header.block_hash()).is_none());
+    }
+    assert!(!dir.join(V5_VOTE_LOCK_FILE).exists(), "nothing locked");
+
+    let timely = propose(&dir, &signers[3], 0);
+    let (_, votes) =
+        state.ingest_and_vote_chain_msg_v5(signers[3].validator_id(), proposal_msg(&timely));
+    assert_eq!(votes.len(), 1, "a proposal inside the window gets the vote");
+    assert_eq!(
+        opened_vote(&votes[0], &set).observed_ms,
+        timely.header.timestamp_ms
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR-021: a proposal that reached this operator late still gets its
+/// vote once f + 1 members have endorsed it, since one of them is honest
+/// and saw it on time. Without this, members already locked on it could
+/// never complete the height. Four members tolerate one faulty member, so
+/// the proposer and one voter are enough.
+#[test]
+fn late_proposal_gets_the_vote_once_enough_members_endorsed_it() {
+    let (seeds, signers) = signers(4);
+    let set = set(&signers);
+    let dir = fresh_dir("late");
+    let state = open_state(&dir, Some(seeds[0]));
+    persist_genesis(&dir, &signers);
+    state.set_chain_validators_v5(set.clone());
+
+    let late = propose_at(
+        &dir,
+        &signers[1],
+        now_ms() - MAX_PROPOSAL_CLOCK_SKEW_MS - 60_000,
+    );
+    let proposer = signers[1].validator_id();
+    let (outcome, votes) = state.ingest_and_vote_chain_msg_v5(proposer, proposal_msg(&late));
+    assert!(matches!(
+        outcome,
+        IngestOutcome::ProposalAccepted { height: 1, .. }
+    ));
+    assert!(votes.is_empty(), "only the proposer vouches for it");
+    assert!(!dir.join(V5_VOTE_LOCK_FILE).exists());
+
+    let vote = VoteMsgV5 {
+        chain_id: SOVEREIGN_CHAIN_ID_STR.to_string(),
+        header: late.header.clone(),
+        observed_ms: late.header.timestamp_ms,
+        endorsement: signers[2].sign_header(&late.header).unwrap(),
+    };
+    assert!(matches!(
+        state.ingest_chain_msg_v5(signers[2].validator_id(), ChainSyncMsgV5::Vote(vote)),
+        IngestOutcome::VoteCollected { .. }
+    ));
+
+    // The proposer re-sends it (ADR-019); now two members vouch for it.
+    let (outcome, votes) = state.ingest_and_vote_chain_msg_v5(proposer, proposal_msg(&late));
+    assert!(matches!(outcome, IngestOutcome::Duplicate), "{outcome:?}");
+    assert_eq!(votes.len(), 1, "the late proposal gets the vote");
+    assert_eq!(
+        opened_vote(&votes[0], &set).observed_ms,
+        late.header.timestamp_ms
+    );
+    assert_eq!(state.chain_hub_height_v5(), Some(1), "the quorum completes");
+
+    drop(state);
     let _ = std::fs::remove_dir_all(&dir);
 }

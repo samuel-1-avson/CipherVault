@@ -86,15 +86,22 @@ fn open_state(
     ))
 }
 
+/// Genesis a few seconds ago on the real clock. Proposals in these tests
+/// are stamped just after their parent, and a voting operator checks that
+/// time against its own clock (ADR-021).
 fn persist_genesis(dir: &Path, signers: &[HybridConsensusSigner]) {
     let chain_dir = dir.join("chain");
     std::fs::create_dir_all(&chain_dir).unwrap();
     let refs: Vec<&HybridConsensusSigner> = signers.iter().collect();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     SovereignLedgerV5::create_genesis(
         SOVEREIGN_CHAIN_ID_STR,
         set(signers),
         &refs,
-        1_000,
+        now_ms - 10_000,
         Some(chain_dir),
     )
     .unwrap();

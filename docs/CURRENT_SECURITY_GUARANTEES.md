@@ -66,7 +66,7 @@ and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
   - the commitment from the local preimage;
   - the carried transaction and its Merkle path at the stated position;
   - the validator quorum, against the configured set (`validators.json`), which must be the chain's genesis set or the set active at the anchor's height;
-  - for block v4+, the block time as the median of validator-signed samples.
+  - for block v4, the block time as the median of validator-signed samples; for v5, that every signature is at the block time (ADR-021, proposed).
 
   It exits non-zero on any failure.
 - **What an anchor proves:** a solo anchor (this device is the only validator) is tamper-evident against anyone without this device's key, not independent third-party evidence. Multi-validator fleet anchoring does not commit yet. v4 operators do not vote. v5 operators pinned in a set vote (ADR-018) and propose from a session-gated transaction pool (ADR-019), both proposed and tested in-process only. No CLI command anchors through them yet, and a v5 transaction is still signed with a classical Ed25519 client key (PQ-CHAIN-08).

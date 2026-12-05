@@ -1066,14 +1066,23 @@ async fn install_v5_genesis(
     assert_eq!(state.chain_hub_height_v5(), Some(0));
 }
 
+/// A v5 proposal time after `parent_ms` on the real clock. Voting
+/// operators check a proposal's time against their own clock (ADR-021).
+fn proposal_time_v5(parent_ms: u64) -> u64 {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    now_ms.max(parent_ms + 1)
+}
+
 /// CHAIN-06: operators in the v5 set vote on the proposals they accept.
 ///
 /// Four validators, quorum 3: operators A and B, a third validator that is
 /// offline, and a device key that proposes. A relay outside the set takes
 /// each proposal in, as the HTTP publish path does, and gossips it. The
 /// proposer's endorsement plus the two operator votes certify each height
-/// on every node, and the second height builds on the first block's median
-/// time.
+/// on every node, at the proposal's time (ADR-021).
 #[tokio::test]
 async fn v5_operators_vote_proposals_into_blocks() {
     let seeds = v5_vote_seeds(4);
@@ -1108,8 +1117,9 @@ async fn v5_operators_vote_proposals_into_blocks() {
         assert_eq!(ledger.height(), height - 1);
         let parent_ms = ledger.latest_block().header.timestamp_ms;
         let block = ledger
-            .propose_block(device, vec![], parent_ms + 1, None)
+            .propose_block(device, vec![], proposal_time_v5(parent_ms), None)
             .unwrap();
+        let proposed_ms = block.header.timestamp_ms;
         let msg = ChainSyncMsgV5::Proposal(ProposalMsgV5 { block });
         state_r.ingest_chain_msg_v5(device.validator_id(), msg.clone());
         let raw = serde_json::to_vec(&ChainSyncEnvelopeV5::seal(device, msg).unwrap()).unwrap();
@@ -1118,11 +1128,11 @@ async fn v5_operators_vote_proposals_into_blocks() {
         for state in [&state_a, &state_b, &state_r] {
             wait_v5_height(state, height).await;
         }
-        let tip = |state: &Arc<OperatorState>| {
-            state.chain_block_range_v5(height, 1)[0].header.block_hash()
-        };
-        assert_eq!(tip(&state_a), tip(&state_b));
-        assert_eq!(tip(&state_a), tip(&state_r));
+        let tip =
+            |state: &Arc<OperatorState>| state.chain_block_range_v5(height, 1)[0].header.clone();
+        assert_eq!(tip(&state_a).block_hash(), tip(&state_b).block_hash());
+        assert_eq!(tip(&state_a).block_hash(), tip(&state_r).block_hash());
+        assert_eq!(tip(&state_a).timestamp_ms, proposed_ms);
     }
 }
 
@@ -1181,7 +1191,7 @@ async fn v5_operator_behind_votes_after_catching_up() {
     assert_eq!(ledger.height(), 1);
     let parent_ms = ledger.latest_block().header.timestamp_ms;
     let block = ledger
-        .propose_block(device, vec![], parent_ms + 1, None)
+        .propose_block(device, vec![], proposal_time_v5(parent_ms), None)
         .unwrap();
     let msg = ChainSyncMsgV5::Proposal(ProposalMsgV5 { block });
     state_r.ingest_chain_msg_v5(device.validator_id(), msg.clone());

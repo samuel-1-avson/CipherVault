@@ -28,7 +28,8 @@ impl SovereignLightClientV5 {
 
     /// Verifies a fully signed v5 header and returns the number of CVSP
     /// signatures that were checked. `ValidatorSetV5` rejects set-hash
-    /// mismatches, unauthorized or duplicate signers, and non-median time.
+    /// mismatches, unauthorized or duplicate signers, and signatures not at
+    /// the block time (ADR-021).
     pub fn verify_header(&self, header: &BlockHeaderV5) -> Result<usize, ChainError> {
         if header.chain_id != self.chain_id {
             return Err(ChainError::InvalidGenesis(format!(
