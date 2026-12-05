@@ -1,4 +1,4 @@
-"""CipherVault agent tools (13 tools) and schema definitions."""
+"""CipherVault agent tools (14 tools) and schema definitions."""
 
 from __future__ import annotations
 
@@ -431,6 +431,47 @@ def _tool_status(params, **kwargs):
     if limit is not None and res.get("success"):
         res = dict(res, history=_status_history(limit, cwd, data))
     return json.dumps(_attach_posture(res, cwd))
+
+
+def _tool_doctor(params, **kwargs):
+    """Read-only local self-check: vault, keyring, operators, quorum,
+    anchors and recovery coverage. A degraded report is a valid result."""
+    params = params or {}
+    cwd = params.get("cwd")
+    res = _runtime.resolve(bridge, "_run_cli")(
+        ["doctor", "--json"], cwd, timeout=120, keep_stdout_on_error=True
+    )
+    raw = res.get("stdout") if not res.get("success") else res.get("output")
+    if not isinstance(raw, str) or not raw.strip():
+        return json.dumps(res)
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return json.dumps({
+            "success": False,
+            "error": "ciphervault doctor returned non-JSON output",
+            "raw": _scrubbed_text(raw, 500),
+        })
+    allowed = {"vault", "keyring", "operators", "quorum", "anchors", "recovery"}
+    checks = []
+    for item in (data.get("checks") or [])[:20]:
+        if not isinstance(item, dict) or item.get("name") not in allowed:
+            continue
+        checks.append({
+            "name": item["name"],
+            "ok": bool(item.get("ok")),
+            "detail": _scrubbed_text(item.get("detail"), 300),
+        })
+    failures = _nonneg_int(data.get("failures"))
+    payload = {
+        "success": True,
+        "status": data.get("status") if data.get("status") in ("ok", "degraded") else "unknown",
+        "failures": failures,
+        "degraded": bool(failures),
+        "checks": checks,
+        "exit_code": res.get("exit_code"),
+    }
+    return json.dumps(_attach_posture(payload, cwd))
 
 
 def _preview_error(code, message, **extra):
@@ -1973,6 +2014,14 @@ _TOOLS = [
                 "type": "string",
                 "description": "Full 64-character snapshot_id from ciphervault_status (history_limit), or 'head'",
             },
+            "cwd": {"type": "string", "description": "Directory inside the vault workspace (default: session cwd)"},
+        },
+    ),
+    (
+        "ciphervault_doctor",
+        _tool_doctor,
+        "Run CipherVault's read-only local self-checks (vault, keyring, operators, quorum, anchors, recovery coverage) and return the structured report. Never secret values. A `status: degraded` report with `failures > 0` is a valid result (the CLI exits nonzero), not a tool failure.",
+        {
             "cwd": {"type": "string", "description": "Directory inside the vault workspace (default: session cwd)"},
         },
     ),
