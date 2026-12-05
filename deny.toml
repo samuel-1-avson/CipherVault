@@ -74,6 +74,12 @@ ignore = [
     # docs/DEPENDENCY_AUDIT.md: unmaintained `paste` via the Linux-only
     # libp2p netlink path, no patched release. Expires 2026-12-31.
     { id = "RUSTSEC-2024-0436", reason = "time-boxed maintenance exception to 2026-12-31, see docs/DEPENDENCY_AUDIT.md" },
+    # `chrono` 0.4.45 is unmaintained and the advisory covers all versions;
+    # there is no safe upgrade, and the crate is used across the workspace.
+    # The migration to jiff/time is tracked as separate work. Mirrors the
+    # cargo-audit exception in security.yml and docs/DEPENDENCY_AUDIT.md.
+    # Expires 2026-12-31.
+    { id = "RUSTSEC-2026-0543", reason = "time-boxed maintenance exception to 2026-12-31, see docs/DEPENDENCY_AUDIT.md" },
 ]
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
