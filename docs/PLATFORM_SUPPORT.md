@@ -84,6 +84,7 @@ stable; additive changes only):
 | Field | Meaning |
 |---|---|
 | `vault_id_hex`, `device_id_hex` | Identity (hex, 64 chars) |
+| `suite` | Cryptographic suite from the vault genesis: `legacy` (Ed25519/X25519) or `pq` (CV-PQ-1); `null` when there is no vault |
 | `current_epoch`, `device_counter` | Counters |
 | `active_head_hex` | Head snapshot id, or `null` when no snapshots exist |
 | `tracked_files` | Count of tracked confidential files |
