@@ -2,6 +2,33 @@
 
 use super::*;
 
+// Test-only crash simulation. A rewrite step that calls `crash_point` returns
+// at once when a test names that step, leaving the files exactly as a process
+// stopped there would. Every non-test build compiles it to `Ok(())`.
+#[cfg(test)]
+thread_local! {
+    static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn simulate_crash_at(step: Option<&'static str>) {
+    CRASH_AT.with(|at| at.set(step));
+}
+
+#[cfg(test)]
+fn crash_point(step: &'static str) -> Result<(), String> {
+    if CRASH_AT.with(|at| at.get()) == Some(step) {
+        return Err(format!("simulated crash at {step}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn crash_point(_step: &'static str) -> Result<(), String> {
+    Ok(())
+}
+
 impl OperatorState {
     pub fn append_authorized_recovery_record(
         &self,
@@ -72,6 +99,7 @@ impl OperatorState {
             .data_dir
             .join("recovery")
             .join(format!("{}.log", locator_hex));
+        Self::restore_interrupted_rewrite(&log_path)?;
         // Cryptographic Authorization Check
         // Inspect existing records to find registered recovery_signing_pk and authorized device public keys.
         let mut registered_recovery_pk: Option<Vec<u8>> = None;
@@ -377,9 +405,10 @@ impl OperatorState {
     /// The commitment is self-authenticating: it must verify against the
     /// recovery authority already registered in the log. Every retained CID
     /// must exist in the current log exactly once, and the retained set must
-    /// include the registered genesis record. The log is rewritten atomically
-    /// (temporary file + rename) and the previous log is kept as
-    /// `<log>.pre-compact`.
+    /// include the registered genesis record. The compacted log is written to
+    /// a temporary file, the live log is copied to `<locator>.pre-compact`,
+    /// and one rename then replaces the live log, so the locator has a log at
+    /// every instant (COMPACT-01).
     pub fn compact_recovery_log(
         &self,
         locator_hex: &str,
@@ -406,6 +435,7 @@ impl OperatorState {
         let mut registered_pk: Option<Vec<u8>> = None;
         let mut registered_suite: Option<Suite> = None;
         let mut genesis_vault: Option<Vec<u8>> = None;
+        Self::restore_interrupted_rewrite(&log_path)?;
         let (record_count, committed_offset) = Self::scan_recovery_log(&log_path, |r| {
             records.push(r.to_vec());
             if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
@@ -499,16 +529,73 @@ impl OperatorState {
             }
             file.sync_all().map_err(|e| e.to_string())?;
         }
-        if backup_path.exists() {
-            let _ = fs::remove_file(&backup_path);
+        crash_point("compact:wrote-new-log")?;
+        // Keep the rollback copy by copying the live log, never by moving it.
+        // The locator then has a log at every instant, and a crash at any
+        // step leaves it serving the old log or the new one (COMPACT-01).
+        if let Err(e) = Self::copy_durably(&log_path, &backup_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("keeping the pre-compact copy of the log: {e}"));
         }
-        fs::rename(&log_path, &backup_path).map_err(|e| e.to_string())?;
+        crash_point("compact:kept-rollback-copy")?;
+        // One rename replaces the live log, as expiry does.
         if let Err(e) = fs::rename(&tmp_path, &log_path) {
-            let _ = fs::rename(&backup_path, &log_path);
             let _ = fs::remove_file(&tmp_path);
             return Err(e.to_string());
         }
+        crate::log_store::sync_parent_dir(&log_path);
         Ok((new_records.len() as u64, new_bytes))
+    }
+
+    /// Copies `from` over `to` and flushes the copy to disk.
+    fn copy_durably(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        fs::copy(from, to)?;
+        OpenOptions::new().write(true).open(to)?.sync_all()
+    }
+
+    /// Puts back a locator log that an older release left between the two
+    /// renames of a rewrite. Releases up to 1.0.38 moved the live log to
+    /// `<locator>.pre-compact` (compaction) or `<locator>.pre-expire` (expiry)
+    /// before installing the rewritten log, so a crash in between left no log.
+    /// The locator then read as empty: any genesis could register a new
+    /// recovery authority over it, and that authority's next expiry deleted
+    /// the copy. With the log missing and exactly one copy present, that copy
+    /// is the log as it stood when the rewrite began, and it goes back in
+    /// place. With both present nothing on disk says which is newer, so the
+    /// locator stays closed until an operator restores one by hand. Callers
+    /// hold the locator stripe.
+    fn restore_interrupted_rewrite(log_path: &std::path::Path) -> Result<(), String> {
+        match fs::symlink_metadata(log_path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let copies: Vec<(&str, std::path::PathBuf)> = ["pre-compact", "pre-expire"]
+            .into_iter()
+            .map(|extension| (extension, log_path.with_extension(extension)))
+            .filter(|(_, copy)| copy.exists())
+            .collect();
+        match copies.as_slice() {
+            [] => Ok(()),
+            [(extension, copy)] => {
+                fs::rename(copy, log_path).map_err(|e| {
+                    format!("restoring the recovery log from its {extension} copy: {e}")
+                })?;
+                crate::log_store::sync_parent_dir(log_path);
+                eprintln!(
+                    "recovery log {} restored from its {extension} copy, left by an interrupted rewrite",
+                    log_path.display()
+                );
+                Ok(())
+            }
+            _ => {
+                eprintln!(
+                    "recovery log {} is missing and both its pre-compact and pre-expire copies exist; restore the right one by hand",
+                    log_path.display()
+                );
+                Err("The recovery log for this locator is missing and both of its rollback copies exist; an operator must restore the right one by hand".into())
+            }
+        }
     }
 
     /// Apply a recovery-authority-signed `ExpiryCommitment`.
@@ -547,6 +634,7 @@ impl OperatorState {
         let mut registered_pk: Option<Vec<u8>> = None;
         let mut registered_suite: Option<Suite> = None;
         let mut genesis_vault: Option<Vec<u8>> = None;
+        Self::restore_interrupted_rewrite(&log_path)?;
         let (_record_count, _committed_offset) = Self::scan_recovery_log(&log_path, |r| {
             records.push(r.to_vec());
             if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
@@ -747,6 +835,9 @@ impl OperatorState {
             .data_dir
             .join("recovery")
             .join(format!("{}.log", locator_hex));
+        if Self::restore_interrupted_rewrite(&log_path).is_err() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         if Self::scan_recovery_log(&log_path, |record| out.push(record.to_vec())).is_err() {
             return Vec::new();
@@ -814,6 +905,7 @@ impl OperatorState {
             .data_dir
             .join("recovery")
             .join(format!("{locator_hex}.log"));
+        Self::restore_interrupted_rewrite(&path)?;
         let mut file = match fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && cursor == 0 => {

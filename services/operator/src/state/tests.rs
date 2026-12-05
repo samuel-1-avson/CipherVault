@@ -2215,6 +2215,348 @@ fn expiry_leaves_no_copy_of_a_deleted_envelope_on_disk() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// COMPACT-01 fixture: a legacy locator log holding a genesis, a device
+/// certificate, one epoch envelope and three heads, and a signed compaction
+/// that keeps everything except the two older heads.
+struct CompactionFixture {
+    root: PathBuf,
+    state: OperatorState,
+    locator_hex: String,
+    vault_id: Vec<u8>,
+    recovery_key: SigningKey,
+    records: Vec<Vec<u8>>,
+    envelope: Vec<u8>,
+    compaction: Vec<u8>,
+}
+
+impl CompactionFixture {
+    fn new(tag: &str) -> Self {
+        use ciphervault_crypto::RecoverySecret;
+        use ciphervault_format::{
+            compute_digest, to_canonical_cbor, CompactedRecoveryLog, EpochEnvelope,
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("cv-compact01-{tag}-{}", rand::random::<u128>()));
+        let state = legacy_state(
+            "test".into(),
+            root.clone(),
+            ciphervault_crypto::generate_signing_key(),
+        );
+        let vault_id = vec![0x5Au8; 32];
+        let locator_hex = "d".repeat(64);
+        let root_material = RecoverySecret::generate();
+        let recovery_key = root_material.derive_recovery_signing_key().unwrap();
+        let (_, recovery_encryption) = root_material.derive_recovery_encryption_keys().unwrap();
+
+        let mut genesis = GenesisRecord {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.clone(),
+            recovery_signing_pk: recovery_key.verifying_key().to_bytes().to_vec(),
+            recovery_encryption_pk: recovery_encryption.as_bytes().to_vec(),
+            policy_digest: vec![0u8; 32],
+            created_at_utc: 1,
+            creation_nonce: vec![5u8; 32],
+            signature: Vec::new(),
+        };
+        genesis.sign(&recovery_key).unwrap();
+
+        let device = ciphervault_crypto::generate_signing_key();
+        let mut cert = DeviceCertificate {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.clone(),
+            certificate_id: vec![6u8; 32],
+            device_signing_pk: device.verifying_key().to_bytes().to_vec(),
+            permissions: 1,
+            authority_generation: 1,
+            issued_at_utc: 1,
+            signature: Vec::new(),
+        };
+        cert.sign(&recovery_key).unwrap();
+
+        let mut envelope = EpochEnvelope {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.clone(),
+            epoch: 1,
+            recipient_fingerprint: vec![0x72u8; 32],
+            sealed_epoch_key: vec![0x82u8; 96],
+            created_at_utc: 1,
+            signer_device_id: vec![0xCEu8; 32],
+            signature: Vec::new(),
+        };
+        envelope.sign(&device).unwrap();
+
+        let mut records = vec![
+            to_canonical_cbor(&genesis).unwrap(),
+            to_canonical_cbor(&cert).unwrap(),
+            to_canonical_cbor(&envelope).unwrap(),
+        ];
+        for counter in 1..=3u64 {
+            let mut head = HeadRecord {
+                version: PROTOCOL_VERSION,
+                vault_id: vault_id.clone(),
+                snapshot_id: vec![counter as u8; 32],
+                parent_snapshot_ids: Vec::new(),
+                closure_digest: vec![7u8; 32],
+                device_id: vec![0xCEu8; 32],
+                device_counter: counter,
+                authority_generation: None,
+                signature: Vec::new(),
+            };
+            head.sign(&device).unwrap();
+            records.push(to_canonical_cbor(&head).unwrap());
+        }
+        for record in &records {
+            state.append_recovery_record(&locator_hex, record).unwrap();
+        }
+
+        let envelope = records[2].clone();
+        let mut compaction = CompactedRecoveryLog {
+            version: PROTOCOL_VERSION,
+            vault_id: vault_id.clone(),
+            retained_record_cids: [&records[0], &records[1], &records[2], &records[5]]
+                .iter()
+                .map(|record| compute_digest(record).to_vec())
+                .collect(),
+            created_at_utc: 5,
+            signature: Vec::new(),
+        };
+        compaction.sign(&recovery_key).unwrap();
+        let compaction = to_canonical_cbor(&compaction).unwrap();
+
+        Self {
+            root,
+            state,
+            locator_hex,
+            vault_id,
+            recovery_key,
+            records,
+            envelope,
+            compaction,
+        }
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.root
+            .join("recovery")
+            .join(format!("{}.log", self.locator_hex))
+    }
+
+    fn copy_path(&self, extension: &str) -> PathBuf {
+        self.root
+            .join("recovery")
+            .join(format!("{}.{extension}", self.locator_hex))
+    }
+
+    /// Leaves the files as releases up to 1.0.38 did when they stopped
+    /// between the two renames of a log rewrite: the live log moved to
+    /// `<locator>.<extension>` and nothing in its place.
+    fn stop_between_renames(&self, extension: &str) {
+        fs::rename(self.log_path(), self.copy_path(extension)).unwrap();
+    }
+
+    /// Expires the fixture's envelope with a recovery-key-signed commitment.
+    fn expire_envelope(&self) -> Result<ciphervault_format::ExpiryReceipt, String> {
+        use ciphervault_format::{compute_digest, to_canonical_cbor, ExpiryCommitment};
+
+        let mut commitment = ExpiryCommitment {
+            version: PROTOCOL_VERSION,
+            vault_id: self.vault_id.clone(),
+            locator: hex::decode(&self.locator_hex).unwrap(),
+            snapshot_ids: vec![vec![1u8; 32]],
+            epochs: vec![1],
+            envelope_cids: vec![compute_digest(&self.envelope).to_vec()],
+            object_cids: Vec::new(),
+            created_at_utc: 10,
+            signature: Vec::new(),
+        };
+        commitment.sign(&self.recovery_key).unwrap();
+        self.state
+            .expire_recovery_records(&self.locator_hex, &to_canonical_cbor(&commitment).unwrap())
+    }
+
+    fn finish(self) {
+        let Self { root, state, .. } = self;
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A valid genesis for the same vault under a recovery key it never had.
+fn foreign_genesis(vault_id: &[u8]) -> Vec<u8> {
+    use ciphervault_crypto::RecoverySecret;
+
+    let other = RecoverySecret::generate();
+    let key = other.derive_recovery_signing_key().unwrap();
+    let (_, encryption) = other.derive_recovery_encryption_keys().unwrap();
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.to_vec(),
+        recovery_signing_pk: key.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: encryption.as_bytes().to_vec(),
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 2,
+        creation_nonce: vec![9u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign(&key).unwrap();
+    ciphervault_format::to_canonical_cbor(&genesis).unwrap()
+}
+
+/// COMPACT-01: a compaction stopped after any of its steps leaves the
+/// locator's live log on disk, byte for byte, and a retry then completes.
+#[test]
+fn a_compaction_stopped_after_any_step_leaves_the_live_log_in_place() {
+    for step in ["compact:wrote-new-log", "compact:kept-rollback-copy"] {
+        let fixture = CompactionFixture::new("stop");
+        let before = fs::read(fixture.log_path()).unwrap();
+
+        super::methods_recovery::simulate_crash_at(Some(step));
+        let stopped = fixture
+            .state
+            .compact_recovery_log(&fixture.locator_hex, &fixture.compaction);
+        super::methods_recovery::simulate_crash_at(None);
+        assert!(
+            stopped.is_err(),
+            "{step}: the simulated crash must stop the compaction"
+        );
+        assert_eq!(
+            fs::read(fixture.log_path()).ok(),
+            Some(before),
+            "{step}: the live log must still be on disk, unchanged"
+        );
+
+        let (count, _) = fixture
+            .state
+            .compact_recovery_log(&fixture.locator_hex, &fixture.compaction)
+            .unwrap();
+        assert_eq!(count, 5, "{step}: four retained records and the commitment");
+        fixture.finish();
+    }
+}
+
+/// COMPACT-01: releases up to 1.0.38 moved the live log to `.pre-compact`
+/// (compaction) or `.pre-expire` (expiry) before installing the rewritten
+/// one. A log left that way is put back on next use, through either read
+/// path, instead of the locator reading as empty.
+#[test]
+fn a_log_left_between_renames_by_an_older_release_is_restored_on_next_use() {
+    for copy in ["pre-compact", "pre-expire"] {
+        for paged in [false, true] {
+            let fixture = CompactionFixture::new("restore");
+            fixture.stop_between_renames(copy);
+
+            let served = if paged {
+                fixture
+                    .state
+                    .get_recovery_page(&fixture.locator_hex, 0)
+                    .unwrap()
+                    .records
+            } else {
+                fixture.state.get_recovery_records(&fixture.locator_hex)
+            };
+            assert_eq!(
+                served, fixture.records,
+                "{copy} (paged: {paged}): the locator must serve its log, not an empty one"
+            );
+            assert!(fixture.log_path().exists(), "{copy}: the log is back");
+            assert!(
+                !fixture.copy_path(copy).exists(),
+                "{copy}: the copy became the log"
+            );
+            fixture.finish();
+        }
+    }
+}
+
+/// COMPACT-01: a locator whose log was missing read as empty, so the first
+/// genesis to arrive registered a new recovery authority over it.
+#[test]
+fn a_locator_left_without_its_log_cannot_be_claimed_by_another_genesis() {
+    let fixture = CompactionFixture::new("claim");
+    fixture.stop_between_renames("pre-compact");
+
+    let claimed = fixture
+        .state
+        .append_recovery_record(&fixture.locator_hex, &foreign_genesis(&fixture.vault_id));
+    assert!(
+        claimed.is_err(),
+        "another recovery key must not register on this locator"
+    );
+    assert_eq!(
+        fixture.state.get_recovery_records(&fixture.locator_hex),
+        fixture.records
+    );
+    fixture.finish();
+}
+
+/// COMPACT-01: an expiry after an interrupted compaction applies to the
+/// restored log, keeps every record it does not expire, and leaves no
+/// rollback copy behind.
+#[test]
+fn an_expiry_after_an_interrupted_compaction_keeps_the_log() {
+    use ciphervault_format::compute_digest;
+
+    let fixture = CompactionFixture::new("expire");
+    fixture.stop_between_renames("pre-compact");
+
+    let receipt = fixture
+        .expire_envelope()
+        .expect("the expiry applies to the restored log");
+    assert_eq!(
+        receipt.deleted_envelopes,
+        vec![compute_digest(&fixture.envelope).to_vec()]
+    );
+    let kept: Vec<Vec<u8>> = fixture
+        .records
+        .iter()
+        .filter(|record| **record != fixture.envelope)
+        .cloned()
+        .collect();
+    let served = fixture.state.get_recovery_records(&fixture.locator_hex);
+    assert_eq!(
+        served.len(),
+        kept.len() + 1,
+        "kept records and the commitment"
+    );
+    assert_eq!(served[..kept.len()], kept[..]);
+    assert!(!fixture.copy_path("pre-compact").exists());
+    fixture.finish();
+}
+
+/// COMPACT-01: with the log missing and both rollback copies present, nothing
+/// on disk says which copy is newer. The locator stays closed until an
+/// operator restores one by hand, and neither copy is touched.
+#[test]
+fn a_locator_with_two_rollback_copies_and_no_log_stays_closed() {
+    let fixture = CompactionFixture::new("ambiguous");
+    fs::copy(fixture.log_path(), fixture.copy_path("pre-expire")).unwrap();
+    fixture.stop_between_renames("pre-compact");
+
+    let refused = fixture
+        .state
+        .append_recovery_record(&fixture.locator_hex, &foreign_genesis(&fixture.vault_id))
+        .expect_err("an ambiguous locator must refuse appends");
+    assert!(refused.contains("by hand"), "{refused}");
+    assert!(fixture
+        .state
+        .get_recovery_page(&fixture.locator_hex, 0)
+        .is_err());
+    assert!(fixture
+        .state
+        .get_recovery_records(&fixture.locator_hex)
+        .is_empty());
+    assert!(fixture.expire_envelope().is_err());
+    assert!(fixture
+        .state
+        .compact_recovery_log(&fixture.locator_hex, &fixture.compaction)
+        .is_err());
+    assert!(!fixture.log_path().exists());
+    assert!(fixture.copy_path("pre-compact").exists());
+    assert!(fixture.copy_path("pre-expire").exists());
+    fixture.finish();
+}
+
 #[test]
 fn pq_expiry_receipt_is_hybrid_and_covers_the_commitment() {
     use ciphervault_format::{

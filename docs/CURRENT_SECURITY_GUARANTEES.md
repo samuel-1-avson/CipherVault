@@ -39,6 +39,13 @@ and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
   attestation, not cryptographic proof of deletion: a malicious or compromised
   operator can lie, and one operator that withholds its receipt leaves the
   exposure alive.
+- An operator rewrites a recovery log (compaction or expiry) into a temporary
+  file and replaces the live log in one rename, so a crash never leaves a
+  locator without its log (COMPACT-01). Releases up to 1.0.38 moved the live
+  log aside first, and a crash in between made the locator read as empty and
+  accept any new genesis. The operator now puts such a log back on first use.
+  If both a `.pre-compact` and a `.pre-expire` copy exist, it refuses the
+  locator until an operator restores one by hand.
 - Phase 1 protects envelopes created after the upgrade. X25519 envelopes
   already recorded by operators for older snapshots remain harvest-now-
   decrypt-later exposed until both steps happen: re-encrypting the content

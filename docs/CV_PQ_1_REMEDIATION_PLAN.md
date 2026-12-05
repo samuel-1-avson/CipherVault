@@ -168,8 +168,10 @@ recovery-key-signed compaction are in place. `ciphervault recovery compact --kit
 --keep N` keeps the latest genesis, every device certificate, and the last `2N` records,
 signs a `CompactedRecoveryLog`, and asks every operator to rewrite its log to that set. The
 operator verifies the commitment against the registered recovery authority, requires every
-retained record to exist, and keeps the previous log as `<locator>.log.pre-compact`. The
-command warns that snapshots outside the window are no longer recoverable from the compacted
+retained record to exist, and copies the previous log to `<locator>.pre-compact` before one
+rename replaces it, so the locator never goes without a log (COMPACT-01, fixed 5 December
+2026). On first use, the operator also restores a log that releases up to 1.0.38 left between
+the two renames of a compaction or expiry. The command warns that snapshots outside the window are no longer recoverable from the compacted
 operators; the local database still holds them. The compact endpoint has its own tight rate
 limit because each accepted request rewrites the whole log.
 
