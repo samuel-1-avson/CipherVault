@@ -509,14 +509,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     witness_config
         .trusted_logs_pq
         .extend(args.witness_trusted_logs_pq.iter().cloned());
-    let state = Arc::new(OperatorState::new_with_options(
-        args.operator_id.clone(),
-        args.data_dir.clone(),
-        signing_key,
-        ciphervault_operator::state::OperatorSecurityConfig::from_env(),
-        log_config,
-        witness_config,
-    ));
+    let receipt_suite = ciphervault_operator::receipt_suite::ReceiptSuite::from_env()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let state = Arc::new(
+        OperatorState::new_with_options(
+            args.operator_id.clone(),
+            args.data_dir.clone(),
+            signing_key,
+            ciphervault_operator::state::OperatorSecurityConfig::from_env(),
+            log_config,
+            witness_config,
+        )
+        .with_receipt_suite(receipt_suite),
+    );
     if args.print_witness_key {
         match state.witness() {
             Ok(store) => {

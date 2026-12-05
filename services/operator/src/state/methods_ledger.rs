@@ -1,6 +1,7 @@
 //! OperatorState: Vouchers, quotas, objects, PoS, and atomic persistence.
 
 use super::*;
+use crate::receipt_suite::ReceiptSuite;
 
 impl OperatorState {
     /// Enables voucher enforcement: writes without a valid voucher are
@@ -37,12 +38,17 @@ impl OperatorState {
         quota_bytes: u64,
         ttl_secs: u64,
     ) -> Result<WriteVoucher, StorageError> {
-        WriteVoucher::issue_hybrid(
-            &self.hybrid_signing_key,
-            holder_pk_hex,
-            quota_bytes,
-            ttl_secs,
-        )
+        match self.receipt_suite {
+            ReceiptSuite::Legacy => {
+                WriteVoucher::issue(&self.signing_key, holder_pk_hex, quota_bytes, ttl_secs)
+            }
+            ReceiptSuite::Hybrid => WriteVoucher::issue_hybrid(
+                &self.hybrid_signing_key,
+                holder_pk_hex,
+                quota_bytes,
+                ttl_secs,
+            ),
+        }
     }
 
     pub(crate) fn issuer_pk_hex(&self) -> String {
@@ -387,9 +393,12 @@ impl OperatorState {
             signature_hex: String::new(),
             size_bytes: bytes.len() as u64,
         };
-        receipt
-            .sign_hybrid(&self.hybrid_signing_key)
-            .map_err(|e| e.to_string())?;
+        match self.receipt_suite {
+            ReceiptSuite::Legacy => receipt.sign_legacy(&self.signing_key),
+            ReceiptSuite::Hybrid => receipt
+                .sign_hybrid(&self.hybrid_signing_key)
+                .map_err(|e| e.to_string())?,
+        }
         Ok(receipt)
     }
 

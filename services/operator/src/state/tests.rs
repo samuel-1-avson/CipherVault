@@ -1,6 +1,9 @@
 use super::*;
+use crate::receipt_suite::ReceiptSuite;
 use ciphervault_format::PROTOCOL_VERSION;
 fn legacy_state(id: String, dir: PathBuf, key: SigningKey) -> OperatorState {
+    // Legacy security config. 1.0.39 also defaults receipts to the legacy
+    // suite; tests that need hybrid receipts opt in with `with_receipt_suite`.
     OperatorState::new_with_security(id, dir, key, OperatorSecurityConfig::legacy())
 }
 
@@ -10,8 +13,8 @@ fn lease_persistence_renewal_and_signed_fields() {
     let key = ciphervault_crypto::generate_signing_key();
     let state = legacy_state("test".into(), root.clone(), key.clone());
     let receipt = state.create_lease(&"a".repeat(64), 100, 90).unwrap();
-    assert!(receipt.signature_hex.starts_with("cvpq1:"));
-    let hybrid_pk = state.operator_hybrid_pk_hex();
+    assert!(!receipt.signature_hex.starts_with("cvpq1:"));
+    let hybrid_pk = state.issuer_pk_hex();
     receipt.verify_with_key_hex(&hybrid_pk).unwrap();
     let mut tampered = receipt.clone();
     tampered.bytes += 1;
@@ -68,7 +71,7 @@ fn legacy_lease_is_still_listable_and_renewable_after_cutover() {
     // checked above, so remove the sidecar before exercising renewal.
     fs::remove_file(root.join("leases").join(format!("{lease_id}.owner"))).unwrap();
     let renewed = state.renew_lease(&lease_id, 30, 1024).unwrap();
-    assert!(renewed.signature_hex.starts_with("cvpq1:"));
+    assert!(!renewed.signature_hex.starts_with("cvpq1:"));
     assert_eq!(renewed.lease_id, lease_id);
 
     drop(state);
@@ -318,7 +321,7 @@ fn test_operator_pos_challenge_and_proof() {
     // 1. Valid challenge generates matching verifiable receipt
     let nonce = [0x55u8; 32];
     let receipt = state.generate_pos_proof(&cid_hex, &nonce).unwrap();
-    assert!(receipt.signature_hex.starts_with("cvpq1:"));
+    assert!(!receipt.signature_hex.starts_with("cvpq1:"));
     assert_eq!(receipt.operator_id, "test-pos-operator");
     assert_eq!(receipt.cid_hex, cid_hex);
     assert_eq!(receipt.nonce_hex, hex::encode(nonce));
@@ -326,7 +329,7 @@ fn test_operator_pos_challenge_and_proof() {
 
     let expected_proof = ciphervault_storage::compute_pos_proof(&cid, &nonce, data);
     assert!(receipt
-        .verify_with_key_hex(&state.operator_hybrid_pk_hex(), &expected_proof)
+        .verify_with_key_hex(&state.issuer_pk_hex(), &expected_proof)
         .is_ok());
 
     // 2. Nonexistent CID fails with Object not found
@@ -2624,7 +2627,8 @@ fn operator_advertises_signed_hybrid_key_and_issues_hybrid_vouchers() {
 
     let root = std::env::temp_dir().join(format!("cv-hybrid-op-{}", rand::random::<u128>()));
     let key = ciphervault_crypto::generate_signing_key();
-    let state = legacy_state("test".into(), root.clone(), key.clone());
+    let state = legacy_state("test".into(), root.clone(), key.clone())
+        .with_receipt_suite(ReceiptSuite::Hybrid);
 
     let info = crate::handlers::build_operator_info(&state);
     assert!(info.verify_identity_signature());
@@ -2723,6 +2727,83 @@ fn v5_operator_slot_loads_and_accepts_a_cvsp_proposal() {
         state.ingest_chain_msg_v5(sender, msg),
         ciphervault_chain::sync::IngestOutcome::ProposalAccepted { .. }
     ));
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn receipt_suite_legacy_signs_lease_pos_and_voucher_with_the_identity_key() {
+    let root = std::env::temp_dir().join(format!("cv-suite-legacy-{}", rand::random::<u128>()));
+    let key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("suite-legacy".into(), root.clone(), key);
+    assert_eq!(state.receipt_suite, ReceiptSuite::Legacy);
+
+    let identity_pk = state.issuer_pk_hex();
+    let lease = state.create_lease(&"a".repeat(64), 100, 30).unwrap();
+    assert!(!lease.signature_hex.starts_with("cvpq1:"));
+    lease.verify_with_key_hex(&identity_pk).unwrap();
+
+    let data = b"legacy-suite-object";
+    let cid = ciphervault_format::compute_digest(data);
+    let cid_hex = hex::encode(cid);
+    state.put_object(&cid_hex, data).unwrap();
+    let nonce = [0x31u8; 32];
+    let pos = state.generate_pos_proof(&cid_hex, &nonce).unwrap();
+    assert!(!pos.signature_hex.starts_with("cvpq1:"));
+    let proof = ciphervault_storage::compute_pos_proof(&cid, &nonce, data);
+    pos.verify_with_key_hex(&identity_pk, &proof).unwrap();
+
+    let voucher = state
+        .issue_voucher(hex::encode([0x22u8; 32]), 1_000, 60)
+        .unwrap();
+    assert!(!voucher.signature_hex.starts_with("cvpq1:"));
+    let now = chrono::Utc::now().timestamp() as u64;
+    voucher.verify(&identity_pk, now).unwrap();
+
+    let info = crate::handlers::build_operator_info(&state);
+    assert_eq!(info.receipt_suite, "legacy");
+    assert!(info.verify_identity_signature());
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn receipt_suite_hybrid_signs_lease_pos_and_voucher_with_cvpq1() {
+    let root = std::env::temp_dir().join(format!("cv-suite-hybrid-{}", rand::random::<u128>()));
+    let key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("suite-hybrid".into(), root.clone(), key)
+        .with_receipt_suite(ReceiptSuite::Hybrid);
+    assert_eq!(state.receipt_suite, ReceiptSuite::Hybrid);
+    let hybrid_pk = state.operator_hybrid_pk_hex();
+
+    let lease = state.create_lease(&"b".repeat(64), 100, 30).unwrap();
+    assert!(lease.signature_hex.starts_with("cvpq1:"));
+    lease.verify_with_key_hex(&hybrid_pk).unwrap();
+    // Renewal keeps the configured suite.
+    let renewed = state.renew_lease(&lease.lease_id, 30, 100).unwrap();
+    assert!(renewed.signature_hex.starts_with("cvpq1:"));
+
+    let data = b"hybrid-suite-object";
+    let cid = ciphervault_format::compute_digest(data);
+    let cid_hex = hex::encode(cid);
+    state.put_object(&cid_hex, data).unwrap();
+    let nonce = [0x32u8; 32];
+    let pos = state.generate_pos_proof(&cid_hex, &nonce).unwrap();
+    assert!(pos.signature_hex.starts_with("cvpq1:"));
+    let proof = ciphervault_storage::compute_pos_proof(&cid, &nonce, data);
+    pos.verify_with_key_hex(&hybrid_pk, &proof).unwrap();
+
+    let voucher = state
+        .issue_voucher(hex::encode([0x23u8; 32]), 1_000, 60)
+        .unwrap();
+    assert!(voucher.signature_hex.starts_with("cvpq1:"));
+    let now = chrono::Utc::now().timestamp() as u64;
+    voucher.verify(&hybrid_pk, now).unwrap();
+
+    let info = crate::handlers::build_operator_info(&state);
+    assert_eq!(info.receipt_suite, "hybrid");
+
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }

@@ -1380,6 +1380,7 @@ impl OperatorTransport for MemoryTransport {
                     .to_string(),
                 operator_hybrid_signing_pk_hex: String::new(),
                 operator_hybrid_key_signature_hex: String::new(),
+                receipt_suite: String::new(),
             };
             let sig = sign_with_domain(
                 &state.signing_key,

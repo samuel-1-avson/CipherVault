@@ -286,6 +286,7 @@ mod tests {
             build_sha: String::new(),
             operator_hybrid_signing_pk_hex: String::new(),
             operator_hybrid_key_signature_hex: String::new(),
+            receipt_suite: String::new(),
         };
         info.identity_signature_hex =
             hex::encode(ciphervault_crypto::signatures::sign_with_domain(

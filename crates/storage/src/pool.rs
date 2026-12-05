@@ -671,6 +671,7 @@ mod tests {
             build_sha: String::new(),
             operator_hybrid_signing_pk_hex: hybrid_pk_hex,
             operator_hybrid_key_signature_hex: String::new(),
+            receipt_suite: String::new(),
         }
     }
 
@@ -690,11 +691,8 @@ mod tests {
             expires_at_utc: 2,
             signature_hex: String::new(),
         };
-        lease.signature_hex = hex::encode(ciphervault_crypto::signatures::sign_with_domain(
-            &ed,
-            b"operator_lease",
-            &lease.signing_bytes(),
-        ));
+        lease.sign_legacy(&ed);
+        assert!(!lease.signature_hex.starts_with("cvpq1:"));
         assert!(verify_lease_receipt(&lease, &info));
         lease.sign_hybrid(&hybrid).unwrap();
         assert!(verify_lease_receipt(&lease, &info));
@@ -711,6 +709,9 @@ mod tests {
             signature_hex: String::new(),
             size_bytes: data.len() as u64,
         };
+        receipt.sign_legacy(&ed);
+        assert!(!receipt.signature_hex.starts_with("cvpq1:"));
+        assert!(verify_pos_receipt(&receipt, &info, &proof));
         receipt.sign_hybrid(&hybrid).unwrap();
         assert!(verify_pos_receipt(&receipt, &info, &proof));
         receipt.size_bytes += 1;

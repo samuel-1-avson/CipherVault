@@ -1,12 +1,16 @@
 //! OperatorState: Lease issuance, renewal, and ownership.
 
 use super::*;
+use crate::receipt_suite::ReceiptSuite;
 
 impl OperatorState {
     fn persist_lease(&self, mut receipt: LeaseReceipt) -> Result<LeaseReceipt, String> {
-        receipt
-            .sign_hybrid(&self.hybrid_signing_key)
-            .map_err(|e| e.to_string())?;
+        match self.receipt_suite {
+            ReceiptSuite::Legacy => receipt.sign_legacy(&self.signing_key),
+            ReceiptSuite::Hybrid => receipt
+                .sign_hybrid(&self.hybrid_signing_key)
+                .map_err(|e| e.to_string())?,
+        }
         let path = self
             .data_dir
             .join("leases")
