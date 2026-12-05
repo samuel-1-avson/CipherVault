@@ -1,4 +1,4 @@
-# CipherVault 1.0.39 (in preparation)
+# CipherVault 1.0.39
 
 Post-quantum release. It ships CV-PQ-1 (hybrid recovery, signatures and
 receipts), the CipherChain v5 format as a parallel ledger, the recovery-log
@@ -108,13 +108,14 @@ waiting on.
   the required checks on `main` (DCO, "Rust Test Suite (ubuntu-latest)",
   Trivy) cannot pass. All verification for this release is local-only.
 - **Verified locally** (hosted CI is billing-locked, so nothing here was
-  validated by CI). Rust workspace on Windows: `cargo fmt --all -- --check`
-  and `cargo clippy --workspace --all-targets --locked -- -D warnings` are
-  clean; `cargo test --workspace` ran 126 suites with 1,337 passed, 0 failed
-  and 6 ignored, in 7m13s. One earlier run had 1 failure in the
-  timing-sensitive `repair_backfills_under_replicated_object`
-  (`services/operator/tests/swarm_repair.rs`) while the release build ran
-  concurrently; it passed alone in 2s and in the clean full rerun. Three
+  validated by CI). Rust workspace on merged main at 79450e9 (Windows):
+  `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` are
+  clean; `cargo test --workspace` ran 126 suites with 1,343 passed, 0 failed
+  and 6 ignored, in 11m57s. One earlier run overlapped the release build,
+  and the timing-sensitive `repair_backfills_under_replicated_object`
+  (`services/operator/tests/swarm_repair.rs`) failed; it passed alone in 2s
+  and in the clean full rerun. Three
   tests were skipped by name because they hang on this machine for
   environmental reasons: `connect_authenticates_before_enrollment_and_keeps_bound_browser_handoff`,
   `required_mfa_with_null_stdin_exits_without_prompt_or_enrollment` and
@@ -127,7 +128,9 @@ waiting on.
   already on `main`, so this PR does not introduce them. Linux and macOS are
   unverified: the Linux operator is cross-built with zig (8m05, ELF 64-bit)
   and was not run on a real Linux host. The Windows release build produced
-  7 executables and its hashes are recorded in the release PR.
+  7 executables and its hashes are recorded in the release PR. The release
+  assets are signed with release key a5fddec52680cab8 (SHA256SUMS.txt.sig,
+  205 bytes) and published on 2026-12-05.
 
 ---
 
