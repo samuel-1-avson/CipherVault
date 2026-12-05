@@ -176,6 +176,13 @@ enum Commands {
         hardware_token: bool,
 
         #[arg(
+            long,
+            value_parser = ["pq", "legacy"],
+            help = "Vault suite: pq (CV-PQ-1 hybrid Ed25519+ML-DSA-65 / X25519+ML-KEM-768; default for software keys) or legacy (Ed25519/X25519 only; NOT post-quantum; implied by --hardware-token)"
+        )]
+        suite: Option<String>,
+
+        #[arg(
             short = 'i',
             long,
             help = "Automatically import and track secret files discovered in .gitignore"
