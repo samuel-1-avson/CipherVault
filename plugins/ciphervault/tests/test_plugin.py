@@ -119,6 +119,7 @@ def test_all_tools_registered(ctx):
         "ciphervault_secret_generate", "ciphervault_diff",
         "ciphervault_proxy_doctor", "ciphervault_secret_prompt",
         "ciphervault_restore_preview", "ciphervault_doctor",
+        "ciphervault_operator_info",
     }
 
 
@@ -128,7 +129,7 @@ def test_manifest_and_registry_list_the_same_tools(ctx):
     listed = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
     registered = [name for name, *_ in cv._TOOLS]
     assert sorted(listed) == sorted(registered) and len(set(listed)) == len(listed)
-    assert len(listed) == 14
+    assert len(listed) == 15
     readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
     for name in listed:
         assert f"`{name}`" in readme, f"{name} missing from the plugin README"
@@ -1409,6 +1410,46 @@ def test_doctor_tool_reports_degraded_without_failing(ctx, fake_cli):
     assert [c["name"] for c in out["checks"]] == ["vault", "keyring", "operators"]
     assert out["checks"][2]["ok"] is False
     assert out["exit_code"] == 1
+
+
+def test_operator_info_summarizes_mixed_suites(ctx, monkeypatch):
+    endpoints = ("https://op1.example", "https://op2.example")
+    monkeypatch.setattr(cv.policy, "_configured_operators", lambda cwd: endpoints)
+    monkeypatch.setattr(cv.policy, "_is_safe_operator_url", lambda url: True)
+    infos = {
+        endpoints[0]: {"reachable": True, "operator_id": "op1", "binary_version": "1.0.39",
+                       "build_sha": "79450e9", "receipt_suite": "legacy"},
+        endpoints[1]: {"reachable": True, "operator_id": "op2", "binary_version": "1.0.39",
+                       "build_sha": "79450e9", "receipt_suite": "hybrid"},
+    }
+    monkeypatch.setattr(cv, "_fetch_operator_info", lambda url: infos[url])
+    out = json.loads(ctx.tools["ciphervault_operator_info"][1]({}))
+    assert out["success"] is True
+    assert out["reachable"] == 2 and out["total"] == 2
+    assert out["suites"] == ["hybrid", "legacy"] and out["mixed_suites"] is True
+    assert out["hybrid_operators"] == 1 and out["mixed_versions"] is False
+    assert any("1.0.38" in warning for warning in out["warnings"])
+    assert [op["endpoint"] for op in out["operators"]] == list(endpoints)
+
+
+def test_operator_info_refuses_private_and_reports_unreachable(ctx, monkeypatch):
+    endpoints = ("https://op1.example", "http://127.0.0.1:18201")
+    monkeypatch.setattr(cv.policy, "_configured_operators", lambda cwd: endpoints)
+    monkeypatch.setattr(cv.policy, "_is_safe_operator_url", lambda url: url.startswith("https://"))
+    monkeypatch.setattr(cv, "_fetch_operator_info",
+                        lambda url: {"reachable": False, "error": "timed out"})
+    out = json.loads(ctx.tools["ciphervault_operator_info"][1]({}))
+    assert out["success"] is True
+    assert out["reachable"] == 0 and out["total"] == 2
+    assert out["operators"][0]["error"] == "timed out"
+    assert out["operators"][1]["error"].startswith("refused:")
+
+
+def test_operator_info_fails_closed_without_configured_operators(ctx, monkeypatch):
+    monkeypatch.setattr(cv.policy, "_configured_operators", lambda cwd: ())
+    out = json.loads(ctx.tools["ciphervault_operator_info"][1]({}))
+    assert out["success"] is False
+    assert "operators.json" in out["error"]
 
 
 def test_redact_tool_against_fake_cli(ctx, fake_cli):
