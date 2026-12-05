@@ -19,6 +19,7 @@ pub(crate) mod genesis_v5;
 pub(crate) mod hook;
 pub(crate) mod init;
 pub(crate) mod inspect;
+pub(crate) mod legacy_inventory;
 pub(crate) mod mcp;
 pub(crate) mod migrate;
 pub(crate) mod node;
@@ -26,6 +27,7 @@ pub(crate) mod pq_migrate;
 pub(crate) mod project;
 pub(crate) mod push;
 pub(crate) mod recover;
+pub(crate) mod recovery_audit;
 pub(crate) mod recovery_compact;
 pub(crate) mod recovery_expire;
 pub(crate) mod recovery_key;
@@ -314,7 +316,14 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 keep,
                 operator,
                 dry_run,
-            } => recovery_expire::cmd_recovery_expire(kit, keep, operator, dry_run).await,
+                purge_legacy,
+            } => {
+                recovery_expire::cmd_recovery_expire(kit, keep, operator, dry_run, purge_legacy)
+                    .await
+            }
+            RecoverySubcommand::Audit { operator } => {
+                recovery_audit::cmd_recovery_audit(operator).await
+            }
         },
         crate::Commands::AgentLog { sub } => cmd_agent_log(sub).await,
         crate::Commands::Token { sub } => cmd_token(sub).await,
