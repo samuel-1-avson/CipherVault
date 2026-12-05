@@ -21,20 +21,25 @@ waiting on.
     tested.**
   - 1.0.39 clients verify both legacy Ed25519 and hybrid receipts (PR #99),
     so a 1.0.39 client against a 1.0.39 operator works.
-  - **Strategy undecided — the maintainer chooses before tagging:**
-    (a) a coordinated flag day, with every operator and client upgrading
-    together; (b) an operator compatibility path that issues legacy Ed25519
-    receipts to clients that do not signal hybrid support (a code change and
-    its own PR, landing before the tag); or (c) an operator flag that keeps
-    legacy receipts on for a transition window.
+  - **Strategy chosen: (c), an operator transition flag.** 1.0.39 ships
+    `CIPHERVAULT_RECEIPT_SUITE=legacy|hybrid` on the operator, defaulting to
+    `legacy`, so 1.0.38-and-older clients keep pushing through the rollout.
+    Flip to `hybrid` after every client is on 1.0.39; the flag is also the
+    rollback. (a) coordinated flag day is rejected because a push verifies
+    all three replicas, so the first upgraded operator would break every old
+    client; (b) capability negotiation is deferred to 1.0.40 because it is a
+    protocol-visible change and needs its own design.
 - **Rollout order.**
   1. Before upgrading any operator, check every recovery-log locator for a
      `<locator>.pre-compact` or `<locator>.pre-expire` file whose live log is
      missing. 1.0.39 restores one leftover automatically; if both are
      present it fails closed and asks for a fix by hand.
-  2. Upgrade every operator. This also deploys PR #113.
+  2. Upgrade every operator on `legacy` receipts (the 1.0.39 default). This
+     also deploys PR #113.
   3. Upgrade clients.
-  4. Run `ciphervault migrate pq` last. PR #113 must be on every operator
+  4. Flip the operators to `hybrid` and restart them one at a time, checking
+     a push after each. Keep `legacy` as the rollback.
+  5. Run `ciphervault migrate pq` last. PR #113 must be on every operator
      before any client migrates.
 - **Post-quantum (CV-PQ-1).** Hybrid Ed25519 + ML-DSA-65 signatures and
   X25519 + ML-KEM-768 key encapsulation, with the classical halves kept so a
@@ -46,6 +51,13 @@ waiting on.
   receipts, and transparency checkpoints carry Ed25519 + ML-DSA-65. The v4
   chain keeps Ed25519 and its wire format; v5/CV-PQ-1 is a separate chain
   and suite.
+- **Operator receipt-suite transition flag (PR #125).**
+  `CIPHERVAULT_RECEIPT_SUITE`
+  selects `legacy` (bare Ed25519) or `hybrid` (`cvpq1:`) receipts for leases,
+  PoS receipts and vouchers. Unset means `legacy` in 1.0.39; an unknown value
+  stops startup. `GET /v1/info` reports `receipt_suite`. While an operator
+  runs `legacy`, receipt authenticity is classical; flip to `hybrid` and
+  restart once clients are current.
 - **What is still not live.** The v5 chain is not live on the fleet: no
   multi-host v5 drill has run, multi-validator anchoring still uses the v4
   path, and nothing in code halts v4 production at activation. ADR-017,

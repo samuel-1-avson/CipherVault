@@ -35,9 +35,13 @@ Rollout order:
    `<locator>.pre-compact` or `<locator>.pre-expire` file whose live log is
    missing. 1.0.39 restores one leftover automatically; it fails closed if
    both exist.
-2. Upgrade every operator. This also deploys PR #113.
+2. Upgrade every operator on `legacy` receipts (the 1.0.39 default). This
+   also deploys PR #113.
 3. Upgrade clients.
-4. Run `ciphervault migrate pq` last. PR #113 must be on every operator
+4. Flip the operators to `hybrid` (`CIPHERVAULT_RECEIPT_SUITE=hybrid`) and
+   restart them one at a time, checking a push after each. Keep `legacy` as
+   the rollback.
+5. Run `ciphervault migrate pq` last. PR #113 must be on every operator
    before any client migrates.
 
 ## Operator runtime
