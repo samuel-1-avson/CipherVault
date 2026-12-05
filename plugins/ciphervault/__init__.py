@@ -7,7 +7,8 @@ and test monkeypatches on the top-level plugin module all continue working.
 Surfaces registered (see plugin.yaml):
   tools        ciphervault_status / scan / run / push / recovery_drill / redact /
                audit / env_doctor / secret_generate / diff / proxy_doctor /
-               secret_prompt / restore_preview / doctor / operator_info
+               secret_prompt / restore_preview / doctor / operator_info /
+               pq_preflight
   hooks        on_session_start        (reset posture cache, track session_id)
                pre_llm_call            (inject cached 1-line workspace posture)
                pre_tool_call           (leak guard: blocks secret reads/exfil)
@@ -215,12 +216,14 @@ from .tools import (  # noqa: E402
     _inspect_dotenv_file_in_memory,
     _lint_dotenv_line,
     _parse_example_keys,
+    _pq_preflight_payload,
     _scan_env_references,
     _structured_run_failure,
     _tool_audit,
     _tool_diff,
     _tool_drill,
     _tool_env_doctor,
+    _tool_operator_info,
     _tool_proxy_doctor,
     _tool_push,
     _tool_redact,

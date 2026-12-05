@@ -25,12 +25,13 @@ throwaway vault in about two minutes.
 | `ciphervault_recovery_drill` | Restore kit/shares into a fresh temp dir the tool itself creates, return a **SHA-256 manifest**, then delete that temp dir. Pass `via` (must match the vault's configured operators and pass `tools.url_safety.is_safe_url`; private, loopback, link-local, and metadata hosts are refused) when the vault moved fleets after the kit was printed |
 | `ciphervault_redact` | Mask text with vault-exact + shape redaction before quoting it |
 | `ciphervault_audit` | Tamper-evident agent audit log (hash-chained, domain-separated device-signed, per-vault `audit_hmac.key` caller-authenticated): blocked reads, approval requests, scrubbed results, writes — plus chain verification and output-hash lookup (`check_text`) |
-| `ciphervault_env_doctor` | Zero-knowledge environment & schema diagnostics (`ciphervault env-doctor --json`): compares code env references and `.env.example` against vault keys and detects structural value anomalies (`EMPTY_VALUE`, `WHITESPACE_WRAPPED`, `UNSTRIPPED_QUOTES`, `PLACEHOLDER_VALUE`, `INVALID_URL`, `INVALID_JSON`, `PREFIX_MISMATCH`) even on sealed/shredded vaults without exposing values; `sync_env_example` safely updates `.env.example` |
+| `ciphervault_env_doctor` | Zero-knowledge environment & schema diagnostics (`ciphervault env-doctor --json`): compares code env references and `.env.example` against vault keys and detects structural value anomalies (`EMPTY_VALUE`, `WHITESPACE_WRAPPED`, `UNSTRIPPED_QUOTES`, `PLACEHOLDER_VALUE`, `INVALID_URL`, `INVALID_JSON`, `PREFIX_MISMATCH`) even on sealed/shredded vaults without exposing values; `sync_env_example` safely updates `.env.example`. This is environment/schema diagnostics, not host health; use `ciphervault_doctor` for the local self-check |
 | `ciphervault_secret_generate` | In-vault CSPRNG secret provisioning (`base64url`, `hex`, `uuid`, `alphanumeric`): generates entropy in RAM, tracks and seals into the vault, and returns only `{name, format, length_chars, sha256_prefix, sealed}`. Only inside an existing vault, after Hermes approval; never replaces an existing key unless `overwrite=true` gets its own one-time approval |
 | `ciphervault_diff` | Masked key-level diff between snapshots or against the working tree (`ciphervault diff --json`, never `--reveal`) |
 | `ciphervault_restore_preview` | Read-only preview of restoring one snapshot (`snapshot_id` or `head`) into the active vault workspace (`restore --dry-run --json`): the CLI checks the record signature, epoch key, manifest, chunks, file integrity and destination paths, then lists each file as `create`, `replace` or `unchanged` with its size, plus counts and any uncommitted changes a real restore would need `--force` for. Writes nothing; the user runs the restore |
-| `ciphervault_doctor` | Read-only local self-checks (`doctor --json`): vault opens and reads back (vault ID, tracked count, head), OS keyring round-trip, operator reachability, quorum, anchor freshness, recovery coverage. Returns `status` (`ok`/`degraded`), `failures`, and the named checks. A degraded report is a normal result (the CLI exits nonzero), not a tool error; never secret values |
+| `ciphervault_doctor` | Read-only local self-checks (`doctor --json`): vault opens and reads back (vault ID, tracked count, head), OS keyring round-trip, operator reachability, quorum, anchor freshness, recovery coverage. Returns `status` (`ok`/`degraded`), `failures`, and the named checks. A degraded report is a normal result (the CLI exits nonzero), not a tool error; never secret values. This is host/vault health; for env/schema use `ciphervault_env_doctor` |
 | `ciphervault_operator_info` | Read-only per-operator `GET /v1/info`: `operator_id`, `binary_version`, `build_sha`, `receipt_suite` (`legacy`/`hybrid`), plus a fleet summary and warnings when suites are mixed or hybrid receipts are live (a 1.0.38-or-older client cannot push). Sends no vault data; refuses non-public, unresolvable or redirecting endpoints |
+| `ciphervault_pq_preflight` | **Planning only — never executes.** Reports the vault suite (from `status --json`), whether a legacy → CV-PQ-1 migration is needed, operator reachability/versions/receipt suites, blockers, warnings, and the exact human-run command (`ciphervault migrate pq --vault . --kit <file>`). Never reads or handles the recovery kit |
 | `ciphervault_proxy_doctor` | Dry-run proxy route diagnostic: reports which vault keys map to built-in provider routes vs `.ciphervault/policy.toml` upstreams vs unmapped keys |
 | `ciphervault_secret_prompt` | Out-of-band human secret request: queues requested key metadata in `.ciphervault/pending_secret_prompts.json` for the Hermes desktop Secret Entry Drawer (or reads via hidden TTY `getpass`) so users never paste secrets into chat. Only inside an existing vault, after Hermes approval; the TTY prompt asks again before replacing a key that already exists |
 | `pre_tool_call` hook | **Leak guard:** blocks secret-file/policy reads & writes, secret-dumping CLI commands, secret-shaped payloads to other tools, and git add/commit/push while sprawl violations exist |
@@ -145,7 +146,7 @@ hermes ciphervault doctor
 ```
 
 The catalog installs the version it pins, which can lag this repository (it was
-v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.5 and all 15
+v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.6 and all 16
 tools, copy `plugins/ciphervault/` into `$HERMES_HOME/plugins/ciphervault/`
 (default `~/.hermes`), then run `hermes plugins enable ciphervault`.
 
@@ -308,6 +309,21 @@ versions, and any hybrid operator; the last one is the transition hazard: a
 push verifies every replica, so a single hybrid operator breaks
 1.0.38-or-older clients. The call sends no vault identifiers or data, and it
 refuses non-public, unresolvable or redirecting endpoints.
+
+### PQ suite visibility and preflight (new in v0.8.6)
+
+v0.8.6 consumes the additive `suite` field in `ciphervault status --json`
+(`legacy` or `pq`) and exposes it as `vault_suite` / `vault_suite_supported`
+on `ciphervault_status`. The field ships in a CLI newer than 1.0.39; with the
+pinned 1.0.39 binary the plugin reports `unknown` and says so rather than
+guessing.
+
+`ciphervault_pq_preflight` uses that field plus `ciphervault_operator_info`
+to answer "can this vault migrate?" without touching the kit or running
+anything: it reports whether migration is needed, which operators are
+unreachable or older than 1.0.39, mixed/hybrid receipt warnings, and the exact
+human-run command. `migrate pq` stays a CLI operation because it requires the
+offline recovery kit and re-encrypts every locally retained snapshot.
 
 ## Validate (same check catalog CI runs)
 

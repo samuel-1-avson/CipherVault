@@ -6,12 +6,14 @@ most coverage. Set CV_TEST_BINARY to also run against a real CLI.
 """
 
 import hashlib
+import http.server
 import importlib.util
 import json
 import os
 import re
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -119,7 +121,7 @@ def test_all_tools_registered(ctx):
         "ciphervault_secret_generate", "ciphervault_diff",
         "ciphervault_proxy_doctor", "ciphervault_secret_prompt",
         "ciphervault_restore_preview", "ciphervault_doctor",
-        "ciphervault_operator_info",
+        "ciphervault_operator_info", "ciphervault_pq_preflight",
     }
 
 
@@ -129,7 +131,7 @@ def test_manifest_and_registry_list_the_same_tools(ctx):
     listed = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
     registered = [name for name, *_ in cv._TOOLS]
     assert sorted(listed) == sorted(registered) and len(set(listed)) == len(listed)
-    assert len(listed) == 15
+    assert len(listed) == 16
     readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
     for name in listed:
         assert f"`{name}`" in readme, f"{name} missing from the plugin README"
@@ -1450,6 +1452,153 @@ def test_operator_info_fails_closed_without_configured_operators(ctx, monkeypatc
     out = json.loads(ctx.tools["ciphervault_operator_info"][1]({}))
     assert out["success"] is False
     assert "operators.json" in out["error"]
+
+
+def _operator_payload(**overrides):
+    payload = {
+        "success": True,
+        "reachable": 3,
+        "total": 3,
+        "suites": ["legacy"],
+        "hybrid_operators": 0,
+        "warnings": [],
+        "operators": [
+            {"reachable": True, "operator_id": f"op{i}", "binary_version": "1.0.39",
+             "receipt_suite": "legacy"}
+            for i in (1, 2, 3)
+        ],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_status_reports_vault_suite_when_cli_supports_it(ctx, monkeypatch):
+    monkeypatch.setattr(cv.bridge, "_run_cli_json", lambda args, cwd, **kwargs: {
+        "success": True,
+        "data": {"vault": True, "suite": "pq", "tracked_paths": [], "operators": []},
+        "binary": "test",
+    })
+    out = json.loads(ctx.tools["ciphervault_status"][1]({}))
+    assert out["vault_suite"] == "pq"
+    assert out["vault_suite_supported"] is True
+
+
+def test_status_reports_unknown_suite_for_older_cli(ctx, monkeypatch):
+    monkeypatch.setattr(cv.bridge, "_run_cli_json", lambda args, cwd, **kwargs: {
+        "success": True,
+        "data": {"vault": True, "tracked_paths": [], "operators": []},
+        "binary": "test",
+    })
+    out = json.loads(ctx.tools["ciphervault_status"][1]({}))
+    assert out["vault_suite"] == "unknown"
+    assert out["vault_suite_supported"] is False
+
+
+def test_pq_preflight_legacy_ready():
+    out = cv._pq_preflight_payload({"suite": "legacy"}, _operator_payload())
+    assert out["migration_needed"] is True and out["ready"] is True
+    assert out["blockers"] == []
+    assert "migrate pq" in out["command"]
+
+
+def test_pq_preflight_blocks_old_operator():
+    payload = _operator_payload()
+    payload["operators"][0]["binary_version"] = "1.0.38"
+    out = cv._pq_preflight_payload({"suite": "legacy"}, payload)
+    assert out["ready"] is False
+    assert any("older than 1.0.39" in blocker for blocker in out["blockers"])
+
+
+def test_pq_preflight_already_pq():
+    out = cv._pq_preflight_payload({"suite": "pq"}, _operator_payload())
+    assert out["migration_needed"] is False and out["ready"] is False
+    assert any("already CV-PQ-1" in note for note in out["notes"])
+
+
+def test_pq_preflight_unknown_suite_blocks():
+    out = cv._pq_preflight_payload({}, _operator_payload())
+    assert out["vault_suite"] == "unknown" and out["ready"] is False
+    assert any("predates status.suite" in blocker for blocker in out["blockers"])
+
+
+def test_pq_preflight_hybrid_warns_but_remains_ready():
+    payload = _operator_payload(hybrid_operators=1, warnings=["hybrid receipts are live"])
+    out = cv._pq_preflight_payload({"suite": "legacy"}, payload)
+    assert out["ready"] is True and out["operators"]["hybrid_operators"] == 1
+    assert out["warnings"] == ["hybrid receipts are live"]
+
+
+def test_pq_preflight_tool_fails_without_vault(ctx, monkeypatch):
+    monkeypatch.setattr(cv.bridge, "_run_cli_json", lambda args, cwd, **kwargs: {
+        "success": True, "data": {"vault": False}, "binary": "test",
+    })
+    out = json.loads(ctx.tools["ciphervault_pq_preflight"][1]({}))
+    assert out["success"] is False
+
+
+class _InfoHandler(http.server.BaseHTTPRequestHandler):
+    payload = {"operator_id": "op-live", "binary_version": "1.0.39",
+               "build_sha": "39356a7", "receipt_suite": "hybrid"}
+    redirect = False
+
+    def do_GET(self):
+        if self.redirect:
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+            return
+        body = json.dumps(self.payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def _serve_info(handler_cls):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_port}"
+
+
+def test_fetch_operator_info_against_real_http():
+    server, base = _serve_info(_InfoHandler)
+    try:
+        out = cv._fetch_operator_info(base)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert out["reachable"] is True
+    assert out["operator_id"] == "op-live" and out["receipt_suite"] == "hybrid"
+
+
+def test_fetch_operator_info_refuses_redirect():
+    class _Redirect(_InfoHandler):
+        redirect = True
+
+    server, base = _serve_info(_Redirect)
+    try:
+        out = cv._fetch_operator_info(base)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert out["reachable"] is False
+    assert "302" in out["error"]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CIPHERVAULT_TEST_OPERATOR_URLS"),
+    reason="set CIPHERVAULT_TEST_OPERATOR_URLS to a live operator fleet",
+)
+def test_live_fleet_operator_info():
+    urls = [url.strip() for url in os.environ["CIPHERVAULT_TEST_OPERATOR_URLS"].split(",") if url.strip()]
+    infos = [cv._fetch_operator_info(url) for url in urls]
+    assert infos and all(info["reachable"] for info in infos)
+    assert all(info["receipt_suite"] in ("legacy", "hybrid") for info in infos)
 
 
 def test_redact_tool_against_fake_cli(ctx, fake_cli):
