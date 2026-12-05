@@ -140,6 +140,8 @@ impl OperatorState {
 
         // Verify incoming record against authority
         let mut is_authorized = false;
+        // Set when the record is a same-root v1 -> CV-PQ-1 genesis transition.
+        let mut pq_genesis_transition = false;
 
         // 1. GenesisRecord: must be signed by the recovery authority. A v2
         // genesis may transition an existing v1 locator when its CVSP Ed25519
@@ -160,6 +162,7 @@ impl OperatorState {
                         .unwrap_or(false);
                         if pq_suite && existing_pk.len() == 32 && same_root {
                             is_authorized = true;
+                            pq_genesis_transition = true;
                         }
                     }
                     None => is_authorized = true,
@@ -315,7 +318,12 @@ impl OperatorState {
                     None
                 };
 
-                let is_trusted_caller = recovery_ed_key.as_ref() == Some(c_pk)
+                // A same-root PQ genesis is signed by the recovery authority
+                // itself, like a first genesis (never caller-checked). `migrate
+                // pq` sends it from the new device's session, which only the
+                // next record, the PQ certificate, can authorize.
+                let is_trusted_caller = pq_genesis_transition
+                    || recovery_ed_key.as_ref() == Some(c_pk)
                     || authorized_device_pks.contains(c_pk)
                     || newly_certified_pk.as_ref() == Some(c_pk);
                 if !is_trusted_caller {
