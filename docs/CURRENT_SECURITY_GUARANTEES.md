@@ -72,6 +72,7 @@ and [ADR-015](adr/015-post-quantum-hybrid-cryptography.md):
 - **What an anchor proves:** a solo anchor (this device is the only validator) is tamper-evident against anyone without this device's key, not independent third-party evidence. Multi-validator fleet anchoring does not commit yet, because operators do not cast votes.
 - **Block time:** only v1 and v4+ block times are signed. v2/v3 times are reported as unsigned.
 - **Operators:** catch-up history and peer-supplied genesis sets are untrusted: a replica accepts history only if it contains its own tip and derives the same validator set there. Ledger writes are atomic (temp file, fsync, rename).
+- **Replica agreement (ADR-022, proposed):** a v1-v4 block hash covers its certificate, so a hub commits or adopts a block above genesis only when every member has signed it. Sets of three or fewer members are unchanged, because their quorum is every member. Larger v4 sets stall while any member is down, and no v4 set tolerates a member that signs a proposal twice. The ledger, the light client and `verify-anchor` still accept any quorum.
 
 Open findings are tracked in [`audit/CIPHERCHAIN_REVIEW_2026-11-19.md`](audit/CIPHERCHAIN_REVIEW_2026-11-19.md).
 
