@@ -118,7 +118,7 @@ def test_all_tools_registered(ctx):
         "ciphervault_audit", "ciphervault_env_doctor",
         "ciphervault_secret_generate", "ciphervault_diff",
         "ciphervault_proxy_doctor", "ciphervault_secret_prompt",
-        "ciphervault_restore_preview",
+        "ciphervault_restore_preview", "ciphervault_doctor",
     }
 
 
@@ -128,7 +128,7 @@ def test_manifest_and_registry_list_the_same_tools(ctx):
     listed = [line.strip()[2:] for line in block.splitlines() if line.strip().startswith("- ")]
     registered = [name for name, *_ in cv._TOOLS]
     assert sorted(listed) == sorted(registered) and len(set(listed)) == len(listed)
-    assert len(listed) == 13
+    assert len(listed) == 14
     readme = (PLUGIN_DIR / "README.md").read_text(encoding="utf-8")
     for name in listed:
         assert f"`{name}`" in readme, f"{name} missing from the plugin README"
@@ -1342,6 +1342,14 @@ if args[:2] == ["agent-log", "verify"]:
     print(json.dumps({"ok": True, "entries": 1, "head_hash": "ab12", "first_bad_id": None})); raise SystemExit(0)
 if args[:2] == ["agent-log", "check"]:
     print(json.dumps({"found": True, "entry_id": 1, "tool": "terminal", "decision": "scrubbed_result"})); raise SystemExit(0)
+if args[:2] == ["doctor", "--json"]:
+    print(json.dumps({"status": "degraded", "failures": 1, "checks": [
+        {"name": "vault", "ok": True, "detail": "vault=" + "1" * 64 + " tracked=1 head=none"},
+        {"name": "keyring", "ok": True, "detail": "round-trip ok (test)"},
+        {"name": "operators", "ok": False, "detail": "unreachable"},
+        {"name": "not_a_check", "ok": True, "detail": "must be dropped"},
+    ]}))
+    raise SystemExit(1)
 if args[:1] == ["failure-with-json"]:
     print(json.dumps({"status": "failed", "exit_code": 7, "stdout": "fake progress"}))
     print("child exited 7", file=sys.stderr); raise SystemExit(7)
@@ -1373,6 +1381,16 @@ def test_status_against_fake_cli(ctx, fake_cli):
     out = json.loads(ctx.tools["ciphervault_status"][1]({}))
     assert out["success"] is True
     assert out["data"]["tracked_paths"] == [".env"]
+
+
+def test_doctor_tool_reports_degraded_without_failing(ctx, fake_cli):
+    out = json.loads(ctx.tools["ciphervault_doctor"][1]({}))
+    assert out["success"] is True
+    assert out["status"] == "degraded"
+    assert out["failures"] == 1 and out["degraded"] is True
+    assert [c["name"] for c in out["checks"]] == ["vault", "keyring", "operators"]
+    assert out["checks"][2]["ok"] is False
+    assert out["exit_code"] == 1
 
 
 def test_redact_tool_against_fake_cli(ctx, fake_cli):

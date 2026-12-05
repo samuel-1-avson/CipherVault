@@ -29,6 +29,7 @@ throwaway vault in about two minutes.
 | `ciphervault_secret_generate` | In-vault CSPRNG secret provisioning (`base64url`, `hex`, `uuid`, `alphanumeric`): generates entropy in RAM, tracks and seals into the vault, and returns only `{name, format, length_chars, sha256_prefix, sealed}`. Only inside an existing vault, after Hermes approval; never replaces an existing key unless `overwrite=true` gets its own one-time approval |
 | `ciphervault_diff` | Masked key-level diff between snapshots or against the working tree (`ciphervault diff --json`, never `--reveal`) |
 | `ciphervault_restore_preview` | Read-only preview of restoring one snapshot (`snapshot_id` or `head`) into the active vault workspace (`restore --dry-run --json`): the CLI checks the record signature, epoch key, manifest, chunks, file integrity and destination paths, then lists each file as `create`, `replace` or `unchanged` with its size, plus counts and any uncommitted changes a real restore would need `--force` for. Writes nothing; the user runs the restore |
+| `ciphervault_doctor` | Read-only local self-checks (`doctor --json`): vault opens and reads back (vault ID, tracked count, head), OS keyring round-trip, operator reachability, quorum, anchor freshness, recovery coverage. Returns `status` (`ok`/`degraded`), `failures`, and the named checks. A degraded report is a normal result (the CLI exits nonzero), not a tool error; never secret values |
 | `ciphervault_proxy_doctor` | Dry-run proxy route diagnostic: reports which vault keys map to built-in provider routes vs `.ciphervault/policy.toml` upstreams vs unmapped keys |
 | `ciphervault_secret_prompt` | Out-of-band human secret request: queues requested key metadata in `.ciphervault/pending_secret_prompts.json` for the Hermes desktop Secret Entry Drawer (or reads via hidden TTY `getpass`) so users never paste secrets into chat. Only inside an existing vault, after Hermes approval; the TTY prompt asks again before replacing a key that already exists |
 | `pre_tool_call` hook | **Leak guard:** blocks secret-file/policy reads & writes, secret-dumping CLI commands, secret-shaped payloads to other tools, and git add/commit/push while sprawl violations exist |
@@ -143,14 +144,14 @@ hermes ciphervault doctor
 ```
 
 The catalog installs the version it pins, which can lag this repository (it was
-v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.2 and all 13
+v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.3 and all 14
 tools, copy `plugins/ciphervault/` into `$HERMES_HOME/plugins/ciphervault/`
 (default `~/.hermes`), then run `hermes plugins enable ciphervault`.
 
 In Hermes Desktop, open **CipherVault: vault status** from the command
 palette, then **Add secret**. The **Destination file** picker follows the
 app's theme, supports keyboard navigation, and shows the exact file path
-before you save. The save and seal behavior is unchanged in v0.8.2.
+before you save. The save and seal behavior is unchanged since v0.8.2.
 
 ### Snapshot history, restore preview, and watcher health (new in v0.8.0)
 
@@ -272,6 +273,26 @@ secrets:
     enabled: true
     vault_path: C:/path/to/project   # where .ciphervault/ lives
 ```
+
+### Self-check and post-quantum vaults (new in v0.8.3)
+
+v0.8.3 adds `ciphervault_doctor`, a read-only wrapper for `ciphervault doctor
+--json` (vault, keyring, operators, quorum, anchors, recovery coverage). It
+returns `status`, `failures`, and the named checks; `degraded` is a normal
+result, not a tool error.
+
+1.0.39 also makes CV-PQ-1 available. The plugin pins that release and works
+with both vault suites, but it deliberately does **not** create or migrate
+vaults:
+
+- `ciphervault init --suite pq` and `ciphervault migrate pq --kit <file>` are
+  interactive CLI operations. `migrate pq` needs the offline recovery kit,
+  re-encrypts every locally retained snapshot, and refuses `--purge-legacy`.
+- Fleet order: upgrade every operator on `legacy` receipts (the 1.0.39
+  default) first, then clients, then flip operators to `hybrid`, then run
+  `migrate pq` last. A 1.0.38-or-older client cannot push to an operator
+  running `hybrid` receipts; see `docs/POST_QUANTUM_ROLLOUT.md` in the
+  CipherVault repository.
 
 ## Validate (same check catalog CI runs)
 
