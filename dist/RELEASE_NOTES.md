@@ -5,16 +5,21 @@ receipts), the CipherChain v5 format as a parallel ledger, the recovery-log
 fix for COMPACT-01, and the CLI flags the Hermes plugin 0.8.0/0.8.1 were
 waiting on.
 
-- **⚠ Compatibility break — 1.0.39 is a flag day with 1.0.38 in both
-  directions.**
-  - **1.0.38-or-older clients cannot push to a 1.0.39 operator.** The 1.0.39
-    operator signs leases, PoS and vouchers as hybrid `cvpq1:<hex>`. The
-    v1.0.38 `LeaseReceipt::verify` hex-decodes `signature_hex` directly
-    (`crates/storage/src/types.rs:149`), so `cvpq1:` fails as invalid hex;
-    `crates/storage/src/pool.rs:288-294` then returns `None` for that
-    operator, dropping it from quorum, and readback is unverified. Every push
-    from a CLI at 1.0.38 or older fails against a 1.0.39 operator. **Found by
-    code reading of the v1.0.38 sources; not run end to end.**
+- **⚠ Compatibility break — 1.0.39 is a flag day with 1.0.38 once the
+  operator receipt suite is `hybrid`.**
+  - **1.0.38-or-older clients cannot push to a 1.0.39 operator running
+    `hybrid` receipts.** The operator then signs leases, PoS and vouchers as
+    hybrid `cvpq1:<hex>`. The v1.0.38 `LeaseReceipt::verify` hex-decodes
+    `signature_hex` directly (`crates/storage/src/types.rs:149`), so `cvpq1:`
+    fails as invalid hex; `crates/storage/src/pool.rs:288-294` then returns
+    `None` for that operator, dropping it from quorum, and readback is
+    unverified. **Confirmed in a local 3-operator demo on 2026-12-05:** the
+    same 1.0.38 client pushed 3/3 against those operators on `legacy`
+    (exit 0, 0.12 s) and 0/3 on `hybrid` (exit 1, quorum deficit); same
+    client, same vault, same operators, only the receipt suite changed. The
+    old client prints no decode error, only the 0/3 quorum deficit. On the
+    1.0.39 default (`legacy`), a 1.0.38 client pushes normally (3/3,
+    exit 0), measured in the same demo.
   - **1.0.39 PQ clients against 1.0.38-or-older operators** are expected to
     be rejected, because `init` now defaults software-key vaults to the PQ
     suite and old operators do not understand PQ records. **Inferred, not
@@ -119,7 +124,14 @@ waiting on.
   tests were skipped by name because they hang on this machine for
   environmental reasons: `connect_authenticates_before_enrollment_and_keeps_bound_browser_handoff`,
   `required_mfa_with_null_stdin_exits_without_prompt_or_enrollment` and
-  `cli_exports_pinned_inventory_consumable_after_restart`. Hermes plugin 267
+  `cli_exports_pinned_inventory_consumable_after_restart`. A disposable
+  three-operator 1.0.39 cluster (build 79450e9) was also run on Windows
+  localhost: 1.0.39 pushed 3/3 in both `legacy` and `hybrid`; 1.0.38 pushed
+  3/3 on `legacy` and 0/3 on `hybrid`; a PQ vault pushed 3/3; `history
+  --json --limit`, `status --json --watcher` and `restore --dry-run --json`
+  all exited 0 with valid payloads. The demo ran with operator strict auth
+  and enrollment disabled (disposable localhost only) and no watcher, so the
+  production auth posture is unverified. Hermes plugin 267
   passed (7 skipped), MCP 14 passed, Hermes Desktop 12/12, dashboard audit
   passed, version check in sync. `cargo deny check` was run (the advisory
   database was reachable) and exits 1 on advisories: `chrono 0.4.45` is

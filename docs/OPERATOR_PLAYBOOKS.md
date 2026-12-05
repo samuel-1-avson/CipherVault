@@ -454,3 +454,8 @@ Order: upgrade every operator on `legacy` first, then clients, then flip the
 operators to `hybrid` and restart them one at a time. Keep `legacy` as the
 rollback: setting it back and restarting restores old-client pushes. Do not
 flip to `hybrid` while any 1.0.38 client still pushes.
+
+Confirmed locally on 2026-12-05 with a disposable three-operator 1.0.39
+cluster (build 79450e9): a 1.0.38 client pushed 3/3 with the fleet on
+`legacy` (exit 0) and 0/3 with the same operators on `hybrid` (exit 1,
+quorum deficit); a 1.0.39 client pushed 3/3 in both modes.
