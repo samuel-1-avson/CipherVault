@@ -1,3 +1,41 @@
+# CipherVault 1.0.40 (in preparation)
+
+Status-report release. `ciphervault status --json` now reports the vault's
+cryptographic suite, so tooling can tell a legacy vault from CV-PQ-1 without
+guessing. Additive: no protocol, format, receipt or operator change;
+`PROTOCOL_VERSION` stays 4.
+
+- **Vault suite in `status --json`.** New `suite` field: `legacy`
+  (Ed25519/X25519), `pq` (CV-PQ-1), or `null` in the no-vault JSON. The human
+  status report prints `Suite: legacy|pq`. Every other field in the gutter
+  contract is unchanged.
+- **Hermes plugin.** Plugin 0.8.6 consumes the field (`vault_suite` /
+  `vault_suite_supported`) and its `ciphervault_pq_preflight` tool uses it.
+  The plugin pin moves to 1.0.40 in the follow-up re-pin PR once the assets
+  exist; until then, 0.8.6 against 1.0.39 reports `unknown` instead of
+  guessing.
+- **Compatibility.** 1.0.39's receipt-suite flag day is unchanged. A 1.0.38
+  client still cannot push to a 1.0.39+ operator running `hybrid` receipts;
+  the operator default remains `legacy`.
+- **Verified locally** (hosted CI is billing-locked; every job runs 0 steps,
+  so nothing here was validated by CI). Rust workspace on this tree
+  (Windows): `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` are
+  clean; `cargo test --workspace --locked --no-fail-fast -j 2` ran 125
+  suites with 1,343 passed, 0 failed and 6 ignored in 28m28s. The
+  timing-sensitive `pq_purge_drill` target hung for over 15 minutes with no
+  CPU progress and was killed; the same test passed standalone in 7.06s in
+  the rerun. Three tests were skipped by name for environmental
+  reasons: `connect_authenticates_before_enrollment_and_keeps_bound_browser_handoff`,
+  `required_mfa_with_null_stdin_exits_without_prompt_or_enrollment` and
+  `cli_exports_pinned_inventory_consumable_after_restart`. Hermes plugin 281
+  passed (8 skipped; one is the opt-in live-fleet test), MCP 14 passed, Hermes
+  Desktop 12/12, dashboard audit passed, version check in sync. Linux and
+  macOS are cross-built and were not run on real hosts. The release assets
+  are signed with the release key and published after the tag.
+
+---
+
 # CipherVault 1.0.39
 
 Post-quantum release. It ships CV-PQ-1 (hybrid recovery, signatures and
