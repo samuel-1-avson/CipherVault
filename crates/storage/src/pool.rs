@@ -6,12 +6,18 @@ use crate::topology::OperatorTopology;
 use crate::types::LeaseReceipt;
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Default per-operator object concurrency for replication pipelines.
 pub const DEFAULT_OBJECT_CONCURRENCY: usize = 4;
 /// Upper bound for per-operator object concurrency (`push --concurrency`).
 pub const MAX_OBJECT_CONCURRENCY: usize = 32;
+/// Default number of objects a read path (`pull`, `recover`, `run`) fetches
+/// at once with [`MultiOperatorPool::fetch_objects_from_any`]: N missing
+/// objects cost ⌈N/8⌉ round trips instead of N (WP7 in
+/// `docs/LOW_LATENCY_DECISION.md`).
+pub const DEFAULT_FETCH_CONCURRENCY: usize = 8;
 /// Default replicas required by `replicate_and_verify` when the caller
 /// passes no explicit count (`push --replicas`, `repair --replicas`).
 /// Matches the documented 3-operator topology (compose, docs, tests).
@@ -70,6 +76,15 @@ fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
          Once it fills, pushes fail and no new head can be published; retire old snapshots or \
          compact the log before that happens."
     );
+}
+
+/// The distinct CIDs of `cids`, in the order each first appears.
+fn distinct_in_order(cids: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let mut seen = std::collections::HashSet::with_capacity(cids.len());
+    cids.iter()
+        .copied()
+        .filter(|cid| seen.insert(*cid))
+        .collect()
 }
 
 pub struct MultiOperatorPool {
@@ -699,6 +714,99 @@ impl MultiOperatorPool {
         })
     }
 
+    /// Fetches every object in `cids` with at most `concurrency` reads in
+    /// flight, so N objects cost ⌈N/concurrency⌉ round trips instead of N.
+    ///
+    /// Each object goes through [`Self::fetch_object_from_any`], so the
+    /// nearby-tier preference and the per-copy digest check are unchanged.
+    /// The result holds one `(cid, bytes)` per distinct CID, in the order
+    /// each CID first appears in `cids`, whatever order the reads finish in.
+    ///
+    /// All or nothing: the first CID that no operator can serve with a
+    /// matching digest fails the whole call, and reads still in flight are
+    /// dropped. `concurrency` is clamped to 1..=[`MAX_OBJECT_CONCURRENCY`];
+    /// callers normally pass [`DEFAULT_FETCH_CONCURRENCY`].
+    pub async fn fetch_objects_from_any(
+        &self,
+        cids: &[[u8; 32]],
+        concurrency: usize,
+    ) -> Result<Vec<([u8; 32], Vec<u8>)>, StorageError> {
+        let cids = distinct_in_order(cids);
+        let mut fetched = Vec::with_capacity(cids.len());
+        let mut failure = None;
+        self.fetch_bounded(&cids, concurrency, |index, outcome| match outcome {
+            Ok(bytes) => {
+                fetched.push((index, bytes));
+                ControlFlow::Continue(())
+            }
+            Err(error) => {
+                failure = Some(error);
+                ControlFlow::Break(())
+            }
+        })
+        .await;
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        fetched.sort_unstable_by_key(|(index, _)| *index);
+        Ok(fetched
+            .into_iter()
+            .map(|(index, bytes)| (cids[index], bytes))
+            .collect())
+    }
+
+    /// Like [`Self::fetch_objects_from_any`], but a failed CID does not stop
+    /// the others: every distinct CID gets its own outcome, in first-seen
+    /// order. For callers that tolerate misses, such as `run` counting the
+    /// chunks it still lacks.
+    pub async fn fetch_each_object_from_any(
+        &self,
+        cids: &[[u8; 32]],
+        concurrency: usize,
+    ) -> Vec<([u8; 32], Result<Vec<u8>, StorageError>)> {
+        let cids = distinct_in_order(cids);
+        let mut outcomes = Vec::with_capacity(cids.len());
+        self.fetch_bounded(&cids, concurrency, |index, outcome| {
+            outcomes.push((index, outcome));
+            ControlFlow::Continue(())
+        })
+        .await;
+        outcomes.sort_unstable_by_key(|(index, _)| *index);
+        outcomes
+            .into_iter()
+            .map(|(index, outcome)| (cids[index], outcome))
+            .collect()
+    }
+
+    /// Runs [`Self::fetch_object_from_any`] for each CID with at most
+    /// `concurrency` reads in flight, handing `(index into cids, outcome)` to
+    /// `on_outcome` as reads finish. Stops when `on_outcome` breaks,
+    /// dropping the reads still in flight.
+    async fn fetch_bounded(
+        &self,
+        cids: &[[u8; 32]],
+        concurrency: usize,
+        mut on_outcome: impl FnMut(usize, Result<Vec<u8>, StorageError>) -> ControlFlow<()>,
+    ) {
+        let limit = concurrency.clamp(1, MAX_OBJECT_CONCURRENCY);
+        let mut queued = cids.iter().enumerate();
+        let mut in_flight = FuturesUnordered::new();
+        loop {
+            while in_flight.len() < limit {
+                let Some((index, cid)) = queued.next() else {
+                    break;
+                };
+                in_flight.push(async move { (index, self.fetch_object_from_any(cid).await) });
+            }
+            let Some((index, outcome)) = in_flight.next().await else {
+                return;
+            };
+            if on_outcome(index, outcome).is_break() {
+                return;
+            }
+        }
+    }
+
     async fn first_verified_object(
         clients: Vec<OperatorClient>,
         cid: &[u8; 32],
@@ -784,5 +892,12 @@ mod tests {
         assert!(verify_pos_receipt(&receipt, &info, &proof));
         receipt.size_bytes += 1;
         assert!(!verify_pos_receipt(&receipt, &info, &proof));
+    }
+
+    #[test]
+    fn batch_fetch_order_is_first_appearance_without_duplicates() {
+        let (a, b, c) = ([3u8; 32], [1u8; 32], [2u8; 32]);
+        assert_eq!(distinct_in_order(&[a, b, a, c, b]), vec![a, b, c]);
+        assert!(distinct_in_order(&[]).is_empty());
     }
 }
