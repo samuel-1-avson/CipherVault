@@ -233,7 +233,7 @@ CipherVault is a modular Rust workspace with operating system cryptography, SQLi
 * **Capacitive Touch Presence**: Enforce physical finger touch on the security key before signing snapshot commits (`ciphervault push --touch`).
 
 ### 🖥️ Dual User Interfaces
-* **Interactive Terminal UI (TUI)**: Fast, full-screen terminal interface powered by Ratatui and Crossterm with 6 views: Overview, Files, History, Operators, FastCDC chunk distribution, and Hardware Token telemetry (`ciphervault tui`).
+* **Interactive Terminal UI (TUI)**: Fast, full-screen terminal interface powered by Ratatui and Crossterm with 7 views: Overview, Files, History, Operators, FastCDC chunk distribution, Hardware Token telemetry, and Network Explorer (`ciphervault tui`). The Overview now shows the vault cryptographic suite and a live post-quantum posture panel; Operators shows each node's build and receipt suite.
 * **Embedded Web Dashboard & Explorer**: Self-contained local web dashboard with zero tracking or external CDN dependencies for visually exploring chunk graphs, diffing secrets, and simulating Shamir ceremonies (`ciphervault ui`).
 
 ### ⏱️ Autonomous File Watcher Daemon (`ciphervault watch`)
@@ -479,10 +479,10 @@ Launch the full-screen terminal dashboard:
 ciphervault tui
 ```
 
-* **`[1] Overview`**: Active snapshot head, epoch age, tracked file count, and storage quorum status.
+* **`[1] Overview`**: Active snapshot head, epoch age, tracked file count, storage quorum status, the vault's **Legacy / CV-PQ-1** suite, and a live **Post-Quantum Posture** panel with operator suite/build mix and warnings.
 * **`[2] Files`**: Browse tracked confidential files, byte sizes, and modification timestamps.
 * **`[3] History`**: Interactive snapshot DAG history with commit messages and CIDs.
-* **`[4] Operators`**: Real-time roundtrip latency gauges, healthy/degraded replica states, and PoS status.
+* **`[4] Operators`**: Real-time roundtrip latency gauges, healthy/degraded replica states, PoS status, and each operator's **binary version, build SHA, and receipt suite**.
 * **`[5] FastCDC`**: Content-defined chunk distributions and deduplication efficiency graphs.
 * **`[6] Token`**: Hardware token reader presence, PIV slot status, and touch policies.
 * **`[7] Explorer`**: Public checkpoints, operator reachability, and object replica lookup. Press **`[/]`** to look up a CID or **`[b]`** to browse and search local CipherChain blocks.

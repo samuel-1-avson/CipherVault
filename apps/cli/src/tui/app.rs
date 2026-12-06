@@ -5,6 +5,7 @@ use ciphervault_crypto::hsm::{
     list_pcsc_readers, probe_all as probe_hw_tokens, HardwareSecurityModule, HsmSlot,
     PcscHardwareToken,
 };
+use ciphervault_format::Suite;
 use ciphervault_local_store::AccountStore;
 use ciphervault_snapshot::fastcdc::{config_from_env, fastcdc_chunk, FastCdcConfig, GEAR_MATRIX};
 use std::collections::VecDeque;
@@ -116,6 +117,11 @@ pub struct OperatorHealthItem {
     pub latency_window: VecDeque<u64>,
     pub operator_id: String,
     pub retention_policy: Option<String>,
+    /// Build metadata reported by the operator's public `/v1/info`.
+    pub binary_version: Option<String>,
+    pub build_sha: Option<String>,
+    /// Operator receipt suite (`legacy` or `hybrid`); absent on pre-1.0.39.
+    pub receipt_suite: Option<String>,
     /// Short diagnostic retained for the operator table when a probe fails.
     /// Keeping this separate from `online` prevents a timeout from looking
     /// like a generic/offline state with no actionable explanation.
@@ -505,6 +511,8 @@ pub struct TuiApp {
     /// "no vault here" from a freshly constructed, never-refreshed app).
     pub load_attempted: bool,
     pub vault_id_hex: String,
+    /// Suite selected by the vault genesis; None when the vault is absent or unreadable.
+    pub vault_suite: Option<Suite>,
     pub active_epoch: u64,
     pub head_cid_hex: String,
     pub(crate) backup_status: Option<BackupStatus>,
@@ -639,6 +647,7 @@ impl TuiApp {
             is_initialized: false,
             load_attempted: false,
             vault_id_hex: "Not Initialized".into(),
+            vault_suite: None,
             active_epoch: 0,
             head_cid_hex: "None".into(),
             backup_status: None,
@@ -770,6 +779,7 @@ impl TuiApp {
         match store_result {
             Ok(store) => {
                 self.is_initialized = true;
+                self.vault_suite = store.suite().ok();
                 if let Ok(id) = store.get_vault_id() {
                     self.vault_id_hex = hex::encode(id);
                 }
@@ -853,6 +863,7 @@ impl TuiApp {
             }
             Err(_) => {
                 self.is_initialized = false;
+                self.vault_suite = None;
                 self.vault_id_hex = "Not Initialized (Run 'ciphervault init')".into();
             }
         }
@@ -877,6 +888,9 @@ impl TuiApp {
                     latency_window: VecDeque::new(),
                     operator_id: "--".into(),
                     retention_policy: None,
+                    binary_version: None,
+                    build_sha: None,
+                    receipt_suite: None,
                     last_error: None,
                 })
                 .collect();
@@ -1935,9 +1949,15 @@ impl TuiApp {
                             op.latency_window.pop_front();
                         }
                         op.latency_ms = median_latency(&op.latency_window);
+                        op.binary_version = probe.binary_version;
+                        op.build_sha = probe.build_sha;
+                        op.receipt_suite = probe.receipt_suite;
                     } else {
                         op.latency_window.clear();
                         op.latency_ms = probe.latency_ms;
+                        op.binary_version = None;
+                        op.build_sha = None;
+                        op.receipt_suite = None;
                     }
                     op.last_error = probe.error;
                     if let Some(operator_id) = probe.operator_id {
@@ -2403,6 +2423,9 @@ pub struct OperatorProbeResult {
     latency_ms: u64,
     operator_id: Option<String>,
     retention_policy: Option<String>,
+    binary_version: Option<String>,
+    build_sha: Option<String>,
+    receipt_suite: Option<String>,
     error: Option<String>,
 }
 
@@ -2424,6 +2447,9 @@ async fn probe_operator(client: reqwest::Client, endpoint: String) -> OperatorPr
                 latency_ms: 999,
                 operator_id: None,
                 retention_policy: None,
+                binary_version: None,
+                build_sha: None,
+                receipt_suite: None,
                 error: Some(label.into()),
             };
         }
@@ -2436,6 +2462,9 @@ async fn probe_operator(client: reqwest::Client, endpoint: String) -> OperatorPr
             latency_ms: 999,
             operator_id: None,
             retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
             error: Some(format!("HTTP {}", response.status().as_u16())),
         };
     }
@@ -2451,12 +2480,31 @@ async fn probe_operator(client: reqwest::Client, endpoint: String) -> OperatorPr
             .and_then(|value| value.as_str())
             .map(ToOwned::to_owned)
     });
+    let binary_version = info.as_ref().and_then(|info| {
+        info.get("binary_version")
+            .and_then(|value| value.as_str())
+            .map(ToOwned::to_owned)
+    });
+    let build_sha = info.as_ref().and_then(|info| {
+        info.get("build_sha")
+            .and_then(|value| value.as_str())
+            .map(ToOwned::to_owned)
+    });
+    let receipt_suite = info.as_ref().and_then(|info| {
+        info.get("receipt_suite")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    });
 
     OperatorProbeResult {
         online: true,
         latency_ms,
         operator_id,
         retention_policy,
+        binary_version,
+        build_sha,
+        receipt_suite,
         error: None,
     }
 }
@@ -3061,6 +3109,9 @@ mod tests {
             latency_window: VecDeque::new(),
             operator_id: "--".into(),
             retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
             last_error: None,
         }];
         app.poll_in_flight = true;
@@ -3071,6 +3122,9 @@ mod tests {
                 latency_ms: 5,
                 operator_id: Some("op-b".into()),
                 retention_policy: None,
+                binary_version: None,
+                build_sha: None,
+                receipt_suite: None,
                 error: None,
             }],
         });
@@ -3088,6 +3142,9 @@ mod tests {
                 latency_ms,
                 operator_id: Some("op-a".into()),
                 retention_policy: None,
+                binary_version: None,
+                build_sha: None,
+                receipt_suite: None,
                 error: None,
             }],
         });
@@ -3102,6 +3159,9 @@ mod tests {
             latency_window: VecDeque::new(),
             operator_id: "--".into(),
             retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
             last_error: None,
         }];
         app
@@ -3116,6 +3176,28 @@ mod tests {
         }
         assert_eq!(app.operators[0].latency_ms, 310);
         assert_eq!(app.operators[0].latency_window.len(), LATENCY_WINDOW);
+    }
+
+    #[test]
+    fn operator_poll_records_build_and_receipt_suite() {
+        let mut app = single_operator_app();
+        app.poll_in_flight = true;
+        app.apply_task_out(TuiTaskOut::OperatorsPolled {
+            endpoints: vec!["https://a.example".into()],
+            probes: vec![OperatorProbeResult {
+                online: true,
+                latency_ms: 5,
+                operator_id: Some("op-a".into()),
+                retention_policy: None,
+                binary_version: Some("1.0.40".into()),
+                build_sha: Some("aa1dc3bff0e1".into()),
+                receipt_suite: Some("hybrid".into()),
+                error: None,
+            }],
+        });
+        assert_eq!(app.operators[0].binary_version.as_deref(), Some("1.0.40"));
+        assert_eq!(app.operators[0].build_sha.as_deref(), Some("aa1dc3bff0e1"));
+        assert_eq!(app.operators[0].receipt_suite.as_deref(), Some("hybrid"));
     }
 
     #[test]
@@ -3277,6 +3359,9 @@ mod tests {
                 latency_window: VecDeque::new(),
                 last_error: None,
                 retention_policy: None,
+                binary_version: None,
+                build_sha: None,
+                receipt_suite: None,
             })
             .collect();
         app.select_next(TuiTable::Operators);
