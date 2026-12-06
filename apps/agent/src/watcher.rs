@@ -15,7 +15,7 @@ use ciphervault_format::{
 };
 use ciphervault_local_store::LocalVaultStore;
 use ciphervault_snapshot::{create_snapshot, create_snapshot_with_signer, DeviceSigner};
-use ciphervault_storage::MultiOperatorPool;
+use ciphervault_storage::OperatorConnectionCache;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// Configuration for the background watcher agent.
@@ -52,6 +52,9 @@ pub struct VaultWatcher {
     hash_cache: Arc<Mutex<FileHashCache>>,
     /// Watcher-owned status record; `None` outside `run_loop` and in dry-run.
     status: Option<Arc<crate::status::WatcherStatusWriter>>,
+    /// Operator connections kept across syncs (WP4): each sync gets a fresh
+    /// pool over them, rebuilt when the operator list or pins change.
+    operator_connections: OperatorConnectionCache,
 }
 
 impl VaultWatcher {
@@ -108,6 +111,7 @@ impl VaultWatcher {
             store,
             hash_cache: Arc::new(Mutex::new(baseline)),
             status: None,
+            operator_connections: OperatorConnectionCache::new(),
         })
     }
 
@@ -394,7 +398,9 @@ impl VaultWatcher {
                 self.config.operators.len()
             );
 
-            let pool = MultiOperatorPool::new(self.config.operators.clone());
+            let (pool, _) = self
+                .operator_connections
+                .pool(self.config.operators.clone());
             let wire_objects = self.store.recovery_objects(&recovery_set)?;
             let closure_digest = recovery_set.closure.compute_base_closure_digest()?;
             match pool
@@ -470,7 +476,9 @@ impl VaultWatcher {
 
         let vault_id = self.store.get_vault_id()?;
         let (_, device_sk, _, _) = self.store.get_device_state()?;
-        let pool = MultiOperatorPool::new(self.config.operators.clone());
+        let (pool, _) = self
+            .operator_connections
+            .pool(self.config.operators.clone());
 
         for item in pending {
             let outcome = async {
