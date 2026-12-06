@@ -55,6 +55,10 @@ impl SovereignAnchorClient {
     pub fn new(endpoint_url: String, chain_id: String, trusted_validators: Vec<[u8; 32]>) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(16)
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| Client::new());
         let light_client = SovereignLightClient::new(&chain_id, trusted_validators);

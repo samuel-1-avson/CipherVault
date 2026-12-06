@@ -127,6 +127,15 @@ async fn trace_middleware(
         .and_then(|value| value.to_str().ok())
         .and_then(metrics::parse_trace_id);
     let mut response = next.run(request).await;
+    let elapsed = started.elapsed();
+    if let Ok(value) =
+        axum::http::HeaderValue::from_str(&format!("app;dur={:.3}", elapsed.as_secs_f64() * 1000.0))
+    {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("server-timing"),
+            value,
+        );
+    }
     if let Some(id) = trace_id.as_deref() {
         if let Ok(value) = axum::http::HeaderValue::from_str(id) {
             response
@@ -137,7 +146,7 @@ async fn trace_middleware(
     state.metrics.observe_request(
         route,
         response.status().as_u16(),
-        started.elapsed(),
+        elapsed,
         trace_id.as_deref(),
     );
     response
@@ -556,6 +565,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn info_response_reports_server_timing() {
+        let root = std::env::temp_dir().join(format!("cv-servertiming-{}", rand::random::<u128>()));
+        let state = Arc::new(OperatorState::new(
+            "test".into(),
+            root.clone(),
+            ciphervault_crypto::generate_signing_key(),
+        ));
+        let response = create_router(state)
+            .oneshot(Request::get("/v1/info").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let timing = response
+            .headers()
+            .get("server-timing")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            timing.starts_with("app;dur="),
+            "missing Server-Timing: {timing}"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

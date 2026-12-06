@@ -59,6 +59,64 @@ fn verify_lease_receipt(receipt: &LeaseReceipt, info: &crate::types::OperatorInf
     }
 }
 
+fn is_local_operator_endpoint(endpoint: &str) -> bool {
+    let authority = endpoint
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(endpoint)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        })
+        .unwrap_or(false)
+}
+
+/// Endpoints explicitly labelled `local`/`regional`/`nearby` in
+/// `CIPHERVAULT_OPERATOR_REGIONS` are read-preferred alongside loopback and
+/// private addresses. Writes still replicate across every configured
+/// operator, so this cannot weaken quorum durability.
+fn configured_read_preferred_endpoints() -> std::collections::HashSet<String> {
+    std::env::var("CIPHERVAULT_OPERATOR_REGIONS")
+        .map(|raw| read_preferred_endpoints_from(&raw))
+        .unwrap_or_default()
+}
+
+fn read_preferred_endpoints_from(raw: &str) -> std::collections::HashSet<String> {
+    let mut preferred = std::collections::HashSet::new();
+    for entry in raw.split(';') {
+        let Some((region, endpoints)) = entry.split_once('=') else {
+            continue;
+        };
+        let region = region.trim().to_ascii_lowercase();
+        if !matches!(
+            region.as_str(),
+            "local" | "lan" | "regional" | "region" | "nearby"
+        ) {
+            continue;
+        }
+        for endpoint in endpoints
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+        {
+            preferred.insert(endpoint.trim_end_matches('/').to_string());
+        }
+    }
+    preferred
+}
+
 fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
     if sequence < RECOVERY_LOG_WARN_AT || RECOVERY_LOG_CAPACITY_WARNED.swap(true, Ordering::Relaxed)
     {
@@ -628,18 +686,34 @@ impl MultiOperatorPool {
     }
 
     /// Fetches an object by CID from any available operator in the pool.
+    ///
+    /// Local/private endpoints are tried first (the local-operator path),
+    /// then the full fleet. Writes still replicate across every configured
+    /// operator; this preference only changes which copy satisfies a read.
     pub async fn fetch_object_from_any(&self, cid: &[u8; 32]) -> Result<Vec<u8>, StorageError> {
-        let queries = self.clients.iter().cloned().map(|client| async move {
-            // For public recovery fetch or with open access
-            client.get_object("recovery_anonymous", cid).await
-        });
-        let mut pending: FuturesUnordered<_> = queries.collect();
-        while let Some(result) = pending.next().await {
-            if let Ok(bytes) = result {
-                if ciphervault_format::compute_digest(&bytes) == *cid {
-                    return Ok(bytes);
-                }
+        let preferred_endpoints = configured_read_preferred_endpoints();
+        let local_clients: Vec<OperatorClient> = self
+            .clients
+            .iter()
+            .filter(|client| {
+                is_local_operator_endpoint(client.endpoint())
+                    || preferred_endpoints.contains(client.endpoint().trim_end_matches('/'))
+            })
+            .cloned()
+            .collect();
+        if !local_clients.is_empty() {
+            if let Ok(Some(bytes)) = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                Self::first_verified_object(local_clients, cid),
+            )
+            .await
+            {
+                return Ok(bytes);
             }
+        }
+        let clients = self.clients.to_vec();
+        if let Some(bytes) = Self::first_verified_object(clients, cid).await {
+            return Ok(bytes);
         }
         Err(StorageError::OperatorUnreachable {
             endpoint: "all".into(),
@@ -648,6 +722,25 @@ impl MultiOperatorPool {
                 hex::encode(cid)
             ),
         })
+    }
+
+    async fn first_verified_object(
+        clients: Vec<OperatorClient>,
+        cid: &[u8; 32],
+    ) -> Option<Vec<u8>> {
+        let queries = clients.into_iter().map(|client| async move {
+            // For public recovery fetch or with open access.
+            client.get_object("recovery_anonymous", cid).await
+        });
+        let mut pending: FuturesUnordered<_> = queries.collect();
+        while let Some(result) = pending.next().await {
+            if let Ok(bytes) = result {
+                if ciphervault_format::compute_digest(&bytes) == *cid {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -673,6 +766,27 @@ mod tests {
             operator_hybrid_key_signature_hex: String::new(),
             receipt_suite: String::new(),
         }
+    }
+
+    #[test]
+    fn local_operator_endpoints_are_recognised() {
+        assert!(is_local_operator_endpoint("http://127.0.0.1:8201"));
+        assert!(is_local_operator_endpoint("http://localhost:8201"));
+        assert!(is_local_operator_endpoint("https://[::1]:8201"));
+        assert!(is_local_operator_endpoint("http://192.168.1.12:8201"));
+        assert!(!is_local_operator_endpoint("https://op1.cipherv.online"));
+        assert!(!is_local_operator_endpoint("https://10.example.com:8201"));
+    }
+
+    #[test]
+    fn regional_endpoint_preferences_are_parsed() {
+        let preferred = read_preferred_endpoints_from(
+            "local=http://127.0.0.1:8201/;regional=https://near.example,https://near2.example;offsite=https://far.example",
+        );
+        assert!(preferred.contains("http://127.0.0.1:8201"));
+        assert!(preferred.contains("https://near.example"));
+        assert!(preferred.contains("https://near2.example"));
+        assert!(!preferred.contains("https://far.example"));
     }
 
     #[test]

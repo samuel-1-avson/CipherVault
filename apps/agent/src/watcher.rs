@@ -396,12 +396,13 @@ impl VaultWatcher {
 
             let pool = MultiOperatorPool::new(self.config.operators.clone());
             let wire_objects = self.store.recovery_objects(&recovery_set)?;
+            let closure_digest = recovery_set.closure.compute_base_closure_digest()?;
             match pool
-                .replicate_and_verify(
+                .replicate_and_verify_with_endpoints(
                     &vault_id,
                     &device_sk,
                     &wire_objects,
-                    &recovery_set.closure.compute_base_closure_digest()?,
+                    &closure_digest,
                     recovery_set.closure.total_bytes,
                     90,
                     &recovery_set.locator,
@@ -411,7 +412,7 @@ impl VaultWatcher {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(issued) => {
                     let _ = self.store.mark_upload_completed(&snap_id_arr);
                     if let Some(status) = &self.status {
                         status.synced(Some(&record_cid), "verified", None);
@@ -422,6 +423,13 @@ impl VaultWatcher {
                         &serde_json::json!({
                             "snapshot_id": snapshot_hex,
                             "operators": self.config.operators.len(),
+                            "replicas": issued.len(),
+                            "required_replicas": ciphervault_storage::pool::DEFAULT_REQUIRED_REPLICAS,
+                            "closure_digest_hex": hex::encode(closure_digest),
+                            "endpoints": issued
+                                .iter()
+                                .map(|(endpoint, _)| endpoint.clone())
+                                .collect::<Vec<_>>(),
                         })
                         .to_string(),
                     );
