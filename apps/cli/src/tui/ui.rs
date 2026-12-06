@@ -1412,6 +1412,19 @@ fn render_snapshots_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     frame.render_widget(table, body);
 }
 
+/// Public operators are reached over WAN, so a 200 ms round trip is healthy.
+/// Reserve danger for genuinely slow or lossy paths; 50 ms was a local-only
+/// threshold and made normal internet latency look like an outage.
+fn operator_latency_color(latency_ms: u64) -> Color {
+    if latency_ms < 100 {
+        pal::SUCCESS
+    } else if latency_ms < 350 {
+        pal::WARNING
+    } else {
+        pal::DANGER
+    }
+}
+
 fn operator_suite_label(suite: Option<&str>) -> (&'static str, Color) {
     match suite {
         Some("legacy") => ("legacy", pal::WARNING),
@@ -1459,12 +1472,8 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
             let (status_span, latency_span) = if op.online {
                 let lat_color = if !use_color() {
                     Color::Reset
-                } else if op.latency_ms < 50 {
-                    pal::SUCCESS
-                } else if op.latency_ms < 200 {
-                    pal::WARNING
                 } else {
-                    pal::DANGER
+                    operator_latency_color(op.latency_ms)
                 };
                 (
                     Span::styled("ONLINE", fg(pal::SUCCESS).add_modifier(Modifier::BOLD)),
@@ -1588,6 +1597,10 @@ fn render_operator_detail_flat(frame: &mut Frame, app: &TuiApp, area: Rect) {
                         fg(pal::MUTED),
                     ),
                 ]),
+                Line::from(Span::styled(
+                    "Latency: <100 ms excellent · <350 ms normal WAN · red >350 ms",
+                    fg(pal::FAINT),
+                )),
                 Line::from(vec![
                     Span::styled("Status    ", fg(pal::FAINT)),
                     Span::styled(
@@ -4070,6 +4083,13 @@ mod tests {
         let text = drawn_text(&mut app, 120, 32);
         assert!(text.contains("Mixed receipt suites"), "{text}");
         assert!(text.contains("1 legacy · 1 hybrid"), "{text}");
+    }
+
+    #[test]
+    fn latency_colors_are_wan_aware() {
+        assert_eq!(operator_latency_color(42), pal::SUCCESS);
+        assert_eq!(operator_latency_color(238), pal::WARNING);
+        assert_eq!(operator_latency_color(900), pal::DANGER);
     }
 
     #[test]
