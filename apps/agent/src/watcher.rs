@@ -398,12 +398,14 @@ impl VaultWatcher {
                 self.config.operators.len()
             );
 
-            let (pool, _) = self
+            let (pool, connection_pool_reused) = self
                 .operator_connections
                 .pool(self.config.operators.clone());
             let wire_objects = self.store.recovery_objects(&recovery_set)?;
             let closure_digest = recovery_set.closure.compute_base_closure_digest()?;
-            match pool
+            let head_cbor = to_canonical_cbor(&head)?;
+            let replication_started = Instant::now();
+            let replication = pool
                 .replicate_and_verify_with_endpoints(
                     &vault_id,
                     &device_sk,
@@ -412,12 +414,13 @@ impl VaultWatcher {
                     recovery_set.closure.total_bytes,
                     90,
                     &recovery_set.locator,
-                    &to_canonical_cbor(&head)?,
+                    &head_cbor,
                     &recovery_set.records,
                     ciphervault_storage::pool::DEFAULT_REQUIRED_REPLICAS,
                 )
-                .await
-            {
+                .await;
+            let replication_ms = elapsed_ms(replication_started);
+            match replication {
                 Ok(issued) => {
                     let _ = self.store.mark_upload_completed(&snap_id_arr);
                     if let Some(status) = &self.status {
@@ -436,6 +439,8 @@ impl VaultWatcher {
                                 .iter()
                                 .map(|(endpoint, _)| endpoint.clone())
                                 .collect::<Vec<_>>(),
+                            "replication_ms": replication_ms,
+                            "connection_pool_reused": connection_pool_reused,
                         })
                         .to_string(),
                     );
@@ -476,11 +481,13 @@ impl VaultWatcher {
 
         let vault_id = self.store.get_vault_id()?;
         let (_, device_sk, _, _) = self.store.get_device_state()?;
-        let (pool, _) = self
+        let (pool, connection_pool_reused) = self
             .operator_connections
             .pool(self.config.operators.clone());
 
-        for item in pending {
+        for (index, item) in pending.into_iter().enumerate() {
+            // Later items in this pass ride the first item's connections.
+            let connection_pool_reused = connection_pool_reused || index > 0;
             let outcome = async {
                 let (record, _) = self.store.get_snapshot(&item.snapshot_id)?;
                 if record.compute_record_cid()? != item.record_cid {
@@ -501,6 +508,8 @@ impl VaultWatcher {
                 {
                     bail!("Pending snapshot's retained head has inconsistent bindings");
                 }
+                let head_cbor = to_canonical_cbor(&head)?;
+                let replication_started = Instant::now();
                 pool.replicate_and_verify(
                     &vault_id,
                     &device_sk,
@@ -509,16 +518,16 @@ impl VaultWatcher {
                     recovery_set.closure.total_bytes,
                     90,
                     &recovery_set.locator,
-                    &to_canonical_cbor(&head)?,
+                    &head_cbor,
                     &recovery_set.records,
                     ciphervault_storage::pool::DEFAULT_REQUIRED_REPLICAS,
                 )
                 .await?;
-                Ok::<(), anyhow::Error>(())
+                Ok::<u64, anyhow::Error>(elapsed_ms(replication_started))
             }
             .await;
             match outcome {
-                Ok(()) => {
+                Ok(replication_ms) => {
                     self.store.mark_upload_completed(&item.snapshot_id)?;
                     if let Some(status) = &self.status {
                         status.synced(Some(&item.record_cid), "verified", None);
@@ -527,7 +536,12 @@ impl VaultWatcher {
                     let _ = self.store.record_activity(
                         "WATCH_SYNC_OK",
                         &format!("Watcher replicated pending snapshot {snapshot_hex}"),
-                        &serde_json::json!({ "snapshot_id": snapshot_hex }).to_string(),
+                        &serde_json::json!({
+                            "snapshot_id": snapshot_hex,
+                            "replication_ms": replication_ms,
+                            "connection_pool_reused": connection_pool_reused,
+                        })
+                        .to_string(),
                     );
                     println!(
                         "Agent: Retry succeeded for pending snapshot {}",
@@ -711,6 +725,11 @@ impl VaultWatcher {
         joined??;
         Ok(())
     }
+}
+
+/// Whole milliseconds since `started`, for activity records.
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Reject links in every existing ancestor as well as the final component.

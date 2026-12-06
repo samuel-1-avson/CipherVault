@@ -394,6 +394,8 @@ pub(crate) async fn cmd_push(
             required_replicas,
         )
         .await;
+    // Replication only: the audit anchor below is not part of it.
+    let replication_elapsed = replication_started.elapsed();
     // Normally long finished; stop a warm-up still retrying a dead operator.
     if let Some(warmup) = warmup {
         warmup.abort();
@@ -459,6 +461,8 @@ pub(crate) async fn cmd_push(
                         .iter()
                         .map(|(endpoint, _)| endpoint.clone())
                         .collect::<Vec<_>>(),
+                    "replication_ms": u64::try_from(replication_elapsed.as_millis())
+                        .unwrap_or(u64::MAX),
                 })
                 .to_string(),
             );
@@ -480,7 +484,7 @@ pub(crate) async fn cmd_push(
             }
             println!(
                 "  Replication:    {:.2}s (trace {})",
-                replication_started.elapsed().as_secs_f64(),
+                replication_elapsed.as_secs_f64(),
                 trace_id
             );
         }

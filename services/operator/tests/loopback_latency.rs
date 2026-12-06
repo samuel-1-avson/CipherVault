@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use ciphervault_crypto::generate_signing_key;
 use ciphervault_format::{compute_digest, to_canonical_cbor, GenesisRecord, PROTOCOL_VERSION};
 use ciphervault_operator::{create_router, OperatorState};
-use ciphervault_storage::{MultiOperatorPool, OperatorClient};
+use ciphervault_storage::{MultiOperatorPool, OperatorClient, OperatorConnectionCache};
 use ed25519_dalek::SigningKey;
 
 const INFO_WARM_SAMPLES: usize = 200;
@@ -239,6 +239,21 @@ async fn loopback_operator_latency() {
         push_warm.push(push_once(&pool, 3).await);
     }
     println!("{}", summary("push_3_replicas_reused_pool", &mut push_warm));
+
+    // A fresh pool per push over cached connections: what the watcher agent
+    // pays since WP4 (new per-sync client state, reused TCP connections).
+    let cache = OperatorConnectionCache::new();
+    push_once(&cache.pool(endpoints.clone()).0, 3).await;
+    let mut push_cached = Vec::with_capacity(PUSH_SAMPLES);
+    for _ in 0..PUSH_SAMPLES {
+        let (pool, reused) = cache.pool(endpoints.clone());
+        assert!(reused, "the cache keeps one connection pool");
+        push_cached.push(push_once(&pool, 3).await);
+    }
+    println!(
+        "{}",
+        summary("push_3_replicas_cached_connections", &mut push_cached)
+    );
 
     drop(operators);
 }
