@@ -4,6 +4,8 @@
 //! local store; entries carry paths/decisions/counts, never contents.
 
 use anyhow::{bail, ensure, Result};
+use ciphervault_storage::MultiOperatorPool;
+use futures_util::future::join_all;
 use sha2::Digest;
 use std::io::Write;
 
@@ -54,73 +56,133 @@ fn verify_checkpoint_signature(vk: &ed25519_dalek::VerifyingKey, cp: &AuditCheck
     vk.verify_strict(payload.as_bytes(), &sig).is_ok()
 }
 
-/// Anchors the current audit-chain head to the operator fleet as a
-/// signed, content-addressed checkpoint object, so the receipt lives
-/// outside the agent's control. Returns (operators_confirmed, cid,
-/// entries, head_hash).
-pub(crate) async fn anchor_agent_audit(
-    endpoints: &[String],
-) -> Result<(usize, String, usize, String)> {
-    // All store access happens synchronously here, and the store is
-    // dropped before the first await: the vault store is !Send, so no
-    // borrow of it may be captured by this future.
-    let (bytes, cid, vault_id, device_sk, entries, head_hash) = {
-        let store = get_vault_store()?;
-        let report = store.verify_agent_audit()?;
-        ensure!(report.ok, "audit chain is broken; refusing to anchor");
-        let vault_id = store.get_vault_id()?;
-        let vault_hex = hex::encode(vault_id);
-        let (_, device_sk, _, _) = store.get_device_state()?;
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let payload = checkpoint_payload(&vault_hex, report.entries, &report.head_hash, ts);
-        let signature = hex::encode(ciphervault_crypto::sign_with_domain(
-            &device_sk,
-            AUDIT_CHECKPOINT_SIG_DOMAIN,
-            payload.as_bytes(),
-        ));
-        let checkpoint = AuditCheckpoint {
-            kind: "agent-audit-checkpoint".to_string(),
-            vault_id: vault_hex,
-            entries: report.entries,
-            head_hash: report.head_hash.clone(),
-            created_at_utc: ts,
-            signature,
-        };
-        let bytes = serde_json::to_vec(&checkpoint)?;
-        let cid: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-        (
-            bytes,
-            cid,
-            vault_id,
-            device_sk,
-            report.entries,
-            report.head_hash,
-        )
+/// (operators_confirmed, cid hex, entries, head_hash) of an anchored
+/// audit checkpoint.
+type AnchoredCheckpoint = (usize, String, usize, String);
+
+/// A signed audit checkpoint, ready to store on the operators.
+struct PreparedCheckpoint {
+    bytes: Vec<u8>,
+    cid: [u8; 32],
+    vault_id: [u8; 32],
+    device_sk: ed25519_dalek::SigningKey,
+    entries: usize,
+    head_hash: String,
+}
+
+/// Verifies the local audit chain and signs a checkpoint of its head.
+///
+/// All vault store access happens here, synchronously, and the store is
+/// dropped on return: the vault store is !Send, so no borrow of it may be
+/// captured by the anchoring futures, which call this before their first
+/// await.
+fn prepare_audit_checkpoint() -> Result<PreparedCheckpoint> {
+    let store = get_vault_store()?;
+    let report = store.verify_agent_audit()?;
+    ensure!(report.ok, "audit chain is broken; refusing to anchor");
+    let vault_id = store.get_vault_id()?;
+    let vault_hex = hex::encode(vault_id);
+    let (_, device_sk, _, _) = store.get_device_state()?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let payload = checkpoint_payload(&vault_hex, report.entries, &report.head_hash, ts);
+    let signature = hex::encode(ciphervault_crypto::sign_with_domain(
+        &device_sk,
+        AUDIT_CHECKPOINT_SIG_DOMAIN,
+        payload.as_bytes(),
+    ));
+    let checkpoint = AuditCheckpoint {
+        kind: "agent-audit-checkpoint".to_string(),
+        vault_id: vault_hex,
+        entries: report.entries,
+        head_hash: report.head_hash.clone(),
+        created_at_utc: ts,
+        signature,
     };
-    let pool = configured_operator_pool(endpoints.to_vec());
-    let mut confirmed = 0usize;
-    for client in pool.clients() {
-        if let Ok(token) = client.authenticate(&vault_id, &device_sk).await {
-            if client.put_object(&token, &cid, bytes.clone()).await.is_ok() {
-                confirmed += 1;
-            }
+    let bytes = serde_json::to_vec(&checkpoint)?;
+    let cid: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    Ok(PreparedCheckpoint {
+        bytes,
+        cid,
+        vault_id,
+        device_sk,
+        entries: report.entries,
+        head_hash: report.head_hash,
+    })
+}
+
+/// Authenticates to every operator of `pool` and stores the checkpoint
+/// there, contacting all operators at once, so the anchor costs one
+/// operator's challenge, session and PUT round trips instead of the sum
+/// over the fleet. Best-effort: an operator that fails either step is
+/// skipped. Returns how many operators stored the checkpoint.
+async fn store_checkpoint_on_operators(
+    pool: &MultiOperatorPool,
+    checkpoint: &PreparedCheckpoint,
+) -> usize {
+    let attempts = pool.clients().iter().map(|client| async move {
+        match client
+            .authenticate(&checkpoint.vault_id, &checkpoint.device_sk)
+            .await
+        {
+            Ok(token) => client
+                .put_object(&token, &checkpoint.cid, checkpoint.bytes.clone())
+                .await
+                .is_ok(),
+            Err(_) => false,
         }
-    }
+    });
+    join_all(attempts)
+        .await
+        .into_iter()
+        .filter(|stored| *stored)
+        .count()
+}
+
+/// Stores `checkpoint` on the operators of `pool` and records the anchor
+/// in `audit_checkpoint.json`. Fails when no operator confirmed it.
+async fn anchor_checkpoint(
+    pool: &MultiOperatorPool,
+    checkpoint: PreparedCheckpoint,
+) -> Result<AnchoredCheckpoint> {
+    let confirmed = store_checkpoint_on_operators(pool, &checkpoint).await;
     ensure!(confirmed > 0, "no operator confirmed the audit checkpoint");
+    let cid = hex::encode(checkpoint.cid);
     let record = serde_json::json!({
-        "cid": hex::encode(cid),
-        "entries": entries,
-        "head_hash": head_hash,
+        "cid": cid,
+        "entries": checkpoint.entries,
+        "head_hash": checkpoint.head_hash,
         "operators_confirmed": confirmed,
     });
     std::fs::write(
         get_vault_directory().join("audit_checkpoint.json"),
         serde_json::to_string_pretty(&record)?,
     )?;
-    Ok((confirmed, hex::encode(cid), entries, head_hash))
+    Ok((confirmed, cid, checkpoint.entries, checkpoint.head_hash))
+}
+
+/// Anchors the current audit-chain head to the operator fleet as a
+/// signed, content-addressed checkpoint object, so the receipt lives
+/// outside the agent's control. Builds its own pool for `endpoints`
+/// (`agent-log anchor`); see [`anchor_agent_audit_with_pool`] to reuse
+/// one. Returns (operators_confirmed, cid, entries, head_hash).
+pub(crate) async fn anchor_agent_audit(endpoints: &[String]) -> Result<AnchoredCheckpoint> {
+    let checkpoint = prepare_audit_checkpoint()?;
+    let pool = configured_operator_pool(endpoints.to_vec());
+    anchor_checkpoint(&pool, checkpoint).await
+}
+
+/// [`anchor_agent_audit`] over a pool the caller already holds, so the
+/// anchor rides its open connections: `push` passes the pool it has just
+/// replicated with. The requests carry whatever trace ID and account
+/// identity that pool's clients hold.
+pub(crate) async fn anchor_agent_audit_with_pool(
+    pool: &MultiOperatorPool,
+) -> Result<AnchoredCheckpoint> {
+    let checkpoint = prepare_audit_checkpoint()?;
+    anchor_checkpoint(pool, checkpoint).await
 }
 
 fn sanitize_audit_field(value: &str) -> String {
@@ -419,7 +481,264 @@ pub(crate) async fn cmd_agent_log(sub: AgentLogSubcommand) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ciphervault_storage::invites::{JoinInvite, JoinRefreshResponse, JoinResponse};
+    use ciphervault_storage::transport::BoxFuture;
+    use ciphervault_storage::types::{
+        ChallengeRequest, ChallengeResponse, LeaseListResponse, PendingApprovalChallenge,
+        SessionRequest, SessionResponse,
+    };
+    use ciphervault_storage::vouchers::WriteVoucher;
+    use ciphervault_storage::{
+        LeaseReceipt, MemoryTransport, OperatorClient, OperatorInfo, OperatorTransport,
+        PeerDescriptor, ProofOfStorageReceipt, StorageError,
+    };
     use ed25519_dalek::Signer;
+    use std::sync::Arc;
+
+    /// Wraps a [`MemoryTransport`] and holds every challenge request and
+    /// every object PUT at a barrier shared by all operators of a test
+    /// pool. The barrier opens only once each operator has that request in
+    /// flight, so an anchor that visits operators one at a time never gets
+    /// past the first one.
+    struct LockstepTransport {
+        inner: MemoryTransport,
+        gate: Arc<tokio::sync::Barrier>,
+    }
+
+    impl OperatorTransport for LockstepTransport {
+        fn request_challenge<'a>(
+            &'a self,
+            req: ChallengeRequest,
+        ) -> BoxFuture<'a, Result<ChallengeResponse, StorageError>> {
+            Box::pin(async move {
+                self.gate.wait().await;
+                self.inner.request_challenge(req).await
+            })
+        }
+        fn redeem_session<'a>(
+            &'a self,
+            req: SessionRequest,
+        ) -> BoxFuture<'a, Result<SessionResponse, StorageError>> {
+            self.inner.redeem_session(req)
+        }
+        fn revoke_session<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+            self.inner.revoke_session(token)
+        }
+        fn fetch_info<'a>(&'a self) -> BoxFuture<'a, Result<OperatorInfo, StorageError>> {
+            self.inner.fetch_info()
+        }
+        fn put_object<'a>(
+            &'a self,
+            token: &'a str,
+            cid: &'a [u8; 32],
+            data: Vec<u8>,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            Box::pin(async move {
+                self.gate.wait().await;
+                self.inner.put_object(token, cid, data).await
+            })
+        }
+        fn fetch_object_bytes<'a>(
+            &'a self,
+            token: &'a str,
+            cid: &'a [u8; 32],
+        ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+            self.inner.fetch_object_bytes(token, cid)
+        }
+        fn challenge_object_pos<'a>(
+            &'a self,
+            token: &'a str,
+            cid: &'a [u8; 32],
+            nonce: &'a [u8; 32],
+        ) -> BoxFuture<'a, Result<ProofOfStorageReceipt, StorageError>> {
+            self.inner.challenge_object_pos(token, cid, nonce)
+        }
+        fn commit_lease<'a>(
+            &'a self,
+            token: &'a str,
+            closure_digest: &'a [u8; 32],
+            byte_count: u64,
+            term_days: u32,
+        ) -> BoxFuture<'a, Result<LeaseReceipt, StorageError>> {
+            self.inner
+                .commit_lease(token, closure_digest, byte_count, term_days)
+        }
+        fn renew_lease<'a>(
+            &'a self,
+            token: &'a str,
+            lease_id: &'a str,
+            additional_days: u32,
+            byte_count: u64,
+        ) -> BoxFuture<'a, Result<LeaseReceipt, StorageError>> {
+            self.inner
+                .renew_lease(token, lease_id, additional_days, byte_count)
+        }
+        fn list_leases<'a>(
+            &'a self,
+            token: &'a str,
+            limit: u32,
+        ) -> BoxFuture<'a, Result<LeaseListResponse, StorageError>> {
+            self.inner.list_leases(token, limit)
+        }
+        fn append_recovery_record<'a>(
+            &'a self,
+            token: &'a str,
+            locator: &'a [u8; 32],
+            record_bytes: Vec<u8>,
+        ) -> BoxFuture<'a, Result<u64, StorageError>> {
+            self.inner
+                .append_recovery_record(token, locator, record_bytes)
+        }
+        fn get_recovery_records<'a>(
+            &'a self,
+            locator: &'a [u8; 32],
+        ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, StorageError>> {
+            self.inner.get_recovery_records(locator)
+        }
+        fn expire_recovery<'a>(
+            &'a self,
+            locator: &'a [u8; 32],
+            commitment_bytes: Vec<u8>,
+        ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+            self.inner.expire_recovery(locator, commitment_bytes)
+        }
+        fn announce_peer<'a>(
+            &'a self,
+            descriptor: &'a PeerDescriptor,
+        ) -> BoxFuture<'a, Result<(), StorageError>> {
+            self.inner.announce_peer(descriptor)
+        }
+        fn get_peers<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PeerDescriptor>, StorageError>> {
+            self.inner.get_peers()
+        }
+        fn join_with_invite<'a>(
+            &'a self,
+            descriptor: &'a PeerDescriptor,
+            invite: &'a JoinInvite,
+        ) -> BoxFuture<'a, Result<JoinResponse, StorageError>> {
+            self.inner.join_with_invite(descriptor, invite)
+        }
+        fn refresh_join<'a>(
+            &'a self,
+            descriptor: &'a PeerDescriptor,
+        ) -> BoxFuture<'a, Result<JoinRefreshResponse, StorageError>> {
+            self.inner.refresh_join(descriptor)
+        }
+        fn get_pending_approvals<'a>(
+            &'a self,
+        ) -> BoxFuture<'a, Result<Vec<PendingApprovalChallenge>, StorageError>> {
+            self.inner.get_pending_approvals()
+        }
+        fn issue_voucher<'a>(
+            &'a self,
+            holder_pk_hex: &'a str,
+            quota_bytes: u64,
+            ttl_secs: u64,
+        ) -> BoxFuture<'a, Result<WriteVoucher, StorageError>> {
+            OperatorTransport::issue_voucher(&self.inner, holder_pk_hex, quota_bytes, ttl_secs)
+        }
+        fn set_write_voucher(&self, voucher: Option<WriteVoucher>) {
+            OperatorTransport::set_write_voucher(&self.inner, voucher);
+        }
+    }
+
+    /// A pool with one client per in-memory operator, each speaking
+    /// through the transport `wrap` builds around its operator.
+    fn memory_pool(
+        operators: &[MemoryTransport],
+        wrap: impl Fn(MemoryTransport) -> Arc<dyn OperatorTransport>,
+    ) -> MultiOperatorPool {
+        MultiOperatorPool::from_clients(
+            operators
+                .iter()
+                .enumerate()
+                .map(|(index, operator)| {
+                    OperatorClient::with_transport(
+                        format!("mem://op-{index}"),
+                        wrap(operator.clone()),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn memory_operators(count: usize) -> Vec<MemoryTransport> {
+        (0..count)
+            .map(|index| MemoryTransport::new(format!("op-{index}")))
+            .collect()
+    }
+
+    fn test_checkpoint() -> PreparedCheckpoint {
+        let bytes = br#"{"kind":"agent-audit-checkpoint"}"#.to_vec();
+        PreparedCheckpoint {
+            cid: sha2::Sha256::digest(&bytes).into(),
+            bytes,
+            vault_id: [0x42; 32],
+            device_sk: ciphervault_crypto::generate_signing_key(),
+            entries: 0,
+            head_hash: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_anchor_contacts_every_operator_at_once() {
+        let operators = memory_operators(3);
+        let gate = Arc::new(tokio::sync::Barrier::new(operators.len()));
+        let pool = memory_pool(&operators, |inner| {
+            Arc::new(LockstepTransport {
+                inner,
+                gate: Arc::clone(&gate),
+            }) as Arc<dyn OperatorTransport>
+        });
+        let checkpoint = test_checkpoint();
+
+        // Each operator's challenge, and later each operator's PUT, waits
+        // until all three operators have sent theirs. Visiting operators
+        // one at a time would stall at the first challenge until timeout.
+        let confirmed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            store_checkpoint_on_operators(&pool, &checkpoint),
+        )
+        .await
+        .expect("the anchor must contact all operators concurrently");
+
+        assert_eq!(confirmed, 3);
+        for operator in &operators {
+            assert_eq!(operator.stats().puts, 1);
+            let stored = operator
+                .fetch_object_bytes("recovery_anonymous", &checkpoint.cid)
+                .await
+                .expect("every operator holds the checkpoint");
+            assert_eq!(stored, checkpoint.bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn audit_anchor_is_best_effort_and_needs_one_confirmation() {
+        let operators = memory_operators(3);
+        let pool = memory_pool(&operators, |inner| {
+            Arc::new(inner) as Arc<dyn OperatorTransport>
+        });
+        // One operator refuses authentication, one refuses the PUT.
+        operators[0].set_offline(true);
+        operators[1].set_failing_put(true);
+        assert_eq!(
+            store_checkpoint_on_operators(&pool, &test_checkpoint()).await,
+            1
+        );
+        assert_eq!(operators[2].stats().puts, 1);
+
+        // No confirmation at all fails the anchor before anything is
+        // recorded locally.
+        operators[2].set_offline(true);
+        let error = anchor_checkpoint(&pool, test_checkpoint())
+            .await
+            .expect_err("an anchor no operator confirmed must fail");
+        assert!(
+            error.to_string().contains("no operator confirmed"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn audit_checkpoint_uses_domain_separation_with_legacy_fallback() {

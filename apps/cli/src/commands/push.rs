@@ -433,9 +433,13 @@ pub(crate) async fn cmd_push(
                     "warning: could not clear the completed upload from the pending queue: {e}"
                 ),
             }
-            // Anchor the agent-audit head off-machine with the same
-            // replication round (best-effort: never fail a good push).
-            match crate::commands::anchor_agent_audit(&operators).await {
+            // Anchor the agent-audit head off-machine (best-effort: never
+            // fail a good push). It reuses the replication pool, so its
+            // requests ride the connections replication left open, and
+            // they carry this push's trace ID: the anchor is part of the
+            // command, and each operator already sees it come from the
+            // same vault and device key moments after the push.
+            match crate::commands::anchor_agent_audit_with_pool(&pool).await {
                 Ok((confirmed, _cid, entries, head)) => {
                     println!(
                         "  Audit anchor:   {} entries, head {}… confirmed by {} operator(s)",

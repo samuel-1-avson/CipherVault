@@ -184,9 +184,9 @@ request to one operator needs its own TCP+TLS connection. *(WP4 adds the
 - **Wait for all.** `replicate_and_verify_inner` drains every operator's
   pipeline and only exits early when quorum is already impossible. Latency is
   therefore the *slowest* configured operator, whatever `--replicas` says.
-- **After acknowledgement.** `cmd_push` then calls `anchor_agent_audit`
+- **After acknowledgement.** `cmd_push` then anchors the agent audit log
   (`apps/cli/src/commands/push.rs`), which adds more round trips to the
-  command's wall time.
+  command's wall time (3 since the fix noted under "Other paths" below).
 
 A paused-clock test pins this model
 (`crates/storage/tests/placement_latency.rs`):
@@ -206,14 +206,34 @@ write to production.
 - **Agent (`apps/agent/src/watcher.rs`).** Builds a new `MultiOperatorPool`,
   with new reqwest clients, for every sync (lines 397, 473). Every background
   sync pays a cold handshake to every operator. *(Fixed by WP4.)*
-- **Audit anchor after a push (`apps/cli/src/commands/agent_log.rs`
-  `anchor_agent_audit`).** Found during WP4, not changed by it. After the
-  push is durable, it builds another pool, so new connections, and visits
-  the operators one at a time: handshake, challenge, session and PUT, about
-  5 sequential round trips each, so about 15 × RTT (about 3.6 s at 240 ms)
-  of command wall time. It is outside the durable acknowledgement. Reusing
-  the push's pool and contacting the operators concurrently would bring it
-  to about 3 round trips.
+- **Audit anchor after a push (`apps/cli/src/commands/agent_log.rs`).**
+  Found during WP4 and **fixed after it**, on the same branch.
+  - **Before.** After the push was durable, `anchor_agent_audit` built
+    another pool, so new connections, and visited the operators one at a
+    time: handshake, challenge, session and PUT, about 5 sequential round
+    trips each. That is about 15 × RTT (about 3.6 s at 240 ms) of command
+    wall time, outside the durable acknowledgement.
+  - **Now.** `push` passes the pool it has just replicated with to
+    `anchor_agent_audit_with_pool`. Every operator is authenticated and
+    sent the checkpoint at the same time, over the connections
+    replication left open. That is 3 round trips (challenge, session,
+    PUT) for the slowest operator, about 0.7 s at 240 ms. It is still
+    best-effort and after the acknowledgement. The checkpoint, its CID,
+    the count of confirming operators and `audit_checkpoint.json` are
+    unchanged.
+  - **Trace ID.** The anchor requests now carry the push's trace ID
+    (`X-CipherVault-Trace-Id`); the old fresh pool sent none. Operators use
+    it only for request spans. Each operator already sees the anchor come
+    from the same vault and device key moments after the push, so the ID
+    links nothing new. The account identity is the one the old fresh pool
+    set, because both pools come from `configured_operator_pool`.
+  - **`agent-log anchor`** still builds its own pool, and now also
+    contacts the operators concurrently.
+  - **Tests.** `audit_anchor_contacts_every_operator_at_once` holds each
+    operator's challenge and PUT at a shared barrier, so a sequential
+    anchor would stall. `pull_sync_test` checks that a real push anchors on
+    all 3 loopback operators.
+  - **Not measured** over the WAN.
 - **`pull`/`restore`/`recover`/`run`.** Serve chunks from the local store
   first. A missing chunk is fetched one CID at a time (`restore.rs` 819–827,
   `run/mod.rs` 609–615), so N missing chunks cost N round trips. Each fetch
@@ -629,8 +649,9 @@ verified locally only. Results in §4.2.
     exercised**.
 - **Not done:** the agent does not preconnect, so a sync more than 90 s
   after the previous one still reconnects; it could warm up during its
-  debounce window. The audit anchor after a push still reconnects and runs
-  sequentially (§2).
+  debounce window. The audit anchor after a push, left out of WP4, was
+  fixed after it: it reuses the push's pool and contacts the operators
+  concurrently (§2).
 
 **WP5: Quorum-first acknowledgement with a durable outbox.** Client. 3–5 days.
 - **Files:**
