@@ -1,4 +1,4 @@
-# CipherVault 1.0.40 (in preparation)
+# CipherVault 1.0.40
 
 Status-report release. `ciphervault status --json` now reports the vault's
 cryptographic suite, so tooling can tell a legacy vault from CV-PQ-1 without

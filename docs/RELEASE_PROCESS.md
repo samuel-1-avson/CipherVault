@@ -110,3 +110,4 @@ Checklist:
 |-----|-----------|-------|----------|--------|
 | v1.0.14 | Web still serves 1.0.9; promote deferred to DON production-push Unit 4 | fleet ops | Unit 4 execution | closed 2026-09-24 (`/api/context` = 1.0.14, digests verified) |
 | v1.0.39 | Web still serves 1.0.38 and cloud is not promoted. The release workflow's image jobs ran 0 steps (billing lock), so no 1.0.39 GHCR images exist; promotion also requires cosign signatures whose OIDC issuer is `token.actions.githubusercontent.com`, which only GitHub Actions can mint. | fleet ops | 2026-12-19, or earlier if hosted CI is restored | open — recorded 2026-12-05 |
+| v1.0.40 | Web still serves 1.0.38. The release workflow ran 0 steps under the billing lock, so no 1.0.40 GHCR images exist; promotion needs Actions-minted cosign signatures. | fleet ops | 2026-12-20, or earlier if hosted CI is restored | open — recorded 2026-12-06 |
