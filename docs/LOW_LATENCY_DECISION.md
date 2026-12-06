@@ -1,0 +1,615 @@
+# Low-latency operator path: decision record
+
+- **Status:** Proposed, 2026-12-06. Nothing here is deployed.
+- **Branch:** `feat/low-latency-placement`, based on `feat/tui-quiet-vault` @ `d409d59` (PR #151).
+- **Verification:** local only. CI is billing-locked, so no part of this is production-ready.
+- **Raw data:** [`docs/latency/2026-12-06/`](latency/2026-12-06/), produced by [`scripts/latency/operator_baseline.py`](../scripts/latency/operator_baseline.py).
+
+## 0. Summary
+
+1. **Reads and status are pure distance.** A warm `GET /v1/info` to any public
+   operator costs one round trip: p50 239–240 ms, p95 256–269 ms (n = 100 per
+   operator). The ICMP RTT is 232–241 ms at p50. Server and proxy time cannot
+   be told apart from network jitter (under ~7 ms at p50). A cold request costs
+   about three round trips plus DNS and TLS CPU: p50 788–813 ms, p95 946–964 ms.
+2. **Writes are distance times round trips.** A push is a chain of sequential
+   round trips to each operator. A real minimal push uploads at least 6
+   objects and re-appends 3 bootstrap records, which comes to 14–15 round
+   trips on warm connections and about 19 from a new CLI process. The push
+   waits for *every* configured operator. With today's default of 3 of 3
+   replicas, that means about 3.4–4.6 s per push from this workstation (model;
+   see §2). No TUI or client-tuning change can get under about 14 × RTT.
+3. **Decision.** Move the durable write quorum close to the client. Keep the
+   public fleet for offsite durability.
+   - A **regional pair** in two distinct failure domains becomes the durable
+     write quorum (k = 2).
+   - The **public fleet** becomes asynchronous offsite replication. Its lag is
+     bounded and always reported.
+   - A **local operator** is a read accelerator only. It never counts toward
+     durability.
+4. **What this branch implements.** One placement model (tier plus failure
+   domain) that read preference, quorum accounting and the TUI all share. Under
+   a declared topology, a same-host replica never counts and one failure domain
+   counts once. Without a declared topology, behaviour is unchanged. It is not
+   a latency win by itself. It is the safety prerequisite for quorum-first
+   acknowledgement (WP5), which is the change that cuts write latency.
+5. **The prompt's example SLO "push ack p95 < 100 ms" is revised.** A real
+   3-replica push between operators on this machine's loopback already
+   takes 56 ms at p50 and 72 ms at p95 in a release build (§4.1). That cost
+   is server-side work on the write path, before any network distance. Add
+   14–19 round trips of regional RTT on top, and 100 ms is out of reach with
+   today's protocol. It becomes plausible only after protocol v2 (WP6)
+   reduces both the round-trip count and the per-request server work, with a
+   regional RTT of about 10 ms or less. The interim target is p95 < 400 ms.
+   The regional RTT from this workstation is **not measured yet** (WP2).
+
+## 1. Measured baseline
+
+### Method
+
+| Item | Value |
+| --- | --- |
+| Machine | Windows 11 Pro 10.0.26320, 16 logical CPUs |
+| Network | Wired 1 GbE (Realtek GbE NIC); DNS through the system-configured resolver |
+| Client | `curl 8.23.0 (Windows) Schannel`, built without HTTP/2. Python 3.14.7 harness |
+| Endpoint | `GET https://opN.cipherv.online/v1/info`: public, read-only, 442-byte JSON |
+| Run 1 | 2026-12-06 18:12–18:24 UTC: ICMP, DNS, cold (warm rows from run 1 discarded, see below) |
+| Run 2 | 2026-12-06 18:25–18:33 UTC: warm back-to-back and idle-gap series |
+| Fleet build | `cv-operator-1..3` report `binary_version 1.0.38`, `build_sha fa94580` in `/v1/info` (read 2026-12-06). Zones us-central1-a, us-central1-b, us-east1-b per `scripts/gcp/deploy-operators.sh` |
+
+Exact commands, as the harness runs them:
+
+```text
+# cold: one process per request, 1 s apart, 30 per operator
+curl.exe -sS -w "%{json}\n" -o NUL https://op1.cipherv.online/v1/info
+# warm back-to-back: one process, 101 URLs on one connection (first row = connection setup)
+curl.exe -sS -w "%{json}\n" -o NUL <url> -o NUL <url> ... (x101)
+# warm with idle gaps: same, spaced by --rate (3 s = TUI default poll; 30 s; 100 s)
+curl.exe -sS -w "%{json}\n" --rate 20/m -o NUL <url> ... (x21)
+# resolver: nslookup op1.cipherv.online (x10, timed by the harness)
+# network RTT: ping -n 30 op1.cipherv.online
+```
+
+The first harness run passed one `-o NUL` for 101 URLs. curl then wrote every
+later response body to stdout, which corrupted the timing lines, so only the
+first row of each warm series survived. Those warm rows were discarded and the
+warm phase re-run (run 2) with one `-o NUL` per URL. The cold, ICMP and DNS rows
+from run 1 are unaffected: one URL per process.
+
+### Results (milliseconds)
+
+**Network RTT (ICMP, n = 30 each, 0 % loss)**
+
+| Operator | p50 | p95 | p99 | max |
+| --- | ---: | ---: | ---: | ---: |
+| op1 | 240.5 | 253.8 | 258.8 | 260 |
+| op2 | 236.0 | 252.0 | 252.7 | 253 |
+| op3 | 232.0 | 252.0 | 268.3 | 275 |
+
+**Cold request: new process, new TCP + TLS (n = 30 each)**
+
+| Operator | DNS p50/p95 | TCP p50/p95 | TLS p50/p95 | TTFB after send p50/p95 | Body p50 | **Total p50 / p95 / p99** |
+| --- | --- | --- | --- | --- | ---: | --- |
+| op1 | 20.7 / 132.6 | 232.0 / 266.6 | 298.7 / 365.9 | 245.4 / 315.0 | 0.09 | **813.0 / 961.0 / 981.5** |
+| op2 | 15.2 / 92.3 | 231.5 / 246.3 | 279.5 / 450.3 | 236.2 / 254.5 | 0.08 | **787.6 / 963.9 / 1060.9** |
+| op3 | 17.0 / 97.9 | 228.9 / 247.1 | 298.8 / 481.5 | 232.0 / 253.9 | 0.07 | **798.2 / 946.5 / 1048.7** |
+
+**Warm request: reused connection**
+
+| Operator | Back-to-back (n = 100) p50 / p95 / p99 | 3 s gap (n = 20) p50 / p95 | 30 s gap (n = 4) p50 | 100 s gap (n = 2) p50 | New connections after the first |
+| --- | --- | --- | ---: | ---: | ---: |
+| op1 | 240.0 / 268.5 / 350.5 | 249.0 / 276.8 | 257.4 | 240.4 | 0 |
+| op2 | 239.9 / 255.7 / 258.9 | 245.7 / 274.0 | 259.7 | 244.7 | 0 |
+| op3 | 239.1 / 260.6 / 275.4 | 234.1 / 264.1 | 236.2 | 223.4 | 0 |
+
+**Resolver (nslookup, n = 10 each):** p50 144 / 150 / 165 ms and p95 847 /
+650 / 620 ms (op1 / op2 / op3). These are lookups the OS cache did not serve.
+The remaining A-record TTLs the resolver reported were 226 s, 39 s and 7 s,
+so cached answers expire within minutes.
+
+**Protocol facts:** Responses carry `Via: 1.1 Caddy` and
+`Alt-Svc: h3=":443"; ma=2592000`, and no `Server-Timing`. A TLS handshake
+offering `h2, http/1.1` negotiates **h2** over **TLS 1.3** with a **Let's
+Encrypt** certificate on all three (`alpn.txt`). Neither curl on this machine
+can speak HTTP/2 (`protocol-and-dns.txt`, `git-curl-features.txt`), so the
+HTTP numbers above are HTTP/1.1, which is also what the CLI speaks (see §2).
+
+## 2. Where the time goes
+
+**Cold request ≈ DNS + 3 RTT + TLS CPU.**
+
+Take op1 at p50: 20.7 (DNS) + 232.0 (TCP, one RTT) + 298.7 (TLS 1.3, one RTT
+plus about 60 ms) + 245.4 (request, one RTT) + 0.1 (body) ≈ 797 ms, against a
+measured total of 813 ms.
+
+- **DNS.** About 15–21 ms when the OS cache answers. When it misses, the
+  resolver costs 144–165 ms at p50 and up to 850 ms at p95, and that happens
+  every few minutes because of the short TTLs.
+- **TCP.** One RTT.
+- **TLS.** One RTT plus roughly 45–65 ms. Part of that is Schannel's
+  certificate-chain work on the client. The CLI uses rustls, so its TLS cost
+  is not measured.
+- **Server.** Warm TTFB minus ICMP RTT is −0.5, +3.9 and +7.1 ms (op1, op2,
+  op3). That is within jitter. Caddy plus the operator handler, which signs a
+  fresh identity descriptor on every `/v1/info`, are not a measurable part of
+  WAN latency. Deployed v1.0.38 does not emit `Server-Timing`. The middleware
+  exists only on this branch's base (`services/operator/src/lib.rs`
+  `trace_middleware`), so production handler time is inferred, not observed.
+- **Body.** 0.1 ms.
+
+**Warm request = 1 RTT.** No measurable server cost.
+
+**Connection reuse across the TUI poll.** The TUI polls every 3 s through one
+shared `reqwest::Client` (`apps/cli/src/lib.rs` `DEFAULT_TUI_POLL_MS = 3000`;
+`apps/cli/src/tui/app.rs` `build_operator_http_client`, idle timeout 90 s).
+The server kept idle connections open across 3 s, 30 s and 100 s gaps: zero new
+connections in every warm series. After the first poll the TUI pays one RTT
+per probe, which is the 243–246 ms the TUI shows. The TUI cannot show less
+without a closer operator.
+
+**HTTP version.** The workspace builds reqwest with
+`default-features = false, features = ["json", "rustls-tls"]` (`Cargo.toml`).
+`Cargo.lock` lists no `h2` dependency for reqwest, so the CLI, agent and TUI
+speak **HTTP/1.1 only** even though Caddy offers h2 and h3. Each concurrent
+request to one operator needs its own TCP+TLS connection.
+
+**Write path: sequential round trips per operator** (from
+`crates/storage/src/pool.rs` `replicate_to_single_operator` and
+`authenticate_all`):
+
+| Step | Round trips |
+| --- | --- |
+| Challenge + session (`authenticate_all`, gated on *all* operators) | 2 |
+| `GET /v1/info` (identity pin) | 1 |
+| Per group of `c` objects (default `c` = 4): PoS dedup challenge, then PUT if absent | 2 × ⌈n/c⌉ |
+| Lease commit | 1 |
+| Readback PoS challenge per group (R04, mandatory) | ⌈n/c⌉ |
+| Bootstrap record appends, one at a time (`B` = 3 today: genesis, device certificate, epoch envelope; `crates/local-store/src/db/mod.rs` `prepare_recovery_set_signed`) | B |
+| Head append | 1 |
+| Discovery readback | ≥ 1 |
+
+- **Total, warm connections:** 6 + 3⌈n/c⌉ + B round trips (an upper bound:
+  a group whose objects all pass the dedup challenge skips its PUT round
+  trip). The pinned minimal case (n = 1, B = 1) is 10.
+- **A real minimal push.** It uploads at least 6 objects
+  (`crates/local-store/src/db/mod.rs` `recovery_objects`: snapshot record,
+  manifest, one or more chunks, and the 3 bootstrap records), with B = 3.
+  That is two upload groups: 15 round trips on the first push and 14 later,
+  once the bootstrap records dedup.
+- **New CLI process:** add 2 round trips for TCP+TLS. On HTTP/1.1, add 2 more
+  when the first upload group opens parallel connections. Add DNS on a cache
+  miss.
+- **Wait for all.** `replicate_and_verify_inner` drains every operator's
+  pipeline and only exits early when quorum is already impossible. Latency is
+  therefore the *slowest* configured operator, whatever `--replicas` says.
+- **After acknowledgement.** `cmd_push` then calls `anchor_agent_audit`
+  (`apps/cli/src/commands/push.rs`), which adds more round trips to the
+  command's wall time.
+
+A paused-clock test pins this model
+(`crates/storage/tests/placement_latency.rs`):
+
+- `single_object_push_costs_ten_sequential_round_trips_per_operator`
+- `todays_push_waits_for_the_slowest_operator_even_with_near_replicas`: two
+  5–8 ms replicas plus one 240 ms replica take exactly 10 × 240 ms.
+
+**Implication.** At RTT ≈ 240 ms, a minimal push is about 14–15 × 240 ≈
+3.4–3.6 s on warm connections. A new CLI process pays about 19 × 240 ≈ 4.6 s
+plus DNS and local crypto. This is a model built from the code and the
+measured RTT. No push was run against the public fleet, because that would
+write to production.
+
+**Other paths found on the way:**
+
+- **Agent (`apps/agent/src/watcher.rs`).** Builds a new `MultiOperatorPool`,
+  with new reqwest clients, for every sync (lines 397, 473). Every background
+  sync pays a cold handshake to every operator.
+- **`pull`/`restore`/`recover`/`run`.** Serve chunks from the local store
+  first. A missing chunk is fetched one CID at a time (`restore.rs` 819–827,
+  `run/mod.rs` 609–615), so N missing chunks cost N round trips. Each fetch
+  races every operator, so egress is three times the data.
+- **The primary workstation's own reads do not touch operators.**
+  `ciphervault run` decrypts from the local store when the chunks are present.
+  The remote read path matters for status, for a second device, and for
+  recovery.
+
+## 3. Three latency classes, three budgets
+
+| Class | What it is | What it may wait for |
+| --- | --- | --- |
+| Interactive read / status | `/v1/info`, TUI refresh, object reads for pull/restore | The nearest tier that holds a digest-verified copy |
+| Durable write acknowledgement | `push` returns "durable" | k verified, read-back replicas in k distinct off-host failure domains |
+| Background / offsite replication | The public fleet catching up | Nothing interactive. Lag is bounded, persisted and displayed |
+
+## 4. Options evaluated
+
+| Option | Evidence | Verdict |
+| --- | --- | --- |
+| **Local operator (same host)** | Loopback floor measured below (§4.1). It shares the client's disk, power and theft risk, and the client's local store already holds every chunk of its own snapshots. | **Read accelerator only.** It makes status instant and serves LAN peers. It must never count toward durability (enforced in this branch). On the primary workstation, most of its read benefit is cosmetic. |
+| **LAN operator (another machine, same site)** | Not measured (no second machine). Expect 1–3 ms. | Useful for a second device's pull/restore. It is an independent host but the same site, so declare it with its own domain (`lan@home=`) and do not rely on it for site loss. |
+| **Regional operator pair (nearest cloud/colo)** | Push ≈ (14 to 19) × r, where r is the regional RTT. r is **not measured** (WP2). | **Chosen** for the durable quorum. It needs **two** nodes in distinct failure domains. With one regional node plus offsite, a quorum of two still waits for the offsite RTT. |
+| **GeoDNS** | Clients pin an identity key per endpoint (`MultiOperatorPool::new`, `CIPHERVAULT_OPERATOR_PINS`). One hostname answering as different operators would fail `Operator identity differs from its enrolled key`. | **Rejected** for operator names. Explicit client-side placement (`CIPHERVAULT_OPERATOR_REGIONS`) gives the same choice without breaking pinning. GeoDNS would be acceptable only for a stateless discovery name. |
+| **Anycast** | Operators are stateful. Challenges, sessions, leases and recovery logs are per node. A BGP shift mid-push lands later requests on another node, and quorum accounting would count one "endpoint" whose bytes are on several machines. | **Rejected.** It breaks session state and makes durability counts meaningless. |
+| **HTTP/2** | Caddy offers h2 (ALPN, measured). The CLI's reqwest lacks it. | **Adopt later (WP4).** It saves the extra handshakes of parallel uploads (up to 2 RTT on the first upload group). It does not shorten the 14–15 round-trip critical path. |
+| **HTTP/3 / QUIC** | Caddy advertises `h3`. reqwest's HTTP/3 needs the unstable `reqwest_unstable` cfg. | **Defer.** A 1-RTT combined handshake saves about 1 RTT on a cold connection. **0-RTT is rejected for every write** (challenge, session, PUT, lease, append): early data is replayable. |
+| **TLS session resumption** | TLS 1.3 resumption is still 1 RTT without 0-RTT. Every CLI command is a new process, so the in-memory cache does not survive. | **Marginal.** It saves CPU, not round trips. |
+| **DNS caching** | Misses cost 144–850 ms, and the short TTLs make misses frequent after a few idle minutes. | **Small infra fix (WP8):** raise A-record TTLs. This changes DNS, so it needs approval. Client-side IP pinning is rejected: it bypasses DNS-based rotation and complicates certificates. |
+| **Preconnect / warm-up** | The agent re-handshakes every sync. A CLI push chunks and encrypts before its first request. | **Adopt (WP4).** Keep one pool in the agent. Open connections in parallel with local chunking. Saves 2 RTT (plus DNS) per sync or push when local work overlaps. |
+| **Batching / fewer round trips** | 6 + 3⌈n/c⌉ + B per push. | **Adopt (WP6, protocol v2):** combined put-if-absent with proof of storage, lease commit that returns fresh-nonce readback proofs, ordered batch append with discovery. Target 4–5 round trips. |
+| **Parallel uploads** | Already parallel across operators and within groups of 4. | Keep. On HTTP/1.1 more concurrency means more handshakes. Pair it with HTTP/2. |
+| **Early quorum acknowledgement** | Today the push waits for the slowest operator (pinned by test). | **Adopt (WP5)**, but only with a declared topology, the placement rules of this branch, and a persisted outbox. Never as silent best-effort. |
+| **Async offsite replication** | Operators already backfill ciphertext *objects* among themselves (`services/operator/src/swarm/repair.rs`: target 3, 30 s scan). Leases and recovery-log heads are client-authorized, so only the client can publish them. | **Adopt (WP5)** as a client-side outbox drained by the agent. The DHT repair path helps objects but cannot finish a replica on its own. |
+| **Read caching** | The local store already caches everything this device wrote. | Covered by the local store and a local or LAN operator. No new cache needed. |
+| **`--replicas 2` on today's fleet "for speed"** | The pool still waits for all three operators. All three are about 240 ms away. | **Rejected.** No latency gain, one fewer guaranteed replica. |
+
+### 4.1 Local tier floor (loopback, measured)
+
+`services/operator/tests/loopback_latency.rs` runs three real operators (the
+production `create_router`, real signing, on-disk state) on 127.0.0.1 and
+drives them with the real client over HTTP (no TLS):
+
+```text
+cargo test --locked -p ciphervault-operator --test loopback_latency -- --ignored --nocapture
+```
+
+Results from 2026-12-06 on the same workstation, in milliseconds. The push
+case is one 4 KiB object plus a genesis record and head (10 sequential
+requests per operator), with all 3 replicas required:
+
+| Case | Build | n | p50 | p95 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `/v1/info`, reused connection | release | 200 | 0.37 | 0.53 | 0.71 | 0.88 |
+| `/v1/info`, new TCP connection | release | 50 | 1.32 | 1.75 | 2.06 | 2.15 |
+| Push, fresh pool (what a CLI process pays) | release | 30 | 56.5 | 72.1 | 75.3 | 76.1 |
+| Push, reused pool (what a resident agent pays) | release | 30 | 58.0 | 87.3 | 100.7 | 102.6 |
+| `/v1/info`, reused connection | debug | 200 | 3.13 | 3.69 | 4.31 | 4.59 |
+| Push, fresh pool | debug | 30 | 257.9 | 372.9 | 1404.0 | 1824.5 |
+
+What this shows:
+
+- **Reads on a local tier meet any interactive budget.** Warm reads take
+  under 1 ms; a new connection adds about 1 ms. The < 10 ms local SLO is met
+  with room to spare.
+- **Writes are not free even at zero distance.** Ten sequential requests to
+  three operators take about 56 ms at p50 and 72 ms at p95. That is about
+  5 ms per write request on the critical path, against 0.4 ms for a
+  `/v1/info` round trip. The cost is server-side work in the write handlers
+  (durable storage writes, receipt signing, recovery-log appends). It is
+  **not profiled** here; per-route `Server-Timing` on loopback is the next
+  step (WP6).
+- **Connection reuse barely matters on loopback.** Fresh and reused pools are
+  within noise. On a WAN, each new connection costs 2 RTT, so it does matter
+  there (WP4).
+- **Debug builds overstate everything by roughly 4–8×.** Use only release
+  numbers for SLOs.
+- **Caveats.** The operators ran in the explicit legacy security mode (no
+  enrollment lookups), so production strict-auth handlers will be somewhat
+  slower. All three operators, and the client, shared one machine, one disk
+  and one tokio runtime. The anonymous recovery-read limiter had to be
+  disabled for the bench (§8). An e2-micro-class node has a much slower CPU
+  and disk than this desktop, so its per-request write cost is likely larger
+  and is **not measured**.
+
+## 5. Decision: topology and SLOs
+
+```text
+                         workstation (client)
+            local store = replica 0 · keys and plaintext never leave
+                                 │
+     ┌───────────────────────────┼──────────────────────────────────────┐
+     │ loopback (measured §4.1)  │ LAN (not measured, ~1–3 ms)          │
+     ▼                           ▼                                      │
+ local operator            LAN operator (optional)                      │
+ tier=local                tier=lan, domain=home                        │
+ read cache only,          independent host, same site                  │
+ NEVER counts                                                            │
+                                 │ regional RTT r (NOT measured; need r ≤ 25 ms)
+                 ┌───────────────┴───────────────┐
+                 ▼                               ▼
+          regional A                       regional B
+          tier=regional, domain=metro-a    tier=regional, domain=metro-b
+          └──────── durable write quorum k = 2 (distinct domains) ────────┘
+                                 │ async outbox, lag bounded and shown
+                                 │ WAN RTT 232–241 ms (measured)
+             ┌───────────────────┼───────────────────┐
+             ▼                   ▼                   ▼
+            op1                 op2                 op3
+     us-central1-a        us-central1-b          us-east1-b
+     domain=us-central1   domain=us-central1     domain=us-east1   (offsite)
+```
+
+Declared as (this branch parses it):
+
+```text
+CIPHERVAULT_OPERATOR_REGIONS="local=http://127.0.0.1:8201;regional@metro-a=https://ra.example;regional@metro-b=https://rb.example;us-central1=https://op1.cipherv.online,https://op2.cipherv.online;us-east1=https://op3.cipherv.online"
+```
+
+### SLOs (proposed)
+
+| Path | Target | Why this number |
+| --- | --- | --- |
+| Local status / read, warm | p95 < 10 ms | Measured 0.53 ms warm and 1.75 ms on a new connection (release loopback, §4.1). |
+| Regional read, warm | p95 < 50 ms | One RTT plus about 1 ms. Requires choosing a site with r p95 ≤ 40 ms (WP2). |
+| Durable push ack, today's protocol, k = 2 regional | p95 < 400 ms | About 19 × r (cold CLI) plus the measured write-path floor (72 ms p95 on this desktop; slower on small VMs). Achievable if r p95 ≤ ~15 ms. Interim target. |
+| Durable push ack after protocol v2 (WP6) | p95 < 100 ms | 4–5 RTT plus 2 for setup, plus a write-path floor that v2 must also cut (fewer durable writes and signatures per push). Needs r p95 ≤ ~10 ms. |
+| Offsite replication lag (online client) | p95 < 5 min; warn at 15 min; alarm at 1 h; never silent | The outbox drains on the agent's next tick. A WAN push is about 3–4 s, so minutes leave room for retries. |
+| Cold WAN status (unchanged path) | Reported as is, cold and warm labelled separately | Distance; not a target. |
+
+The prompt's example "push ack p95 < 100 ms with a local/regional quorum" is
+revised. A local replica cannot be part of the durable quorum. With today's
+protocol, even a zero-distance 3-replica push measured 72 ms at p95 (§4.1),
+so 100 ms leaves no room for any regional round trips.
+
+## 6. Quorum and failure domains
+
+**Today.**
+
+- `--replicas` defaults to `DEFAULT_REQUIRED_REPLICAS = 3`, which equals the
+  three configured operators. Any one operator down fails the push, and the
+  snapshot stays queued: zero write fault tolerance.
+- The three "independent replicas" printed by `push` are 2 GCP regions, 1
+  provider, 1 project, 1 administrator, all on e2-micro. They are independent
+  at zone level, not at provider or account level.
+
+**With the decided topology.**
+
+- **Ack rule.** Acknowledge only when k = 2 receipts are verified *and read
+  back* from k distinct off-host failure domains.
+  - Same-host operators never count (implemented in this branch:
+    `OperatorTopology::independent_replicas`, `StorageError::PlacementDeficit`).
+  - Two operators in one declared domain count once (implemented).
+- **Durability window.** From the ack until the first offsite region holds the
+  closure and head, the snapshot exists in three places: the client's local
+  store, regional A and regional B. Losing it requires losing both regional
+  domains *and* the client within that window. The window is bounded by the
+  outbox SLO (p95 < 5 min while online). It grows while the client is offline,
+  and the TUI must show that growth.
+- **Crash and recovery semantics (WP5).**
+  - The outbox entry (endpoint × snapshot) is written to the local store
+    *before* `push` reports durable.
+  - A client crash after the ack resumes from the outbox on the next agent
+    tick or push.
+  - A regional node lost after the ack: the other one still holds the closure,
+    and the outbox or repair restores the count.
+  - If both regional nodes are down, the ack falls back to waiting for offsite
+    receipts: slower but still durable. It never acknowledges on fewer
+    domains.
+
+| Failure | Reads | Durable ack | Offsite |
+| --- | --- | --- | --- |
+| Local operator down | Fall back to regional/offsite after ≤ 250 ms preferred-tier timeout | Unaffected | Unaffected |
+| One regional down | Other regional serves | Waits for the next domain (offsite) | Unaffected |
+| Both regional down | Offsite serves (WAN latency) | Waits for 2 offsite domains (today's latency) | — |
+| One offsite region down | Unaffected | Unaffected | Lag grows for that domain; shown |
+| Client disk lost after ack, before offsite | Restore from regional pair | — | Outbox lost with the disk; regional pair plus DHT object repair hold the data; heads already on the pair |
+| Metro-wide event | Offsite serves | Pick regional domains in different providers or metros to avoid correlated loss | Unaffected |
+
+## 7. Rejected alternatives (summary)
+
+- **Quorum of one, or acknowledging on the local replica:** no independent
+  copy exists at ack time.
+- **Silent "best effort" for the remaining operators:** violates "durability
+  must be explicit". WP5 uses a persisted outbox with a stated window instead.
+- **GeoDNS or anycast for operator hostnames:** breaks identity pinning and
+  stateful sessions; corrupts quorum accounting.
+- **HTTP/3 0-RTT for writes:** replayable.
+- **Persisting session tokens on disk to skip authentication:** credential at
+  rest on the client. The agent may keep sessions in memory.
+- **Client-side DNS bypass or IP pinning:** operational fragility for at most
+  one resolver lookup.
+- **Hiding cold-start costs in the TUI** (for example, showing only warm
+  medians without labelling): the TUI keeps labelling scope, and the server
+  versus network split.
+- **Promoting a "fast" public operator to REGIONAL in the TUI by latency
+  alone:** the pool would not prefer it. This branch removes the 120 ms
+  heuristic so the label matches the client's actual read preference.
+
+## 8. Security, operational and cost trade-offs
+
+- **Zero knowledge:** unchanged. New operators store ciphertext only. Placement
+  changes *where* ciphertext lives, not what it is.
+- **Identity and enrollment:**
+  - Each new node is a new trust anchor. It needs a pinned key
+    (`CIPHERVAULT_OPERATOR_PINS` / operators.json) and device enrollment
+    (`CIPHERVAULT_OPERATOR_REQUIRE_ENROLLMENT=true` on the fleet).
+  - The local operator has its own signing key on disk, and it only holds
+    ciphertext already in the local store.
+  - TLS verification and pinning stay mandatory; nothing in this design
+    relaxes them.
+- **Attack surface:** each regional node adds a public TLS endpoint, a service
+  token, and mesh and witness configuration. Use the same R5c rollout runbook
+  and hardening as op1–op3.
+- **Operations:**
+  - Two more nodes to patch, back up and monitor.
+  - Mesh membership (`scripts/gcp/mesh-node.sh`) and witness settings
+    (`scripts/gcp/set-operator-flags.py`) need updating per membership change.
+  - The fleet validator quorum is still unconfigured (unrelated, unchanged).
+- **Cost:** two more small VMs of the founding-fleet class plus egress for
+  offsite replication. No prices are quoted here because they depend on the
+  provider chosen in WP2.
+- **Rate limits:**
+  - The operator's default HTTP limit is 600 requests/min per client key
+    (`services/operator/src/lib.rs` `DEFAULT_HTTP_RATE_LIMIT_PER_MIN`).
+  - A push issues up to 3n + 6 + B requests per operator. Non-GET 429s
+    (challenge, lease, append) are not retried, so pushes of a few hundred
+    objects within a minute can drop an operator from the quorum.
+  - A second, stricter tier limits anonymous recovery-log reads to 60/min per
+    client key (`DEFAULT_RECOVERY_READ_LIMIT_PER_MIN`). Every push's
+    discovery readback is such a read, so one client can complete at most
+    about 60 pushes per minute per operator. The loopback bench hit this and
+    has to disable the tier.
+  - Protocol v2 batching reduces both.
+- **Observations for the owner (not verified, not probed):**
+  - The deployed Caddy configuration differs from `deploy/gcp/Caddyfile.gcp`.
+    The repository copy uses `tls internal`, while the fleet serves Let's
+    Encrypt certificates.
+  - `/metrics` is loopback-only by peer address
+    (`handlers.rs` `get_metrics`), but Caddy on the same host proxies from
+    127.0.0.1. Unless the deployed Caddyfile blocks the path, `/metrics` may be
+    public. Check with
+    `curl -s -o NUL -w "%{http_code}" https://op1.cipherv.online/metrics`
+    (expect 403 or 404).
+
+## 9. Work packages
+
+Each package lists files, kind, latency effect and how it is measured, tests,
+security impact, and what must be deployed before the next one.
+
+**WP0: Measurement and decision record.** Docs and tooling. **Done in this branch.**
+- **Files:** `scripts/latency/operator_baseline.py`, `scripts/latency/alpn_probe.py`, `docs/latency/2026-12-06/*`, `services/operator/tests/loopback_latency.rs`, this document.
+- **Effect:** none; establishes the baseline and the acceptance harness.
+- **Tests:** loopback bench (ignored by default).
+- **Security:** read-only `/v1/info` GETs; no secrets in data.
+- **Deploy:** nothing.
+
+**WP1: Placement model.** Client. **Done in this branch (the code slice).**
+- **Files and APIs:**
+  - `crates/storage/src/topology.rs`: `OperatorTopology`, `OperatorTier`, `address_tier`.
+  - `crates/storage/src/pool.rs`: `MultiOperatorPool::with_topology` and `topology`; `fetch_object_from_any` uses tiers; quorum adds the placement check.
+  - `crates/storage/src/error.rs`: `PlacementDeficit`.
+  - `apps/cli/src/tui/app.rs`: `operator_scope` uses the shared model.
+- **Effect:** none by itself. It makes WP3 and WP5 safe.
+- **Tests:**
+  - Unit tests in `topology.rs`.
+  - `crates/storage/tests/placement_latency.rs`: placement deficits, historical count unchanged without a topology, tiered reads (local 1 ms → regional 5 ms → offsite 245 ms on the paused clock), the round-trip model.
+  - TUI test `operator_scope_matches_the_pool_read_preference`.
+- **Security:** tightens quorum (opt-in).
+- **Not covered yet:** other replica counters still count operators, not
+  failure domains: `recovery-key backup` (`apps/cli/src/commands/recovery_key.rs`),
+  `audit` (`audit.rs`), and dashboard finality (`dashboard/finality.rs`).
+  They must adopt `OperatorTopology::independent_replicas` before WP5 ships.
+- **Rollback:** unset `CIPHERVAULT_OPERATOR_REGIONS` or revert the commit.
+- **Deploy:** nothing (client only).
+
+**WP2: Measure candidate regional sites.** Research/infra. 0.5 day of work plus a week of elapsed sampling.
+- **Method:** run `operator_baseline.py --hosts <candidate test endpoints>` against temporary endpoints in 3–5 candidate regions or colos. Sample at several times of day for at least 7 days.
+- **Acceptance:** two sites in distinct failure domains (different providers, or same provider in distinct metros) with r p95 ≤ 25 ms.
+- **Needs from the owner:** choice of providers and budget. Temporary endpoints need cloud credentials, which this session does not have.
+- **Deploy:** throwaway test endpoints only.
+
+**WP3: Regional operator pair.** Infrastructure. 2–3 days.
+- **Files:** `scripts/gcp/deploy-operators.sh` (or the chosen provider's equivalent) plus R5c rollout, a Caddy config with ACME, `scripts/gcp/mesh-node.sh`, `scripts/gcp/set-operator-flags.py` (witness), `docs/OPERATOR_PLAYBOOKS.md`.
+- **Steps:** enroll the vault's devices; distribute pins; add to `operators.json`; declare `regional@<domain>=` in the topology.
+- **Effect:** reads served at r. Writes do not improve until WP5, because the push still waits for offsite.
+- **Measure:** `operator_baseline.py` against the new nodes (cold and warm); TUI scope column.
+- **Tests:** restore drill from the regional pair; one-node-down drill; rollback by removing from `operators.json` and the topology (the extra ciphertext copies are harmless).
+- **Security:** two new pinned identities; enrollment on both.
+- **Needs:** cloud credentials, DNS records and TLS for two hostnames, and **explicit owner approval** (production change).
+- **Deploy:** both nodes healthy and meshed before WP5 is enabled.
+
+**WP4: Client connection hygiene.** Client. 1–2 days.
+- **Files:**
+  - `apps/agent/src/watcher.rs`: one long-lived `MultiOperatorPool` / `reqwest::Client` across syncs.
+  - `apps/cli/src/commands/push.rs`: preconnect (`get_info` to every operator) concurrently with chunking and encryption.
+  - `Cargo.toml`: reqwest `http2` feature, which updates `Cargo.lock`.
+- **Effect:**
+  - Minus 2 RTT (about 480 ms WAN) per agent sync when syncs are under 90 s apart.
+  - Minus 2 RTT plus DNS per push when local work overlaps the handshakes.
+  - Minus 2 RTT on multi-object pushes over HTTP/2.
+- **Measure:** add the elapsed replication time to `PUSH_OK` / `WATCH_SYNC_OK` activity JSON; loopback bench `push_3_replicas_reused_pool` against `push_3_replicas_fresh_pool`.
+- **Tests:** a paused-clock test that a reused pool skips handshakes (needs a handshake-cost hook in `DelayTransport`); HTTP/2 conformance leg in `services/operator/tests/transport_conformance.rs`.
+- **Security:** the h2 dependency surface (client side only).
+- **Deploy:** nothing server-side.
+
+**WP5: Quorum-first acknowledgement with a durable outbox.** Client. 3–5 days.
+- **Files:**
+  - `crates/storage/src/pool.rs`: new `replicate_until_durable` returning `(durable receipts, pending endpoints)`; keep `replicate_and_verify` as wait-for-all.
+  - `crates/local-store` (per-endpoint outbox table keyed by snapshot and endpoint, written before the ack).
+  - `apps/cli/src/commands/push.rs`: output "Durable (2/2 regional) · offsite pending 0/3".
+  - `apps/agent/src/watcher.rs`: drain the outbox.
+  - `apps/cli/src/tui/app.rs`: per-endpoint lag.
+- **Enablement:** only with a declared topology. Behind `--ack quorum` until a soak passes; the default stays `--ack all`.
+- **Effect:** ack = the k fastest independent domains, about 14–19 × r instead of 14–19 × 240 ms.
+- **Measure:** paused-clock test (ack at the k-th fastest domain); WAN measurement once WP3 exists.
+- **Tests:**
+  - Crash after ack (outbox persists, drains on restart).
+  - One regional down (ack waits for the offsite domain).
+  - Both regional down.
+  - Placement deficit never acknowledged.
+  - Rollback via `--ack all`.
+- **Security:** the durability window becomes explicit and visible. The placement rules from WP1 are mandatory.
+- **Deploy:** WP3 live.
+
+**WP6: Protocol v2, fewer round trips.** Operator plus client. 1–2 weeks.
+- **Files:** `services/operator/src/{lib.rs,handlers.rs,state/*}`; `crates/storage/src/{transport.rs,client.rs,pool.rs}`; `MemoryTransport`; `services/operator/src/swarm/transport.rs` (P2P leg).
+- **New endpoints (negotiated through `/v1/info` `supported_version`):**
+  - Session issuance that returns the signed identity.
+  - Put-if-absent with a proof-of-storage receipt.
+  - Lease commit that accepts client nonces and returns signed readback proofs.
+  - Ordered batch append that returns sequence numbers and the discovery view.
+- **Effect:** about 14–15 to 4–5 round trips per push. It must also cut the
+  measured write-path floor (about 5 ms per write request on loopback, §4.1)
+  by doing fewer durable writes and signatures per push.
+- **Measure:** first profile the write handlers with per-route
+  `Server-Timing` on loopback. Then the same paused-clock test with the new
+  count, and the loopback bench.
+- **Tests:** dual-transport conformance (HTTP, memory, P2P); a v1 client against a v2 operator and the reverse; replay tests (nonces must stay client-fresh).
+- **Security:**
+  - Readback proofs must use fresh client nonces, so R04 is not weakened.
+  - Batch append must keep per-record authorization and ordering.
+  - No 0-RTT.
+- **Deploy:** v2 on **every** operator before clients prefer it; clients fall back to v1.
+
+**WP7: Parallel chunk fetch for `pull`/`restore`/`recover`/`run`.** Client. 1 day.
+- **Files:** `apps/cli/src/commands/{restore.rs,recover.rs,run/mod.rs}` (bounded `FuturesUnordered`).
+- **Effect:** N to ⌈N/c⌉ round trips for missing chunks.
+- **Tests:** `DelayTransport` paused-clock test; a digest mismatch still fails the restore.
+- **Security:** none. Every chunk stays digest-verified.
+- **Deploy:** nothing.
+
+**WP8: Operational hygiene.** Infra and docs. Half a day.
+- Reconcile the deployed Caddyfile with the repository.
+- Check `/metrics` exposure.
+- Raise A-record TTLs.
+- Ship `Server-Timing` (already on PR #151) in the next operator release, so production handler time is observable.
+- **Needs** owner approval (DNS and fleet changes).
+
+**Order:** WP1 → WP2 → WP3 → WP5 is the critical path that changes physical
+distance and quorum placement. WP4 and WP7 can run in parallel. WP6 comes after
+WP5, to reach the 100 ms target. WP8 at any time.
+
+## 10. Rollout and rollback
+
+- **WP1:** client-only and opt-in. Rollback: unset the variable or revert.
+- **WP3:**
+  - Add the nodes as read-preferred first, with the topology declared but no
+    ack change.
+  - Run a restore drill from the pair, then use them in pushes (still
+    wait-for-all).
+  - Rollback: drop them from `operators.json` and the topology. Their
+    ciphertext copies expire with their leases.
+- **WP5:**
+  - Ship behind `--ack quorum` (default `--ack all`) and soak with the agent
+    for one week, watching outbox lag in the TUI.
+  - Then flip the default only for declared topologies.
+  - Rollback: `--ack all`. Existing outbox entries keep draining.
+- **WP6:**
+  - Operators first (R5c, with rollback images kept as for 1.0.38), then
+    clients, which prefer v2 only when every operator in the quorum
+    advertises it.
+  - Rollback: operators fall back to the previous image; clients use v1
+    automatically.
+
+## 11. Not measured or not proven
+
+- **RTT to any regional site.** No regional node exists. Every regional number
+  above is a formula in r.
+- **Push latency against the public fleet.** Not run, because it writes to
+  production. The round-trip model is pinned by a paused-clock test and by
+  the code; absolute WAN push time is extrapolated, not observed.
+- **LAN tier latency.**
+- **The Rust client's own TLS handshake cost** (rustls) and its HTTP/2 or
+  HTTP/3 behaviour. Measured here with Schannel curl and a Python TLS probe
+  only.
+- **Production handler time.** No `Server-Timing` on v1.0.38, and `/metrics`
+  was deliberately not probed.
+- **Deployed Caddy configuration** (keep-alive and idle timeouts are inferred
+  only from the reuse test: at least 100 s).
+- **Variance.** One 21-minute window, one network, one time of day, one
+  workstation. p99 values from n = 30 are rough, and p95 from n = 10 (DNS) is
+  indicative only.
+- **Agent cold-pool cost.** Established from code, not measured.
+- **The loopback numbers** come from legacy security mode, with all three
+  operators and the client sharing one desktop, one disk and one runtime.
+- **The per-request write cost** (about 5 ms on loopback) is not profiled,
+  and it is not measured on e2-micro-class hardware.

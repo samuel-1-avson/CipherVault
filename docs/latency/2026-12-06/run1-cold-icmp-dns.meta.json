@@ -1,0 +1,82 @@
+{
+  "started_utc": "2026-12-06T18:12:43+00:00",
+  "os": "Windows-11-10.0.26320-SP0",
+  "python": "3.14.7",
+  "cpu_count": 16,
+  "curl_version": [
+    "curl 8.23.0 (Windows) libcurl/8.23.0 Schannel zlib/1.3.2 WinIDN WinLDAP",
+    "Release-Date: 2026-10-14",
+    "Protocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns ldap ldaps mqtt mqtts pop3 pop3s smtp smtps telnet tftp ws wss"
+  ],
+  "path": "/v1/info",
+  "cold_n": 30,
+  "warm_n": 101,
+  "gaps": [
+    [
+      5,
+      13
+    ],
+    [
+      30,
+      5
+    ],
+    [
+      100,
+      3
+    ]
+  ],
+  "active_adapters": "[{\"InterfaceDescription\":\"Realtek Gaming GbE Family Controller\",\"MediaType\":\"802.3\",\"LinkSpeed\":\"1 Gbps\"},{\"InterfaceDescription\":\"Hyper-V Virtual Ethernet Adapter\",\"MediaType\":\"802.3\",\"LinkSpeed\":\"10 Gbps\"}]",
+  "headers": {
+    "op1.cipherv.online": [
+      "HTTP/1.1 200 OK",
+      "Alt-Svc: h3=\":443\"; ma=2592000",
+      "Content-Length: 442",
+      "Content-Type: application/json",
+      "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload",
+      "Via: 1.1 Caddy"
+    ],
+    "op2.cipherv.online": [
+      "HTTP/1.1 200 OK",
+      "Alt-Svc: h3=\":443\"; ma=2592000",
+      "Content-Length: 442",
+      "Content-Type: application/json",
+      "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload",
+      "Via: 1.1 Caddy"
+    ],
+    "op3.cipherv.online": [
+      "HTTP/1.1 200 OK",
+      "Alt-Svc: h3=\":443\"; ma=2592000",
+      "Content-Length: 442",
+      "Content-Type: application/json",
+      "Strict-Transport-Security: max-age=31536000; includeSubDomains; preload",
+      "Via: 1.1 Caddy"
+    ]
+  },
+  "phases": [
+    [
+      "icmp+dns",
+      "2026-12-06T18:13:21+00:00"
+    ],
+    [
+      "cold",
+      "2026-12-06T18:16:07+00:00"
+    ],
+    [
+      "warm_b2b",
+      "2026-12-06T18:17:25+00:00"
+    ],
+    [
+      "warm_gap5s",
+      "2026-12-06T18:18:27+00:00"
+    ],
+    [
+      "warm_gap30s",
+      "2026-12-06T18:20:27+00:00"
+    ],
+    [
+      "warm_gap100s",
+      "2026-12-06T18:23:48+00:00"
+    ]
+  ],
+  "finished_utc": "2026-12-06T18:23:48+00:00"
+}

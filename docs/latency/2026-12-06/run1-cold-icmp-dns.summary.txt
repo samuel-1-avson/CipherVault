@@ -1,0 +1,112 @@
+host                   class                 n metric                   p50       p95       p99       min       max
+op1.cipherv.online     cold                 30 dns_ms                  20.7    132.55    210.01      9.02    239.58
+op1.cipherv.online     cold                 30 tcp_ms                231.98    266.57    293.28     42.04    303.37
+op1.cipherv.online     cold                 30 tls_ms                298.74    365.89    391.98    250.09    402.32
+op1.cipherv.online     cold                 30 ttfb_after_send_ms    245.38    314.98    414.76     224.4    442.45
+op1.cipherv.online     cold                 30 body_ms                 0.09      0.24       0.3      0.07      0.32
+op1.cipherv.online     cold                 30 total_ms              813.02    961.03    981.51    739.66    982.19
+op1.cipherv.online     dns_nslookup         10 total_ms              143.76    847.27   1126.17    100.32    1195.9
+op1.cipherv.online     icmp                 30 total_ms               240.5    253.75    258.84     220.0     260.0
+op1.cipherv.online     icmp_loss_pct         1 total_ms                 0.0       0.0       0.0       0.0       0.0
+op1.cipherv.online     warm_b2b_first        1 dns_ms                 42.99     42.99     42.99     42.99     42.99
+op1.cipherv.online     warm_b2b_first        1 tcp_ms                221.79    221.79    221.79    221.79    221.79
+op1.cipherv.online     warm_b2b_first        1 tls_ms                272.47    272.47    272.47    272.47    272.47
+op1.cipherv.online     warm_b2b_first        1 ttfb_after_send_ms    262.57    262.57    262.57    262.57    262.57
+op1.cipherv.online     warm_b2b_first        1 body_ms                 0.07      0.07      0.07      0.07      0.07
+op1.cipherv.online     warm_b2b_first        1 total_ms              800.02    800.02    800.02    800.02    800.02
+op1.cipherv.online     warm_b2b_first        1 new_connections            1
+op1.cipherv.online     warm_gap100s_first    1 dns_ms                134.48    134.48    134.48    134.48    134.48
+op1.cipherv.online     warm_gap100s_first    1 tcp_ms                123.46    123.46    123.46    123.46    123.46
+op1.cipherv.online     warm_gap100s_first    1 tls_ms                286.37    286.37    286.37    286.37    286.37
+op1.cipherv.online     warm_gap100s_first    1 ttfb_after_send_ms    254.18    254.18    254.18    254.18    254.18
+op1.cipherv.online     warm_gap100s_first    1 body_ms                 0.05      0.05      0.05      0.05      0.05
+op1.cipherv.online     warm_gap100s_first    1 total_ms              798.64    798.64    798.64    798.64    798.64
+op1.cipherv.online     warm_gap100s_first    1 new_connections            1
+op1.cipherv.online     warm_gap30s_first     1 dns_ms                176.66    176.66    176.66    176.66    176.66
+op1.cipherv.online     warm_gap30s_first     1 tcp_ms                  94.4      94.4      94.4      94.4      94.4
+op1.cipherv.online     warm_gap30s_first     1 tls_ms                315.19    315.19    315.19    315.19    315.19
+op1.cipherv.online     warm_gap30s_first     1 ttfb_after_send_ms    262.13    262.13    262.13    262.13    262.13
+op1.cipherv.online     warm_gap30s_first     1 body_ms                 0.07      0.07      0.07      0.07      0.07
+op1.cipherv.online     warm_gap30s_first     1 total_ms              848.55    848.55    848.55    848.55    848.55
+op1.cipherv.online     warm_gap30s_first     1 new_connections            1
+op1.cipherv.online     warm_gap5s_first      1 dns_ms                 79.47     79.47     79.47     79.47     79.47
+op1.cipherv.online     warm_gap5s_first      1 tcp_ms                171.76    171.76    171.76    171.76    171.76
+op1.cipherv.online     warm_gap5s_first      1 tls_ms                245.44    245.44    245.44    245.44    245.44
+op1.cipherv.online     warm_gap5s_first      1 ttfb_after_send_ms    230.11    230.11    230.11    230.11    230.11
+op1.cipherv.online     warm_gap5s_first      1 body_ms                 0.09      0.09      0.09      0.09      0.09
+op1.cipherv.online     warm_gap5s_first      1 total_ms              726.98    726.98    726.98    726.98    726.98
+op1.cipherv.online     warm_gap5s_first      1 new_connections            1
+op2.cipherv.online     cold                 30 dns_ms                 15.23     92.27     345.2      7.05    438.03
+op2.cipherv.online     cold                 30 tcp_ms                231.49     246.3    250.74      0.02    252.43
+op2.cipherv.online     cold                 30 tls_ms                279.53    450.31    555.48    242.64    595.65
+op2.cipherv.online     cold                 30 ttfb_after_send_ms    236.23    254.47    260.79    221.68    263.05
+op2.cipherv.online     cold                 30 body_ms                 0.08      0.16      0.22      0.06      0.23
+op2.cipherv.online     cold                 30 total_ms              787.64    963.91   1060.86    718.98   1099.84
+op2.cipherv.online     dns_nslookup         10 total_ms              150.44    650.39    786.89     106.9    821.01
+op2.cipherv.online     icmp                 30 total_ms               236.0     252.0    252.71     225.0     253.0
+op2.cipherv.online     icmp_loss_pct         1 total_ms                 0.0       0.0       0.0       0.0       0.0
+op2.cipherv.online     warm_b2b_first        1 dns_ms                 47.19     47.19     47.19     47.19     47.19
+op2.cipherv.online     warm_b2b_first        1 tcp_ms                205.91    205.91    205.91    205.91    205.91
+op2.cipherv.online     warm_b2b_first        1 tls_ms                271.08    271.08    271.08    271.08    271.08
+op2.cipherv.online     warm_b2b_first        1 ttfb_after_send_ms    242.41    242.41    242.41    242.41    242.41
+op2.cipherv.online     warm_b2b_first        1 body_ms                 0.09      0.09      0.09      0.09      0.09
+op2.cipherv.online     warm_b2b_first        1 total_ms               766.8     766.8     766.8     766.8     766.8
+op2.cipherv.online     warm_b2b_first        1 new_connections            1
+op2.cipherv.online     warm_gap100s_first    1 dns_ms                121.91    121.91    121.91    121.91    121.91
+op2.cipherv.online     warm_gap100s_first    1 tcp_ms                147.49    147.49    147.49    147.49    147.49
+op2.cipherv.online     warm_gap100s_first    1 tls_ms                297.36    297.36    297.36    297.36    297.36
+op2.cipherv.online     warm_gap100s_first    1 ttfb_after_send_ms     243.1     243.1     243.1     243.1     243.1
+op2.cipherv.online     warm_gap100s_first    1 body_ms                 0.07      0.07      0.07      0.07      0.07
+op2.cipherv.online     warm_gap100s_first    1 total_ms              810.08    810.08    810.08    810.08    810.08
+op2.cipherv.online     warm_gap100s_first    1 new_connections            1
+op2.cipherv.online     warm_gap30s_first     1 dns_ms                113.59    113.59    113.59    113.59    113.59
+op2.cipherv.online     warm_gap30s_first     1 tcp_ms                 156.5     156.5     156.5     156.5     156.5
+op2.cipherv.online     warm_gap30s_first     1 tls_ms                306.33    306.33    306.33    306.33    306.33
+op2.cipherv.online     warm_gap30s_first     1 ttfb_after_send_ms    237.44    237.44    237.44    237.44    237.44
+op2.cipherv.online     warm_gap30s_first     1 body_ms                 0.07      0.07      0.07      0.07      0.07
+op2.cipherv.online     warm_gap30s_first     1 total_ms              814.05    814.05    814.05    814.05    814.05
+op2.cipherv.online     warm_gap30s_first     1 new_connections            1
+op2.cipherv.online     warm_gap5s_first      1 dns_ms                 31.33     31.33     31.33     31.33     31.33
+op2.cipherv.online     warm_gap5s_first      1 tcp_ms                241.78    241.78    241.78    241.78    241.78
+op2.cipherv.online     warm_gap5s_first      1 tls_ms                263.78    263.78    263.78    263.78    263.78
+op2.cipherv.online     warm_gap5s_first      1 ttfb_after_send_ms    225.17    225.17    225.17    225.17    225.17
+op2.cipherv.online     warm_gap5s_first      1 body_ms                 0.07      0.07      0.07      0.07      0.07
+op2.cipherv.online     warm_gap5s_first      1 total_ms              762.24    762.24    762.24    762.24    762.24
+op2.cipherv.online     warm_gap5s_first      1 new_connections            1
+op3.cipherv.online     cold                 30 dns_ms                 17.03     97.92    121.91      5.44    125.65
+op3.cipherv.online     cold                 30 tcp_ms                228.88    247.08    254.96    167.25    257.65
+op3.cipherv.online     cold                 30 tls_ms                298.81    481.52    542.63    233.65    555.44
+op3.cipherv.online     cold                 30 ttfb_after_send_ms     232.0    253.93    261.21    207.76    264.17
+op3.cipherv.online     cold                 30 body_ms                 0.07      0.09      0.18      0.06      0.21
+op3.cipherv.online     cold                 30 total_ms              798.15    946.49   1048.65    672.43   1076.15
+op3.cipherv.online     dns_nslookup         10 total_ms              164.73    620.14    722.72    103.76    748.36
+op3.cipherv.online     icmp                 30 total_ms               232.0     252.0    268.33     212.0     275.0
+op3.cipherv.online     icmp_loss_pct         1 total_ms                 0.0       0.0       0.0       0.0       0.0
+op3.cipherv.online     warm_b2b_first        1 dns_ms                122.09    122.09    122.09    122.09    122.09
+op3.cipherv.online     warm_b2b_first        1 tcp_ms                258.73    258.73    258.73    258.73    258.73
+op3.cipherv.online     warm_b2b_first        1 tls_ms                302.91    302.91    302.91    302.91    302.91
+op3.cipherv.online     warm_b2b_first        1 ttfb_after_send_ms    215.06    215.06    215.06    215.06    215.06
+op3.cipherv.online     warm_b2b_first        1 body_ms                 0.09      0.09      0.09      0.09      0.09
+op3.cipherv.online     warm_b2b_first        1 total_ms              899.02    899.02    899.02    899.02    899.02
+op3.cipherv.online     warm_b2b_first        1 new_connections            1
+op3.cipherv.online     warm_gap100s_first    1 dns_ms                136.37    136.37    136.37    136.37    136.37
+op3.cipherv.online     warm_gap100s_first    1 tcp_ms                121.34    121.34    121.34    121.34    121.34
+op3.cipherv.online     warm_gap100s_first    1 tls_ms                 300.9     300.9     300.9     300.9     300.9
+op3.cipherv.online     warm_gap100s_first    1 ttfb_after_send_ms    239.76    239.76    239.76    239.76    239.76
+op3.cipherv.online     warm_gap100s_first    1 body_ms                 0.08      0.08      0.08      0.08      0.08
+op3.cipherv.online     warm_gap100s_first    1 total_ms              798.57    798.57    798.57    798.57    798.57
+op3.cipherv.online     warm_gap100s_first    1 new_connections            1
+op3.cipherv.online     warm_gap30s_first     1 dns_ms                113.74    113.74    113.74    113.74    113.74
+op3.cipherv.online     warm_gap30s_first     1 tcp_ms                149.69    149.69    149.69    149.69    149.69
+op3.cipherv.online     warm_gap30s_first     1 tls_ms                 251.0     251.0     251.0     251.0     251.0
+op3.cipherv.online     warm_gap30s_first     1 ttfb_after_send_ms    246.23    246.23    246.23    246.23    246.23
+op3.cipherv.online     warm_gap30s_first     1 body_ms                 0.07      0.07      0.07      0.07      0.07
+op3.cipherv.online     warm_gap30s_first     1 total_ms              760.84    760.84    760.84    760.84    760.84
+op3.cipherv.online     warm_gap30s_first     1 new_connections            1
+op3.cipherv.online     warm_gap5s_first      1 dns_ms                 37.47     37.47     37.47     37.47     37.47
+op3.cipherv.online     warm_gap5s_first      1 tcp_ms                221.96    221.96    221.96    221.96    221.96
+op3.cipherv.online     warm_gap5s_first      1 tls_ms                284.13    284.13    284.13    284.13    284.13
+op3.cipherv.online     warm_gap5s_first      1 ttfb_after_send_ms    214.72    214.72    214.72    214.72    214.72
+op3.cipherv.online     warm_gap5s_first      1 body_ms                 0.09      0.09      0.09      0.09      0.09
+op3.cipherv.online     warm_gap5s_first      1 total_ms              758.54    758.54    758.54    758.54    758.54
+op3.cipherv.online     warm_gap5s_first      1 new_connections            1

@@ -1,0 +1,10 @@
+{"build":"release","source":"cargo test --release --locked -j 8 -p ciphervault-operator --test loopback_latency -- --ignored --nocapture"}
+{"case":"info_warm_reused_connection","n":200,"p50_ms":0.373,"p95_ms":0.531,"p99_ms":0.714,"min_ms":0.269,"max_ms":0.875}
+{"case":"info_cold_new_connection","n":50,"p50_ms":1.318,"p95_ms":1.745,"p99_ms":2.060,"min_ms":0.966,"max_ms":2.154}
+{"case":"push_3_replicas_fresh_pool","n":30,"p50_ms":56.454,"p95_ms":72.107,"p99_ms":75.265,"min_ms":47.255,"max_ms":76.094}
+{"case":"push_3_replicas_reused_pool","n":30,"p50_ms":57.977,"p95_ms":87.272,"p99_ms":100.707,"min_ms":49.991,"max_ms":102.602}
+{"build":"debug","source":"cargo test --locked -p ciphervault-operator --test loopback_latency -- --ignored --nocapture"}
+{"case":"info_warm_reused_connection","n":200,"p50_ms":3.133,"p95_ms":3.692,"p99_ms":4.314,"min_ms":2.321,"max_ms":4.585}
+{"case":"info_cold_new_connection","n":50,"p50_ms":3.965,"p95_ms":4.632,"p99_ms":4.723,"min_ms":3.133,"max_ms":4.757}
+{"case":"push_3_replicas_fresh_pool","n":30,"p50_ms":257.880,"p95_ms":372.852,"p99_ms":1404.029,"min_ms":240.099,"max_ms":1824.546}
+{"case":"push_3_replicas_reused_pool","n":30,"p50_ms":276.569,"p95_ms":403.416,"p99_ms":432.096,"min_ms":240.888,"max_ms":443.740}
