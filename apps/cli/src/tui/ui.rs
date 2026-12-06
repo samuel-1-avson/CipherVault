@@ -1,4 +1,6 @@
-use super::app::{BoundaryKind, ConfirmAction, DiffLineLevel, StatusLevel, TuiApp, TuiTab};
+use super::app::{
+    BoundaryKind, ConfirmAction, DiffLineLevel, StatusLevel, TuiApp, TuiTab, TuiTheme,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use ciphervault_format::Suite;
 use ratatui::{
@@ -9,6 +11,7 @@ use ratatui::{
     Frame,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// One quiet palette: cool neutrals, a single cyan accent, and three
 /// semantic colors. Widgets use these tokens instead of ad-hoc ANSI hues so
@@ -16,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod pal {
     use ratatui::style::Color;
 
+    pub const BG: Color = Color::Rgb(9, 13, 18);
     pub const SURFACE: Color = Color::Rgb(17, 24, 32);
     pub const BORDER: Color = Color::Rgb(42, 52, 66);
     pub const TEXT: Color = Color::Rgb(226, 232, 240);
@@ -29,8 +33,144 @@ mod pal {
     pub const VIOLET: Color = Color::Rgb(167, 139, 250);
 }
 
+struct Palette {
+    bg: Color,
+    surface: Color,
+    border: Color,
+    text: Color,
+    muted: Color,
+    faint: Color,
+    accent: Color,
+    accent_dim: Color,
+    success: Color,
+    warning: Color,
+    danger: Color,
+    violet: Color,
+}
+
+const QUIET: Palette = Palette {
+    bg: pal::BG,
+    surface: pal::SURFACE,
+    border: pal::BORDER,
+    text: pal::TEXT,
+    muted: pal::MUTED,
+    faint: pal::FAINT,
+    accent: pal::ACCENT,
+    accent_dim: pal::ACCENT_DIM,
+    success: pal::SUCCESS,
+    warning: pal::WARNING,
+    danger: pal::DANGER,
+    violet: pal::VIOLET,
+};
+
+const MIDNIGHT: Palette = Palette {
+    bg: Color::Rgb(7, 9, 20),
+    surface: Color::Rgb(17, 21, 39),
+    border: Color::Rgb(43, 50, 78),
+    text: Color::Rgb(224, 231, 255),
+    muted: Color::Rgb(154, 164, 196),
+    faint: Color::Rgb(75, 85, 115),
+    accent: Color::Rgb(129, 140, 248),
+    accent_dim: Color::Rgb(99, 102, 241),
+    success: Color::Rgb(74, 222, 178),
+    warning: Color::Rgb(250, 204, 21),
+    danger: Color::Rgb(251, 113, 133),
+    violet: Color::Rgb(196, 181, 253),
+};
+
+const PAPER: Palette = Palette {
+    bg: Color::Rgb(247, 246, 242),
+    surface: Color::Rgb(232, 231, 224),
+    border: Color::Rgb(199, 198, 190),
+    text: Color::Rgb(31, 36, 44),
+    muted: Color::Rgb(82, 91, 104),
+    faint: Color::Rgb(132, 139, 150),
+    accent: Color::Rgb(14, 116, 144),
+    accent_dim: Color::Rgb(8, 145, 178),
+    success: Color::Rgb(21, 128, 61),
+    warning: Color::Rgb(180, 83, 9),
+    danger: Color::Rgb(190, 24, 50),
+    violet: Color::Rgb(109, 40, 217),
+};
+
+const EMBER: Palette = Palette {
+    bg: Color::Rgb(20, 12, 10),
+    surface: Color::Rgb(34, 23, 19),
+    border: Color::Rgb(64, 46, 37),
+    text: Color::Rgb(245, 235, 225),
+    muted: Color::Rgb(184, 164, 148),
+    faint: Color::Rgb(111, 91, 78),
+    accent: Color::Rgb(251, 146, 60),
+    accent_dim: Color::Rgb(249, 115, 22),
+    success: Color::Rgb(52, 211, 153),
+    warning: Color::Rgb(251, 191, 36),
+    danger: Color::Rgb(248, 113, 113),
+    violet: Color::Rgb(196, 181, 253),
+};
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(0);
+
+fn palette(theme: TuiTheme) -> &'static Palette {
+    match theme {
+        TuiTheme::Quiet => &QUIET,
+        TuiTheme::Midnight => &MIDNIGHT,
+        TuiTheme::Paper => &PAPER,
+        TuiTheme::Ember => &EMBER,
+    }
+}
+
+pub fn set_theme(theme: TuiTheme) {
+    ACTIVE_THEME.store(theme as u8, Ordering::Relaxed);
+}
+
+fn current_palette() -> &'static Palette {
+    palette(TuiTheme::from_index(
+        ACTIVE_THEME.load(Ordering::Relaxed) as usize
+    ))
+}
+
+/// Remaps a semantic token to the active theme. Non-token colors (for example
+/// a selected row's inverse video) pass through untouched.
+fn theme_color(color: Color) -> Color {
+    let p = current_palette();
+    if color == pal::BG {
+        p.bg
+    } else if color == pal::SURFACE {
+        p.surface
+    } else if color == pal::BORDER {
+        p.border
+    } else if color == pal::TEXT {
+        p.text
+    } else if color == pal::MUTED {
+        p.muted
+    } else if color == pal::FAINT {
+        p.faint
+    } else if color == pal::ACCENT {
+        p.accent
+    } else if color == pal::ACCENT_DIM {
+        p.accent_dim
+    } else if color == pal::SUCCESS {
+        p.success
+    } else if color == pal::WARNING {
+        p.warning
+    } else if color == pal::DANGER {
+        p.danger
+    } else if color == pal::VIOLET {
+        p.violet
+    } else {
+        color
+    }
+}
+
 pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
+    set_theme(app.theme);
     let size = frame.area();
+    if use_color() {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme_color(pal::BG))),
+            size,
+        );
+    }
 
     // Degraded terminals cannot fit the 3-row header, the content, and the
     // 3-row footer. Say so instead of rendering zero-height tables.
@@ -101,7 +241,7 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
     } else if app.show_update_modal {
         render_update_modal(frame, app);
     } else if app.show_help {
-        render_help_modal(frame);
+        render_help_modal(frame, app);
     } else if app.show_snapshot_modal {
         render_snapshot_modal(frame, app);
     } else if app.show_diff_modal {
@@ -117,9 +257,7 @@ fn render_onboarding(frame: &mut Frame, _app: &TuiApp, area: Rect) {
     let lines = vec![
         Line::from(Span::styled(
             "No CipherVault in this directory yet",
-            Style::default()
-                .fg(pal::WARNING)
-                .add_modifier(Modifier::BOLD),
+            fg(pal::WARNING).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from("Get started (in a normal terminal):"),
@@ -162,11 +300,9 @@ fn render_header(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .split(rows[0]);
     let brand = Line::from(vec![
         Span::styled("◆ ", fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            "CIPHERVAULT",
-            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("CIPHERVAULT", fg(pal::TEXT).add_modifier(Modifier::BOLD)),
         Span::styled(concat!("  v", env!("CARGO_PKG_VERSION")), fg(pal::FAINT)),
+        Span::styled(format!("   ·   {}", app.theme.name()), fg(pal::FAINT)),
     ]);
     frame.render_widget(Paragraph::new(brand), top[0]);
 
@@ -1119,7 +1255,7 @@ fn section_header(
 }
 
 fn table_header_style() -> Style {
-    Style::default().fg(pal::MUTED)
+    fg(pal::MUTED)
 }
 
 fn render_files_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
@@ -1732,7 +1868,7 @@ fn render_explorer_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
 
 fn render_chain_explorer(frame: &mut Frame, app: &TuiApp) {
     let area = centered_rect(90, 86, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
     let mut lines = vec![Line::from(
         "[/] Find   [Enter] Inspect   [Up/Down] Select   [r] Refresh   [Esc] Close",
     )];
@@ -1857,37 +1993,33 @@ fn render_explorer_cluster_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let required = ciphervault_storage::pool::DEFAULT_REQUIRED_REPLICAS;
 
     let mut text = vec![Line::from(vec![
-        Span::styled("Operators:     ", Style::default().fg(pal::MUTED)),
+        Span::styled("Operators:     ", fg(pal::MUTED)),
         Span::styled(
             format!("{reachable}/{total} reachable"),
-            Style::default()
-                .fg(health_color)
-                .add_modifier(Modifier::BOLD),
+            fg(health_color).add_modifier(Modifier::BOLD),
         ),
     ])];
     if let Some(error) = first_error {
         text.push(Line::from(vec![
-            Span::styled("First error:   ", Style::default().fg(pal::MUTED)),
-            Span::styled(error, Style::default().fg(pal::DANGER)),
+            Span::styled("First error:   ", fg(pal::MUTED)),
+            Span::styled(error, fg(pal::DANGER)),
         ]));
     }
     text.extend([
         Line::from(vec![
-            Span::styled("Observed:      ", Style::default().fg(pal::MUTED)),
-            Span::styled(&app.explorer_observed_at, Style::default().fg(pal::TEXT)),
+            Span::styled("Observed:      ", fg(pal::MUTED)),
+            Span::styled(&app.explorer_observed_at, fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Quorum policy: ", Style::default().fg(pal::MUTED)),
+            Span::styled("Quorum policy: ", fg(pal::MUTED)),
             Span::styled(
                 format!("{required} replicas"),
-                Style::default()
-                    .fg(pal::ACCENT)
-                    .add_modifier(Modifier::BOLD),
+                fg(pal::ACCENT).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(Span::styled(
             "Presence-only lookups; bytes never leave operators.",
-            Style::default().fg(pal::FAINT),
+            fg(pal::FAINT),
         )),
     ]);
 
@@ -1914,29 +2046,29 @@ fn explorer_finality_color(status: &str) -> Color {
 
 fn render_explorer_feed_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let mut lines = vec![Line::from(vec![
-        Span::styled("Checkpoints: ", Style::default().fg(pal::MUTED)),
+        Span::styled("Checkpoints: ", fg(pal::MUTED)),
         Span::styled(
             format!("{}", app.explorer_checkpoints.len()),
-            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
+            fg(pal::TEXT).add_modifier(Modifier::BOLD),
         ),
     ])];
 
     if !app.explorer_feed_configured {
         lines.push(Line::from(Span::styled(
             "No signed checkpoint feed configured.",
-            Style::default().fg(pal::WARNING),
+            fg(pal::WARNING),
         )));
         lines.push(Line::from(Span::styled(
             "Set CIPHERVAULT_PUBLIC_CHECKPOINT_FEED.",
-            Style::default().fg(pal::FAINT),
+            fg(pal::FAINT),
         )));
     } else if let Some(head) = app.explorer_checkpoints.first() {
         lines.push(Line::from(vec![
-            Span::styled("Head: ", Style::default().fg(pal::MUTED)),
-            Span::styled(head.network.clone(), Style::default().fg(pal::ACCENT)),
+            Span::styled("Head: ", fg(pal::MUTED)),
+            Span::styled(head.network.clone(), fg(pal::ACCENT)),
             Span::styled(
                 format!("  {}", explorer_tx_snippet(head.tx_hash_hex.as_deref())),
-                Style::default().fg(pal::WARNING),
+                fg(pal::WARNING),
             ),
         ]));
         let confirmations = head
@@ -1944,18 +2076,16 @@ fn render_explorer_feed_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
             .map(|count| format!(" ({count} conf)"))
             .unwrap_or_default();
         lines.push(Line::from(vec![
-            Span::styled("Finality: ", Style::default().fg(pal::MUTED)),
+            Span::styled("Finality: ", fg(pal::MUTED)),
             Span::styled(
                 format!("{}{}", head.finality_status, confirmations),
-                Style::default()
-                    .fg(explorer_finality_color(&head.finality_status))
-                    .add_modifier(Modifier::BOLD),
+                fg(explorer_finality_color(&head.finality_status)).add_modifier(Modifier::BOLD),
             ),
         ]));
     } else {
         lines.push(Line::from(Span::styled(
             "Feed configured; no checkpoints published yet.",
-            Style::default().fg(pal::MUTED),
+            fg(pal::MUTED),
         )));
     }
 
@@ -1977,11 +2107,11 @@ fn render_explorer_object_panel(frame: &mut Frame, app: &TuiApp, area: Rect) {
             Line::from(""),
             Line::from(Span::styled(
                 "Press [/] to look up a 64-hex content ID across every operator.",
-                Style::default().fg(pal::MUTED),
+                fg(pal::MUTED),
             )),
             Line::from(Span::styled(
                 "Operators prove possession with a PoS challenge; object bytes are never fetched.",
-                Style::default().fg(pal::FAINT),
+                fg(pal::FAINT),
             )),
         ])
         .alignment(Alignment::Center)
@@ -1997,23 +2127,22 @@ fn render_explorer_object_panel(frame: &mut Frame, app: &TuiApp, area: Rect) {
     };
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("CID: ", Style::default().fg(pal::MUTED)),
-            Span::styled(result.cid_hex.clone(), Style::default().fg(pal::TEXT)),
+            Span::styled("CID: ", fg(pal::MUTED)),
+            Span::styled(result.cid_hex.clone(), fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Quorum: ", Style::default().fg(pal::MUTED)),
+            Span::styled("Quorum: ", fg(pal::MUTED)),
             Span::styled(
                 format!(
                     "{}/{} present (required {}) ",
                     result.present, result.checked, result.required
                 ),
-                Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
+                fg(pal::TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 badge,
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(badge_color)
+                fg(badge_text_color())
+                    .bg(theme_color(badge_color))
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -2039,24 +2168,19 @@ fn render_explorer_object_panel(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 .unwrap_or_else(|| format!("{} ms", replica.latency_ms)),
         };
         lines.push(Line::from(vec![
-            Span::styled(
-                marker,
-                Style::default()
-                    .fg(marker_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(marker, fg(marker_color).add_modifier(Modifier::BOLD)),
             Span::raw(" "),
-            Span::styled(replica.endpoint.clone(), Style::default().fg(pal::ACCENT)),
+            Span::styled(replica.endpoint.clone(), fg(pal::ACCENT)),
             Span::styled(
                 format!(" → {} · {}", replica.status, detail),
-                Style::default().fg(pal::MUTED),
+                fg(pal::MUTED),
             ),
         ]));
     }
     if result.replicas.len() > 6 {
         lines.push(Line::from(Span::styled(
             format!("…and {} more replicas", result.replicas.len() - 6),
-            Style::default().fg(pal::FAINT),
+            fg(pal::FAINT),
         )));
     }
 
@@ -2071,46 +2195,27 @@ fn render_explorer_operators_table(frame: &mut Frame, app: &TuiApp, area: Rect) 
         .map(|operator| {
             let (status_span, latency_span) = if operator.reachable {
                 (
-                    Span::styled(
-                        "REACHABLE",
-                        Style::default()
-                            .fg(pal::SUCCESS)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    Span::styled("REACHABLE", fg(pal::SUCCESS).add_modifier(Modifier::BOLD)),
                     Span::styled(
                         operator
                             .latency_ms
                             .map(|latency| format!("{latency} ms"))
                             .unwrap_or_else(|| "--".to_string()),
-                        Style::default().fg(pal::TEXT),
+                        fg(pal::TEXT),
                     ),
                 )
             } else {
                 (
-                    Span::styled(
-                        "UNREACHABLE",
-                        Style::default()
-                            .fg(pal::DANGER)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("--", Style::default().fg(pal::FAINT)),
+                    Span::styled("UNREACHABLE", fg(pal::DANGER).add_modifier(Modifier::BOLD)),
+                    Span::styled("--", fg(pal::FAINT)),
                 )
             };
             Row::new(vec![
-                Span::styled(
-                    sanitize_cell(&operator.display_name),
-                    Style::default().fg(pal::TEXT),
-                ),
-                Span::styled(
-                    sanitize_cell(&operator.region),
-                    Style::default().fg(pal::MUTED),
-                ),
+                Span::styled(sanitize_cell(&operator.display_name), fg(pal::TEXT)),
+                Span::styled(sanitize_cell(&operator.region), fg(pal::MUTED)),
                 status_span,
                 latency_span,
-                Span::styled(
-                    sanitize_cell(&operator.identity),
-                    Style::default().fg(pal::ACCENT),
-                ),
+                Span::styled(sanitize_cell(&operator.identity), fg(pal::ACCENT)),
             ])
         })
         .collect();
@@ -2191,24 +2296,21 @@ fn render_explorer_checkpoints_table(frame: &mut Frame, app: &mut TuiApp, area: 
             Row::new(vec![
                 Span::styled(
                     explorer_tx_snippet(checkpoint.tx_hash_hex.as_deref()),
-                    Style::default().fg(pal::WARNING),
+                    fg(pal::WARNING),
                 ),
-                Span::styled(
-                    sanitize_cell(&checkpoint.network),
-                    Style::default().fg(pal::ACCENT),
-                ),
+                Span::styled(sanitize_cell(&checkpoint.network), fg(pal::ACCENT)),
                 Span::styled(
                     sanitize_cell(&checkpoint.finality_status),
-                    Style::default().fg(explorer_finality_color(&checkpoint.finality_status)),
+                    fg(explorer_finality_color(&checkpoint.finality_status)),
                 ),
                 Span::styled(
                     checkpoint
                         .confirmations
                         .map(|count| count.to_string())
                         .unwrap_or_else(|| "--".to_string()),
-                    Style::default().fg(pal::TEXT),
+                    fg(pal::TEXT),
                 ),
-                Span::styled(published, Style::default().fg(pal::MUTED)),
+                Span::styled(published, fg(pal::MUTED)),
             ])
             .style(row_style)
         })
@@ -2234,7 +2336,7 @@ fn render_explorer_checkpoints_table(frame: &mut Frame, app: &mut TuiApp, area: 
 
 fn render_explorer_search_modal(frame: &mut Frame, app: &TuiApp) {
     let area = centered_rect(60, 24, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
 
     let (title, prompt, help_text) = if app.show_chain_explorer {
         (
@@ -2253,7 +2355,7 @@ fn render_explorer_search_modal(frame: &mut Frame, app: &TuiApp) {
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(Style::default().fg(pal::SUCCESS));
+        .border_style(fg(pal::SUCCESS));
 
     let inner = Layout::default()
         .direction(Direction::Vertical)
@@ -2271,29 +2373,29 @@ fn render_explorer_search_modal(frame: &mut Frame, app: &TuiApp) {
     frame.render_widget(label, inner[0]);
 
     let input = Paragraph::new(Line::from(vec![
-        Span::styled("> ", Style::default().fg(pal::SUCCESS)),
+        Span::styled("> ", fg(pal::SUCCESS)),
         Span::styled(
             sanitize_cell(&app.explorer_search_buffer),
-            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
+            fg(pal::TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("█", Style::default().fg(pal::SUCCESS)),
+        Span::styled("█", fg(pal::SUCCESS)),
     ]))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(pal::TEXT)),
+            .border_style(fg(pal::TEXT)),
     );
     frame.render_widget(input, inner[1]);
 
     let help = Paragraph::new(help_text)
         .alignment(Alignment::Center)
-        .style(Style::default().fg(pal::MUTED));
+        .style(fg(pal::MUTED));
     frame.render_widget(help, inner[2]);
 }
 
 fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
     let area = centered_rect(62, 28, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
 
     let (title, border_color) = if app.update_in_progress {
         (" Installing Update… ", pal::WARNING)
@@ -2304,7 +2406,7 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(Style::default().fg(border_color));
+        .border_style(fg(border_color));
 
     let inner = Layout::default()
         .direction(Direction::Vertical)
@@ -2323,17 +2425,15 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
         vec![
             Line::from(Span::styled(
                 "Downloading, verifying, and installing…",
-                Style::default()
-                    .fg(pal::WARNING)
-                    .add_modifier(Modifier::BOLD),
+                fg(pal::WARNING).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
                 "Watch the status line for the result. The running TUI",
-                Style::default().fg(pal::MUTED),
+                fg(pal::MUTED),
             )),
             Line::from(Span::styled(
                 "keeps the old version until you quit and relaunch.",
-                Style::default().fg(pal::MUTED),
+                fg(pal::MUTED),
             )),
         ]
     } else {
@@ -2342,16 +2442,16 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
                 Span::raw("A new CipherVault release is ready: "),
                 Span::styled(
                     format!("v{} → {latest}", env!("CARGO_PKG_VERSION")),
-                    Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
+                    fg(pal::TEXT).add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(Span::styled(
                 "The release archive is checksum-verified before install.",
-                Style::default().fg(pal::MUTED),
+                fg(pal::MUTED),
             )),
             Line::from(Span::styled(
                 "Updating replaces this binary; relaunch afterwards to use it.",
-                Style::default().fg(pal::MUTED),
+                fg(pal::MUTED),
             )),
         ]
     };
@@ -2364,7 +2464,7 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
     };
     let help = Paragraph::new(keys)
         .alignment(Alignment::Center)
-        .style(Style::default().fg(pal::MUTED));
+        .style(fg(pal::MUTED));
     frame.render_widget(help, inner[1]);
 }
 
@@ -2413,8 +2513,7 @@ fn render_too_small(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let body = vec![
         Line::from(Span::styled(
             "Terminal too small",
-            Style::default()
-                .fg(pal::DANGER)
+            fg(pal::DANGER)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(format!(
@@ -2430,7 +2529,7 @@ fn render_too_small(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 .title(" CipherVault ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(pal::DANGER)),
+                .border_style(fg(pal::DANGER)),
         ),
         area,
     );
@@ -2441,7 +2540,7 @@ fn render_too_small(frame: &mut Frame, app: &TuiApp, area: Rect) {
 /// consumes the staged action, so a double-confirm cannot double-fire.
 fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
     let area = centered_rect(60, 30, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
 
     let Some(pending) = &app.confirm_action else {
         return;
@@ -2453,7 +2552,7 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                 Line::from("Anchor the active head commitment to CipherChain?"),
                 Line::from(Span::styled(
                     "Zero-gas sovereign ledger; quorum-signed and Merkle-proven.",
-                    Style::default().fg(pal::MUTED),
+                    fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2463,7 +2562,7 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                 Line::from("Download the latest operator snapshot into working files?"),
                 Line::from(Span::styled(
                     "Tracked files are updated to match; local modifications abort the pull (use CLI `pull --force` to override).",
-                    Style::default().fg(pal::MUTED),
+                    fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2473,7 +2572,7 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                 Line::from("Revoke the local account session on this device?"),
                 Line::from(Span::styled(
                     "Vault data stays intact; sign back in with [l].",
-                    Style::default().fg(pal::MUTED),
+                    fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2484,15 +2583,14 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                     Span::raw("Stop tracking "),
                     Span::styled(
                         sanitize_cell(path),
-                        Style::default()
-                            .fg(pal::WARNING)
+                        fg(pal::WARNING)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(" ?"),
                 ]),
                 Line::from(Span::styled(
                     "Existing snapshots keep their chunks; future snapshots skip it.",
-                    Style::default().fg(pal::MUTED),
+                    fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2503,19 +2601,18 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                     Span::raw("Restore snapshot "),
                     Span::styled(
                         hex_head(snapshot_id_hex, 12).to_string(),
-                        Style::default()
-                            .fg(pal::WARNING)
+                        fg(pal::WARNING)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(" into the working directory?"),
                 ]),
                 Line::from(Span::styled(
                     "Tracked files that differ will be OVERWRITTEN.",
-                    Style::default().fg(pal::DANGER),
+                    fg(pal::DANGER),
                 )),
                 Line::from(Span::styled(
                     "Push first to keep uncommitted work.",
-                    Style::default().fg(pal::MUTED),
+                    fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2532,27 +2629,27 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
             .title(title)
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(pal::WARNING)),
+            .border_style(fg(pal::WARNING)),
         area,
     );
     frame.render_widget(Paragraph::new(detail).wrap(Wrap { trim: true }), inner[0]);
     frame.render_widget(
         Paragraph::new("[y]/[Enter] Confirm    [n]/[Esc] Cancel")
             .alignment(Alignment::Center)
-            .style(Style::default().fg(pal::MUTED)),
+            .style(fg(pal::MUTED)),
         inner[1],
     );
 }
 
 fn render_track_modal(frame: &mut Frame, app: &TuiApp) {
     let area = centered_rect(60, 20, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
 
     let modal_block = Block::default()
         .title(" Track New Confidential File ")
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(Style::default().fg(pal::WARNING));
+        .border_style(fg(pal::WARNING));
 
     let inner = Layout::default()
         .direction(Direction::Vertical)
@@ -2570,141 +2667,167 @@ fn render_track_modal(frame: &mut Frame, app: &TuiApp) {
     frame.render_widget(label, inner[0]);
 
     let input = Paragraph::new(Line::from(vec![
-        Span::styled("> ", Style::default().fg(pal::WARNING)),
+        Span::styled("> ", fg(pal::WARNING)),
         Span::styled(
             sanitize_cell(&app.track_input_buffer),
-            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
+            fg(pal::TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("█", Style::default().fg(pal::WARNING)),
+        Span::styled("█", fg(pal::WARNING)),
     ]))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(pal::TEXT)),
+            .border_style(fg(pal::TEXT)),
     );
     frame.render_widget(input, inner[1]);
 
     let help = Paragraph::new("[Enter] Confirm Tracking    [Esc] Cancel")
         .alignment(Alignment::Center)
-        .style(Style::default().fg(pal::MUTED));
+        .style(fg(pal::MUTED));
     frame.render_widget(help, inner[2]);
 }
 
-fn render_help_modal(frame: &mut Frame) {
+fn render_help_modal(frame: &mut Frame, app: &TuiApp) {
     let wide = frame.area().width >= 130;
     let area = centered_rect(if wide { 65 } else { 94 }, 92, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
 
     let help_text = vec![
         Line::from(Span::styled(
             "CipherVault TUI Keyboard Shortcuts",
-            Style::default()
-                .fg(pal::ACCENT)
+            fg(pal::ACCENT)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
+        Line::from(Span::styled(
+            "Start here: 1 Overview → 2 Files → [p] Push. [r] refreshes. Destructive actions always ask [y].",
+            fg(pal::MUTED),
+        )),
+        Line::from(Span::styled(
+            "Tabs: 1 Overview (health) · 2 Files (protected) · 3 History (restore/diff) · 4 Operators (storage) · 5 FastCDC (chunks) · 6 Token (hardware) · 7 Explorer (network) · 8 Activity (analytics)",
+            fg(pal::MUTED),
+        )),
+        Line::from(Span::styled(
+            "Green = healthy · amber = attention · red = blocked. Theme: [T] or [c] cycles Quiet → Midnight → Paper → Ember.",
+            fg(pal::MUTED),
+        )),
+        Line::from(Span::styled(
+            "Scroll this reference with ↑/↓ or PgUp/PgDn; [?] or Esc closes it.",
+            fg(pal::FAINT),
+        )),
+        Line::from(""),
         Line::from(vec![
-            Span::styled("1 - 8      ", Style::default().fg(pal::WARNING)),
+            Span::styled("1 - 8      ", fg(pal::WARNING)),
             Span::raw("Switch directly to tabs 1 through 8"),
         ]),
         Line::from(vec![
-            Span::styled("Tab        ", Style::default().fg(pal::WARNING)),
+            Span::styled("Tab        ", fg(pal::WARNING)),
             Span::raw("Cycle to the next tab"),
         ]),
         Line::from(vec![
-            Span::styled("BackTab    ", Style::default().fg(pal::WARNING)),
+            Span::styled("BackTab    ", fg(pal::WARNING)),
             Span::raw("Cycle to the previous tab"),
         ]),
         Line::from(vec![
-            Span::styled("p          ", Style::default().fg(pal::WARNING)),
+            Span::styled("p          ", fg(pal::WARNING)),
             Span::raw("Push new encrypted snapshot across storage operators"),
         ]),
         Line::from(vec![
-            Span::styled("d / D      ", Style::default().fg(pal::WARNING)),
+            Span::styled("d / D      ", fg(pal::WARNING)),
             Span::raw("Pull dry-run check (safe) / stage real pull ([y] confirms, aborts on dirty files)"),
         ]),
         Line::from(vec![
-            Span::styled("a          ", Style::default().fg(pal::WARNING)),
+            Span::styled("a          ", fg(pal::WARNING)),
             Span::raw("Stage CipherChain anchor confirmation (sovereign, zero-gas; [y] confirms)"),
         ]),
         Line::from(vec![
-            Span::styled("y / Enter  ", Style::default().fg(pal::WARNING)),
+            Span::styled("y / Enter  ", fg(pal::WARNING)),
             Span::raw("Confirm the staged anchor / untrack / pull / restore / sign-out action"),
         ]),
         Line::from(vec![
-            Span::styled("n          ", Style::default().fg(pal::WARNING)),
+            Span::styled("n          ", fg(pal::WARNING)),
             Span::raw("Cancel the staged action (Esc also cancels; never quits)"),
         ]),
         Line::from(vec![
-            Span::styled("t          ", Style::default().fg(pal::WARNING)),
+            Span::styled("t          ", fg(pal::WARNING)),
             Span::raw("Open modal to track a new confidential file"),
         ]),
         Line::from(vec![
-            Span::styled("r          ", Style::default().fg(pal::WARNING)),
+            Span::styled("r          ", fg(pal::WARNING)),
             Span::raw("Force immediate refresh of local state & operator pings"),
         ]),
         Line::from(vec![
-            Span::styled("/          ", Style::default().fg(pal::WARNING)),
+            Span::styled("/          ", fg(pal::WARNING)),
             Span::raw("Open the explorer object lookup (64-hex CID, presence-only)"),
         ]),
         Line::from(vec![
-            Span::styled("u          ", Style::default().fg(pal::WARNING)),
+            Span::styled("u          ", fg(pal::WARNING)),
             Span::raw("Check for CipherVault updates (popup when one is ready)"),
         ]),
         Line::from(vec![
-            Span::styled("l          ", Style::default().fg(pal::WARNING)),
+            Span::styled("l          ", fg(pal::WARNING)),
             Span::raw("Sign in to the local account with the OS-protected account key"),
         ]),
         Line::from(vec![
-            Span::styled("o          ", Style::default().fg(pal::WARNING)),
+            Span::styled("o          ", fg(pal::WARNING)),
             Span::raw("Stage sign-out confirmation (revokes local session; [y] confirms)"),
         ]),
         Line::from(vec![
-            Span::styled("Up / Down  ", Style::default().fg(pal::WARNING)),
+            Span::styled("Up / Down  ", fg(pal::WARNING)),
             Span::raw("Select previous / next row in tables (j / k work too)"),
         ]),
         Line::from(vec![
-            Span::styled("PgUp/PgDn  ", Style::default().fg(pal::WARNING)),
+            Span::styled("PgUp/PgDn  ", fg(pal::WARNING)),
             Span::raw("Page tables up / down by one screen"),
         ]),
         Line::from(vec![
-            Span::styled("Home/End   ", Style::default().fg(pal::WARNING)),
+            Span::styled("Home/End   ", fg(pal::WARNING)),
             Span::raw("Jump to the first / last table row"),
         ]),
         Line::from(vec![
-            Span::styled("Enter      ", Style::default().fg(pal::WARNING)),
+            Span::styled("Enter      ", fg(pal::WARNING)),
             Span::raw("Inspect snapshot · Files tab jumps to its chunks"),
         ]),
         Line::from(vec![
-            Span::styled("R / F        ", Style::default().fg(pal::WARNING)),
+            Span::styled("R / F        ", fg(pal::WARNING)),
             Span::raw("Restore selected snapshot ([y] confirms; overwrites) / masked diff (vs head; head vs working tree)"),
         ]),
         Line::from(vec![
-            Span::styled("x          ", Style::default().fg(pal::WARNING)),
+            Span::styled("x          ", fg(pal::WARNING)),
             Span::raw("Stage untrack confirmation (snapshots keep chunks; [y] confirms)"),
         ]),
         Line::from(vec![
-            Span::styled("?          ", Style::default().fg(pal::WARNING)),
+            Span::styled("T / c      ", fg(pal::WARNING)),
+            Span::raw("Cycle the colour theme (Quiet / Midnight / Paper / Ember)"),
+        ]),
+        Line::from(vec![
+            Span::styled("?          ", fg(pal::WARNING)),
             Span::raw("Toggle this help overlay"),
         ]),
         Line::from(vec![
-            Span::styled("q          ", Style::default().fg(pal::DANGER)),
+            Span::styled("q          ", fg(pal::DANGER)),
             Span::raw("Quit TUI and restore terminal cleanly (guarded while push/pull/restore/track/anchor/update runs; Esc never quits)"),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             "Network, token, and inspection work runs in the background; input never blocks on it.\nHosted authenticator sign-in is available in the web dashboard; it does not unlock vault keys in the TUI.\nTrack, push, pull, restore, and diff run as background tasks; diff values stay masked and their results land on the status line.\nPress [Esc] or [?] to close this help overlay",
-            Style::default().fg(pal::MUTED),
+            fg(pal::MUTED),
         )),
     ];
 
-    let p = Paragraph::new(help_text).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Help & Keyboard Reference ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Double)
-            .border_style(Style::default().fg(pal::ACCENT)),
-    );
+    let viewport = area.height.saturating_sub(2) as usize;
+    let max_scroll = help_text.len().saturating_sub(viewport);
+    let scroll = app.help_scroll.min(max_scroll);
+    let p = Paragraph::new(help_text)
+        .wrap(Wrap { trim: true })
+        .scroll((scroll as u16, 0))
+        .block(
+            Block::default()
+                .title(" Help & Keyboard Reference ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Double)
+                .border_style(fg(pal::ACCENT)),
+        );
     frame.render_widget(p, area);
 }
 
@@ -2713,7 +2836,7 @@ fn render_help_modal(frame: &mut Frame) {
 /// disk or network.
 fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
     let area = centered_rect(70, 60, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
 
     let Some(snapshot) = app.snapshots.get(app.snapshot_table_index) else {
         let empty = Paragraph::new("No snapshot selected.").block(
@@ -2721,7 +2844,7 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
                 .title(" Snapshot Inspector ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(pal::ACCENT)),
+                .border_style(fg(pal::ACCENT)),
         );
         frame.render_widget(empty, area);
         return;
@@ -2729,51 +2852,43 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
 
     let detail = vec![
         Line::from(vec![
-            Span::styled("Snapshot:  ", Style::default().fg(pal::MUTED)),
+            Span::styled("Snapshot:  ", fg(pal::MUTED)),
             Span::styled(
                 snapshot.snapshot_id_hex.clone(),
-                Style::default()
-                    .fg(pal::ACCENT)
-                    .add_modifier(Modifier::BOLD),
+                fg(pal::ACCENT).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Parent:    ", Style::default().fg(pal::MUTED)),
-            Span::styled(
-                snapshot.parent_id_hex.clone(),
-                Style::default().fg(pal::TEXT),
-            ),
+            Span::styled("Parent:    ", fg(pal::MUTED)),
+            Span::styled(snapshot.parent_id_hex.clone(), fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Message:   ", Style::default().fg(pal::MUTED)),
-            Span::styled(snapshot.message.clone(), Style::default().fg(pal::TEXT)),
+            Span::styled("Message:   ", fg(pal::MUTED)),
+            Span::styled(snapshot.message.clone(), fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Timestamp: ", Style::default().fg(pal::MUTED)),
-            Span::styled(
-                snapshot.timestamp_rfc3339.clone(),
-                Style::default().fg(pal::TEXT),
-            ),
+            Span::styled("Timestamp: ", fg(pal::MUTED)),
+            Span::styled(snapshot.timestamp_rfc3339.clone(), fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Files:     ", Style::default().fg(pal::MUTED)),
+            Span::styled("Files:     ", fg(pal::MUTED)),
             Span::styled(
                 match snapshot.files_count {
                     Some(c) => format!("{c} sealed file{}", if c == 1 { "" } else { "s" }),
                     None => "sealed files (encrypted manifest)".to_string(),
                 },
-                Style::default().fg(pal::TEXT),
+                fg(pal::TEXT),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Head:      ", Style::default().fg(pal::MUTED)),
+            Span::styled("Head:      ", fg(pal::MUTED)),
             Span::styled(
                 if snapshot.is_head {
                     "yes — this commit is the active vault head"
                 } else {
                     "no"
                 },
-                Style::default().fg(if snapshot.is_head {
+                fg(if snapshot.is_head {
                     pal::SUCCESS
                 } else {
                     pal::MUTED
@@ -2783,7 +2898,7 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
         Line::from(""),
         Line::from(Span::styled(
             "Press [R] restore (confirm) · [F] diff vs head · [Esc]/[Enter] close",
-            Style::default().fg(pal::FAINT),
+            fg(pal::FAINT),
         )),
     ];
 
@@ -2792,7 +2907,7 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
             .title(" Snapshot Inspector ")
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(pal::ACCENT)),
+            .border_style(fg(pal::ACCENT)),
     );
     frame.render_widget(modal, area);
 }
@@ -2802,7 +2917,7 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
 /// sanitized again here so control bytes can never spoof the terminal.
 fn render_diff_modal(frame: &mut Frame, app: &mut TuiApp) {
     let area = centered_rect(84, 82, frame.area());
-    frame.render_widget(Clear, area);
+    clear_modal(frame, area);
 
     app.diff_visible = table_page_height(area);
     let (start, end) = window_range(app.diff_scroll, app.diff_lines.len(), app.diff_visible);
@@ -2831,7 +2946,7 @@ fn render_diff_modal(frame: &mut Frame, app: &mut TuiApp) {
             .title_bottom("[↑↓/j/k] Scroll · [PgUp/PgDn] Page · [Home/End] Jump · [Esc] Close")
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(pal::ACCENT)),
+            .border_style(fg(pal::ACCENT)),
     );
     frame.render_widget(modal, area);
 }
@@ -2846,17 +2961,13 @@ fn diff_line_style(level: DiffLineLevel) -> Style {
         };
     }
     match level {
-        DiffLineLevel::Header => Style::default()
-            .fg(pal::ACCENT)
-            .add_modifier(Modifier::BOLD),
-        DiffLineLevel::FileHeader => Style::default()
-            .fg(pal::VIOLET)
-            .add_modifier(Modifier::BOLD),
-        DiffLineLevel::Added => Style::default().fg(pal::SUCCESS),
-        DiffLineLevel::Removed => Style::default().fg(pal::DANGER),
-        DiffLineLevel::Modified => Style::default().fg(pal::WARNING),
-        DiffLineLevel::Summary => Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
-        DiffLineLevel::Note => Style::default().fg(pal::FAINT),
+        DiffLineLevel::Header => fg(pal::ACCENT).add_modifier(Modifier::BOLD),
+        DiffLineLevel::FileHeader => fg(pal::VIOLET).add_modifier(Modifier::BOLD),
+        DiffLineLevel::Added => fg(pal::SUCCESS),
+        DiffLineLevel::Removed => fg(pal::DANGER),
+        DiffLineLevel::Modified => fg(pal::WARNING),
+        DiffLineLevel::Summary => fg(pal::TEXT).add_modifier(Modifier::BOLD),
+        DiffLineLevel::Note => fg(pal::FAINT),
     }
 }
 
@@ -2993,9 +3104,7 @@ fn tab_strip_spans_at(selected: usize, inner_width: usize, tick: u64) -> Vec<Spa
     }
 
     let plain = fg(pal::MUTED);
-    let active = Style::default()
-        .fg(pulse_color(pal::ACCENT, tick))
-        .add_modifier(Modifier::BOLD);
+    let active = fg(pulse_color(pal::ACCENT, tick)).add_modifier(Modifier::BOLD);
     let dim = fg(pal::FAINT);
     let mut spans = vec![Span::raw(" ")];
     if start > 0 {
@@ -3115,9 +3224,32 @@ pub fn use_color() -> bool {
 /// Foreground style that degrades to unstyled text when color is disabled.
 fn fg(color: Color) -> Style {
     if use_color() {
-        Style::default().fg(color)
+        Style::default().fg(theme_color(color))
     } else {
         Style::default()
+    }
+}
+
+/// Clears a modal area and paints the active theme's page colour. `Clear`
+/// alone resets to the terminal's default background, which makes light
+/// themes unreadable inside dialogs.
+fn clear_modal(frame: &mut Frame, area: Rect) {
+    frame.render_widget(Clear, area);
+    if use_color() {
+        frame.render_widget(
+            Block::default().style(Style::default().bg(theme_color(pal::BG))),
+            area,
+        );
+    }
+}
+
+/// Badge labels sit on a semantic accent fill. Dark text reads well on bright
+/// accents; Paper's accents are deep enough to need white text instead.
+fn badge_text_color() -> Color {
+    if current_palette().bg == PAPER.bg {
+        Color::White
+    } else {
+        Color::Black
     }
 }
 
@@ -3126,7 +3258,7 @@ fn fg(color: Color) -> Style {
 fn selection_style() -> Style {
     if use_color() {
         Style::default()
-            .bg(pal::SURFACE)
+            .bg(theme_color(pal::SURFACE))
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -3749,6 +3881,8 @@ mod tests {
             "Confirm the staged",
             "Esc never quits",
             "y / Enter",
+            "Start here",
+            "Theme:",
         ] {
             assert!(text.contains(key), "missing help entry {key}");
         }

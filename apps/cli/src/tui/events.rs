@@ -10,10 +10,26 @@ pub async fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
     if key.kind == KeyEventKind::Release {
         return;
     }
-    // If Help modal is open, Esc / ? / Enter closes it (other keys ignored).
+    // If Help modal is open, Esc / ? / Enter closes it; scroll keys move the
+    // reference so every shortcut remains reachable on short terminals.
     if app.show_help {
-        if let KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter = key.code {
-            app.show_help = false;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => {
+                app.show_help = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.help_scroll = app.help_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.help_scroll = app.help_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                app.help_scroll = app.help_scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                app.help_scroll = app.help_scroll.saturating_add(8);
+            }
+            _ => {}
         }
         return;
     }
@@ -187,8 +203,15 @@ pub async fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
 
         // Help
         KeyCode::Char('?') => {
+            app.help_scroll = 0;
             app.show_help = true;
         }
+
+        // Palette cycling: [T] is deliberately Shift+t so it never collides
+        // with [t] Track. The choice is visual only and never touches vault
+        // data or security decisions.
+        KeyCode::Char('T') => app.cycle_theme(),
+        KeyCode::Char('c') => app.cycle_theme(),
 
         // Tabs direct jump
         KeyCode::Char('1') => app.switch_tab(TuiTab::Overview),

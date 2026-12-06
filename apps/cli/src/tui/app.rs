@@ -24,6 +24,55 @@ fn have_runtime() -> bool {
     tokio::runtime::Handle::try_current().is_ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuiTheme {
+    #[default]
+    Quiet,
+    Midnight,
+    Paper,
+    Ember,
+}
+
+impl TuiTheme {
+    pub const ALL: [TuiTheme; 4] = [
+        TuiTheme::Quiet,
+        TuiTheme::Midnight,
+        TuiTheme::Paper,
+        TuiTheme::Ember,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TuiTheme::Quiet => "Quiet",
+            TuiTheme::Midnight => "Midnight",
+            TuiTheme::Paper => "Paper",
+            TuiTheme::Ember => "Ember",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            TuiTheme::Quiet => "cool slate · cyan",
+            TuiTheme::Midnight => "navy · indigo",
+            TuiTheme::Paper => "light · ink",
+            TuiTheme::Ember => "warm · amber",
+        }
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        match index % Self::ALL.len() {
+            0 => TuiTheme::Quiet,
+            1 => TuiTheme::Midnight,
+            2 => TuiTheme::Paper,
+            _ => TuiTheme::Ember,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::from_index(self as usize + 1)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
     Overview = 0,
@@ -504,6 +553,9 @@ pub fn diff_display_lines(report: &DiffReport) -> Vec<TuiDiffLine> {
 
 pub struct TuiApp {
     pub active_tab: TuiTab,
+    /// Selected visual palette. The renderer reads this on every frame; the
+    /// choice lasts for the session and never changes security behavior.
+    pub theme: TuiTheme,
     pub should_quit: bool,
     pub status_message: String,
     pub status_level: StatusLevel,
@@ -613,6 +665,9 @@ pub struct TuiApp {
     pub(crate) chain_index: usize,
     pub(crate) chain_loading: bool,
     pub show_help: bool,
+    /// Vertical scroll offset for the keyboard reference. The help overlay is
+    /// taller than a small terminal, so it must never trap later shortcuts.
+    pub help_scroll: usize,
     pub show_snapshot_modal: bool,
     /// Pending destructive/expensive action staged by `[a]`/`[x]`.
     /// While `Some`, the confirm modal owns `[y]/[Enter]/[n]/[Esc]`
@@ -650,8 +705,9 @@ impl TuiApp {
     pub fn new(poll_interval: Duration) -> Self {
         let mut app = Self {
             active_tab: TuiTab::Overview,
+            theme: TuiTheme::Quiet,
             should_quit: false,
-            status_message: "Ready. Press [?] for keybindings, [Tab/1-8] to navigate.".into(),
+            status_message: "Ready. [?] Help · [T] Theme · [Tab/1-8] Tabs".into(),
             status_level: StatusLevel::Info,
             last_status_update: Instant::now(),
             anim_tick: 0,
@@ -743,6 +799,7 @@ impl TuiApp {
             chain_index: 0,
             chain_loading: false,
             show_help: false,
+            help_scroll: 0,
             show_snapshot_modal: false,
             confirm_action: None,
 
@@ -783,6 +840,18 @@ impl TuiApp {
 
     pub fn switch_tab(&mut self, tab: TuiTab) {
         self.active_tab = tab;
+    }
+
+    pub fn cycle_theme(&mut self) {
+        self.theme = self.theme.next();
+        self.set_status(
+            format!(
+                "Theme: {} · {}",
+                self.theme.name(),
+                self.theme.description()
+            ),
+            StatusLevel::Info,
+        );
     }
 
     pub fn refresh_local_state(&mut self) {
@@ -2888,6 +2957,22 @@ fn replicate_boundary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_cycle_walks_all_palettes() {
+        let mut app = TuiApp::new(Duration::from_secs(30));
+        assert_eq!(app.theme, TuiTheme::Quiet);
+        for expected in [
+            TuiTheme::Midnight,
+            TuiTheme::Paper,
+            TuiTheme::Ember,
+            TuiTheme::Quiet,
+        ] {
+            app.cycle_theme();
+            assert_eq!(app.theme, expected);
+        }
+        assert!(app.status_message.contains("Theme: Quiet"));
+    }
 
     #[test]
     fn tab_cycle_covers_explorer() {
