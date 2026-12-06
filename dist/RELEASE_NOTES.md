@@ -1,3 +1,48 @@
+# CipherVault 1.0.41 (in preparation)
+
+Terminal-UI posture release. `ciphervault tui` now shows the vault's
+cryptographic suite and each operator's build and receipt suite, and replaces
+the Overview's static invariants block with a live post-quantum posture panel.
+Additive UI only: no protocol, format, receipt, operator or CLI JSON change;
+`PROTOCOL_VERSION` stays 4.
+
+- **Vault suite in the TUI.** The Overview identity card shows `Legacy`,
+  `CV-PQ-1`, or `Unknown`, read from the vault genesis via `store.suite()`.
+- **Live Post-Quantum Posture panel.** Shows `N legacy · N hybrid · N unknown`
+  operator suites, the operator build/version mix, and warnings for no
+  responding operator, mixed legacy+hybrid receipts, operators that predate
+  `receipt_suite` (pre-1.0.39), and mixed operator versions. It names the
+  correct PQ path for the vault's suite, including the human-run
+  `ciphervault_pq_preflight` and `migrate pq` commands; it never executes them.
+- **Operator build/suite columns.** The Operators tab adds Version and Suite
+  columns and shows Build (version + build SHA) and Receipts in the detail
+  pane. The probe already fetched `/v1/info`; the fields are now retained.
+- **Docs.** README corrected from 6 to 7 views; the workflow guide corrected
+  from 1–6 to 1–7 tabs and documents the suite/posture data.
+- **Compatibility.** Same wire format and CLI JSON as 1.0.40. A 1.0.40 plugin
+  or script keeps working; the new UI only consumes data 1.0.40 already
+  exposes.
+- **Verified locally** (hosted CI is billing-locked; every job runs 0 steps,
+  so nothing here was validated by CI). Rust workspace on this tree
+  (Windows): `cargo fmt --all -- --check` and
+  `cargo clippy --workspace --all-targets --locked -- -D warnings` are
+  clean; `cargo test --workspace --locked --no-fail-fast -j 2` exited 0
+  with 1,347 passed, 0 failed and 6 ignored, plus 4 filtered by name,
+  across 126 test binaries (101 with tests) in 30m20s. The timing-sensitive
+  `pq_purge_drill` target was skipped by name in the workspace battery and
+  passed standalone in 9.50s. Four tests were skipped by name: the
+  timing-sensitive PQ purge drill and three environmental tests:
+  `connect_authenticates_before_enrollment_and_keeps_bound_browser_handoff`,
+  `required_mfa_with_null_stdin_exits_without_prompt_or_enrollment` and
+  `cli_exports_pinned_inventory_consumable_after_restart`. The TUI suite adds
+  four tests (64 TUI tests, 333 CLI library tests). Hermes plugin 282 passed
+  (8 skipped; one is the opt-in live-fleet test), MCP 14 passed, Hermes
+  Desktop 12/12, dashboard audit passed, version check in sync. Linux and
+  macOS are cross-built and were not run on real hosts. The release assets
+  are signed with the release key and published after the tag.
+
+---
+
 # CipherVault 1.0.40
 
 Status-report release. `ciphervault status --json` now reports the vault's
