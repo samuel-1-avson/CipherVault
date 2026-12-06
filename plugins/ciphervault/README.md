@@ -146,7 +146,7 @@ hermes ciphervault doctor
 ```
 
 The catalog installs the version it pins, which can lag this repository (it was
-v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.6 and all 16
+v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.7 and all 16
 tools, copy `plugins/ciphervault/` into `$HERMES_HOME/plugins/ciphervault/`
 (default `~/.hermes`), then run `hermes plugins enable ciphervault`.
 
@@ -164,8 +164,8 @@ before you save. The save and seal behavior is unchanged since v0.8.2.
 v0.8.0 adds a 13th tool, `ciphervault_restore_preview`, and the
 `history_limit` and `watcher_health` options of `ciphervault_status`. All
 three need the CLI flags `history --json --limit`, `restore --dry-run
---json`, and `status --json --watcher`, first shipped in v1.0.39 (the pinned
-release). An older CLI returns
+--json`, and `status --json --watcher`, first shipped in v1.0.39 and present in
+the pinned v1.0.40. An older CLI returns
 `error_code: "cli_unsupported"` for those options, and the plain status and
 every other tool work as before. `hermes ciphervault doctor` reports them
 under `optional_capabilities` without failing. With an older CLI, build the
@@ -265,7 +265,7 @@ For required-MFA accounts, use a CLI build containing hosted MFA step-up
 support: `ciphervault auth connect` authenticates the account first and
 asks for a fresh unused authenticator code in your own terminal, with
 input hidden. Local `auth login` and browser MFA do not authorize that
-CLI session. The pinned v1.0.39 release includes this connection fix, as do
+CLI session. The pinned v1.0.40 release includes this connection fix, as do
 v1.0.33 and later; v1.0.32 and earlier do not. Never send codes
 or session credentials through agent tools, chat, arguments, or environment
 variables. Keep MFA enabled. Account linking is not proof of fleet backup;
@@ -287,9 +287,8 @@ v0.8.3 adds `ciphervault_doctor`, a read-only wrapper for `ciphervault doctor
 returns `status`, `failures`, and the named checks; `degraded` is a normal
 result, not a tool error.
 
-1.0.39 also makes CV-PQ-1 available. The plugin pins that release and works
-with both vault suites, but it deliberately does **not** create or migrate
-vaults:
+v1.0.40 includes CV-PQ-1. The plugin pins that release and works with both
+vault suites, but it deliberately does **not** create or migrate vaults:
 
 - `ciphervault init --suite pq` and `ciphervault migrate pq --kit <file>` are
   interactive CLI operations. `migrate pq` needs the offline recovery kit,
@@ -314,9 +313,8 @@ refuses non-public, unresolvable or redirecting endpoints.
 
 v0.8.6 consumes the additive `suite` field in `ciphervault status --json`
 (`legacy` or `pq`) and exposes it as `vault_suite` / `vault_suite_supported`
-on `ciphervault_status`. The field ships in a CLI newer than 1.0.39; with the
-pinned 1.0.39 binary the plugin reports `unknown` and says so rather than
-guessing.
+on `ciphervault_status`. The field ships in v1.0.40 (the pinned release); with
+an older CLI the plugin reports `unknown` and says so rather than guessing.
 
 `ciphervault_pq_preflight` uses that field plus `ciphervault_operator_info`
 to answer "can this vault migrate?" without touching the kit or running
