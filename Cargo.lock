@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-account"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "anyhow",
  "axum",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-agent"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "anyhow",
  "chrono",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-chain"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-cli"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "anyhow",
  "axum",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-crypto"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "argon2",
  "blake2 0.10.6",
@@ -718,14 +718,14 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-file-lock"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "ciphervault-format"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "ciborium",
  "ciphervault-crypto",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-local-store"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "anyhow",
  "ciphervault-crypto",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-maintenance"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "anyhow",
  "axum",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-operator"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "axum",
  "chrono",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-recovery"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "anyhow",
  "chrono",
@@ -842,11 +842,11 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-redact"
-version = "1.0.39"
+version = "1.0.40"
 
 [[package]]
 name = "ciphervault-snapshot"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "chrono",
  "ciphervault-crypto",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-storage"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "chrono",
  "ciborium",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "ciphervault-translog"
-version = "1.0.39"
+version = "1.0.40"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
