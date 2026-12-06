@@ -9,11 +9,10 @@ guessing. Additive: no protocol, format, receipt or operator change;
   (Ed25519/X25519), `pq` (CV-PQ-1), or `null` in the no-vault JSON. The human
   status report prints `Suite: legacy|pq`. Every other field in the gutter
   contract is unchanged.
-- **Hermes plugin.** Plugin 0.8.6 consumes the field (`vault_suite` /
-  `vault_suite_supported`) and its `ciphervault_pq_preflight` tool uses it.
-  The plugin pin moves to 1.0.40 in the follow-up re-pin PR once the assets
-  exist; until then, 0.8.6 against 1.0.39 reports `unknown` instead of
-  guessing.
+- **Hermes plugin.** Plugin 0.8.7 pins 1.0.40, consumes the field
+  (`vault_suite` / `vault_suite_supported`), and its
+  `ciphervault_pq_preflight` tool uses it. With an older CLI the plugin
+  reports `unknown` instead of guessing.
 - **Compatibility.** 1.0.39's receipt-suite flag day is unchanged. A 1.0.38
   client still cannot push to a 1.0.39+ operator running `hybrid` receipts;
   the operator default remains `legacy`.
@@ -21,11 +20,13 @@ guessing. Additive: no protocol, format, receipt or operator change;
   so nothing here was validated by CI). Rust workspace on this tree
   (Windows): `cargo fmt --all -- --check` and
   `cargo clippy --workspace --all-targets --locked -- -D warnings` are
-  clean; `cargo test --workspace --locked --no-fail-fast -j 2` ran 125
-  suites with 1,343 passed, 0 failed and 6 ignored in 28m28s. The
-  timing-sensitive `pq_purge_drill` target hung for over 15 minutes with no
-  CPU progress and was killed; the same test passed standalone in 7.06s in
-  the rerun. Three tests were skipped by name for environmental
+  clean; `cargo test --workspace --locked --no-fail-fast -j 2` completed 125
+  suites with 1,343 passed, 0 failed and 6 ignored among the tests that
+  finished, in 28m28s. The timing-sensitive `pq_purge_drill` target hung
+  under whole-workspace load and was killed, so the full command **exits 101
+  on that target**; the same test passes standalone — 7.06s in the first
+  rerun and 8.02s again on 2026-12-06. Three tests were skipped by name for
+  environmental
   reasons: `connect_authenticates_before_enrollment_and_keeps_bound_browser_handoff`,
   `required_mfa_with_null_stdin_exits_without_prompt_or_enrollment` and
   `cli_exports_pinned_inventory_consumable_after_restart`. Hermes plugin 281
