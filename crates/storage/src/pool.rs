@@ -225,6 +225,31 @@ impl MultiOperatorPool {
         );
     }
 
+    /// Opens a connection to every operator before replication by fetching
+    /// its public `/v1/info`, so the TCP+TLS handshake (and DNS) overlaps
+    /// the caller's local work instead of preceding the first write.
+    ///
+    /// Nothing secret or vault-scoped is sent: `/v1/info` is an anonymous
+    /// GET that carries no session, vault scope, account identity, trace ID
+    /// or voucher, whatever this pool's clients hold. A client whose pin
+    /// configuration was rejected sends nothing. The answers are only
+    /// counted: replication fetches and checks every identity again.
+    ///
+    /// The returned future owns clones of the clients, which share their
+    /// connection pools with this pool, so it can be spawned while the
+    /// caller works. It resolves to the number of operators that answered
+    /// with a valid identity.
+    pub fn preconnect(&self) -> impl std::future::Future<Output = usize> + Send + 'static {
+        let clients = self.clients.clone();
+        async move {
+            join_all(clients.iter().map(OperatorClient::get_info))
+                .await
+                .into_iter()
+                .filter(Result::is_ok)
+                .count()
+        }
+    }
+
     /// Discovers active peer operators from current endpoints via P2P gossip and dynamically expands the pool.
     /// Returns the number of newly discovered and verified peer operators.
     pub async fn discover_and_expand_peers(&mut self) -> Result<usize, StorageError> {
@@ -984,5 +1009,42 @@ mod tests {
             Some(pins),
         );
         assert!(!reused);
+    }
+
+    #[tokio::test]
+    async fn preconnect_sends_one_anonymous_info_request_and_warms_the_pool() {
+        let (endpoint, connections, requests) = counting_operator().await;
+        let http = OperatorClient::default_http_client();
+        let pool = MultiOperatorPool::build(vec![endpoint.clone()], None, |endpoint| {
+            OperatorClient::with_http_client(endpoint, http.clone())
+        });
+        pool.set_trace_id(&OperatorClient::new_trace_id());
+        pool.set_account_identity("acct-1", &"ab".repeat(32));
+
+        // `{}` is no identity, so no operator counts as answered.
+        assert_eq!(tokio::spawn(pool.preconnect()).await.unwrap(), 0);
+        settle().await;
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let head = requests[0].to_ascii_lowercase();
+            assert!(head.starts_with("get /v1/info http/1.1\r\n"), "{head}");
+            assert!(!head.contains("x-ciphervault-"), "{head}");
+            assert!(!head.contains("authorization"), "{head}");
+        }
+
+        // The pool's next request rides the warmed connection.
+        let _ = pool.clients()[0].get_info().await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // A client whose pin configuration was rejected sends nothing.
+        let rejected = MultiOperatorPool::build(
+            vec![endpoint.clone()],
+            Some("http://elsewhere.invalid=00"),
+            OperatorClient::new,
+        );
+        assert_eq!(rejected.preconnect().await, 0);
+        assert_eq!(requests.lock().unwrap().len(), 2);
     }
 }
