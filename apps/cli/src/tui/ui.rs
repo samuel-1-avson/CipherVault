@@ -636,7 +636,10 @@ fn render_stat(
 
 fn render_activity_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let today = Utc::now().date_naive();
-    let days = if area.width >= 96 { 30 } else { 14 };
+    // Fill the available width with one column per day (3 terminal cells per
+    // day: two commit bars and one push bar). Cap the history at 90 days so a
+    // very wide terminal still reads as a time series, not a texture.
+    let days = ((area.width.saturating_sub(4)) / 3).clamp(14, 90);
     let start_day = today - chrono::Duration::days((days - 1) as i64);
 
     let mut all_commits_by_day: BTreeMap<NaiveDate, u32> = BTreeMap::new();
@@ -705,13 +708,22 @@ fn render_activity_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .iter()
         .max_by_key(|(_day, count)| **count)
         .map(|(day, count)| (*day, *count));
+    let mut event_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in &app.activity {
+        *event_counts.entry(entry.event_type.clone()).or_default() += 1;
+    }
+    let mut event_mix: Vec<(String, usize)> = event_counts.into_iter().collect();
+    event_mix.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    event_mix.truncate(4);
 
+    let kpi_height = if area.height >= 24 { 6 } else { 4 };
+    let lower_height = if area.height >= 30 { 14 } else { 8 };
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
-            Constraint::Length(11),
-            Constraint::Min(9),
+            Constraint::Length(kpi_height),
+            Constraint::Min(8),
+            Constraint::Length(lower_height),
         ])
         .split(area);
     let kpi_body = section_header(
@@ -721,42 +733,49 @@ fn render_activity_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         Some("local vault   ·   lifetime"),
         pal::ACCENT,
     );
-    let kpi_group = |label: &'static str, value: String, color: Color| -> Vec<Span<'static>> {
-        vec![
-            Span::styled(format!("{label:<12}"), fg(pal::FAINT)),
-            Span::styled(
-                format!("{value:<7}"),
-                fg(color).add_modifier(Modifier::BOLD),
-            ),
-        ]
-    };
-    let kpis = vec![
-        Line::from(
-            [
-                kpi_group("COMMITS", commits_total.to_string(), pal::ACCENT),
-                kpi_group("PUSHES", pushes_total.to_string(), pal::SUCCESS),
-                kpi_group("SYNCS", syncs_total.to_string(), pal::TEXT),
-                kpi_group("EVENTS", app.activity.len().to_string(), pal::MUTED),
-            ]
-            .concat(),
-        ),
-        Line::from(
-            [
-                kpi_group("ACTIVE DAYS", active_days.to_string(), pal::TEXT),
-                kpi_group("BEST STREAK", format!("{best_streak}d"), pal::TEXT),
-                kpi_group("LAST COMMIT", last_commit, pal::MUTED),
-                kpi_group(
-                    "LAST PUSH",
-                    last_push
-                        .map(|entry| relative_time(entry.created_at_utc))
-                        .unwrap_or_else(|| "never".into()),
-                    pal::MUTED,
-                ),
-            ]
-            .concat(),
+    let first_row = [
+        ("COMMITS", commits_total.to_string(), pal::ACCENT),
+        ("PUSHES", pushes_total.to_string(), pal::SUCCESS),
+        ("SYNCS", syncs_total.to_string(), pal::TEXT),
+        ("EVENTS", app.activity.len().to_string(), pal::MUTED),
+    ];
+    let second_row = [
+        ("ACTIVE DAYS", active_days.to_string(), pal::TEXT),
+        ("BEST STREAK", format!("{best_streak}d"), pal::TEXT),
+        ("LAST COMMIT", last_commit, pal::MUTED),
+        (
+            "LAST PUSH",
+            last_push
+                .map(|entry| relative_time(entry.created_at_utc))
+                .unwrap_or_else(|| "never".into()),
+            pal::MUTED,
         ),
     ];
-    frame.render_widget(Paragraph::new(kpis).wrap(Wrap { trim: true }), kpi_body);
+    let kpi_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+        .split(kpi_body);
+    for (row, group) in [first_row, second_row].iter().enumerate() {
+        let cells = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Ratio(1, 4),
+                Constraint::Ratio(1, 4),
+                Constraint::Ratio(1, 4),
+                Constraint::Ratio(1, 4),
+            ])
+            .split(kpi_rows[row]);
+        for (cell, (label, value, color)) in cells.iter().zip(group.iter()) {
+            let lines = vec![
+                Line::from(Span::styled(*label, fg(pal::FAINT))),
+                Line::from(Span::styled(
+                    value.clone(),
+                    fg(*color).add_modifier(Modifier::BOLD),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), *cell);
+        }
+    }
 
     render_activity_chart(
         frame,
@@ -780,6 +799,7 @@ fn render_activity_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         last_push,
         syncs_total,
         failures_total,
+        &event_mix,
     );
     render_activity_recent(frame, app, lower[1]);
 }
@@ -805,7 +825,7 @@ fn render_activity_chart(
         Some(&format!("█ commits   ▓ pushes   ·   peak {peak}")),
         pal::ACCENT,
     );
-    let bar_rows = body.height.saturating_sub(2).clamp(1, 7);
+    let bar_rows = body.height.saturating_sub(2).max(1);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -881,6 +901,7 @@ fn render_activity_report(
     last_push: Option<&ciphervault_local_store::ActivityEntry>,
     syncs: usize,
     failures: usize,
+    event_mix: &[(String, usize)],
 ) {
     let body = section_header(frame, area, "ANALYTICS REPORT", None, pal::MUTED);
     let bar_width = 14usize;
@@ -935,6 +956,24 @@ fn render_activity_report(
             fg(pal::FAINT),
         )));
     }
+    if !event_mix.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("EVENT MIX", fg(pal::FAINT))));
+        let peak = event_mix.first().map(|(_, count)| *count).unwrap_or(1);
+        let mix_width = 10usize;
+        for (event, count) in event_mix {
+            let filled = (count * mix_width).div_ceil(peak).max(1);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{:<18}", truncate_text(event, 18)),
+                    fg(activity_event_color(event)),
+                ),
+                Span::styled("█".repeat(filled), fg(activity_event_color(event))),
+                Span::styled("░".repeat(mix_width - filled), fg(pal::FAINT)),
+                Span::styled(format!("  {count}"), fg(pal::MUTED)),
+            ]));
+        }
+    }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
 }
 
@@ -956,10 +995,11 @@ fn render_activity_recent(frame: &mut Frame, app: &TuiApp, area: Rect) {
         return;
     }
     let max_summary = (body.width as usize).saturating_sub(35).max(8);
+    let visible_rows = (body.height as usize).max(1);
     let lines: Vec<Line> = app
         .activity
         .iter()
-        .take(8)
+        .take(visible_rows)
         .map(|entry| {
             let when = relative_time(entry.created_at_utc);
             let event = sanitize_cell(&entry.event_type);
