@@ -397,6 +397,8 @@ function defaultHandlers(overrides = {}) {
       operators: 3,
       current_epoch: 2,
       cli_version: '1.0.35',
+      vault_suite: 'legacy',
+      vault_suite_supported: true,
       policy_profiles: [
         {
           name: 'test',
@@ -447,6 +449,16 @@ function defaultHandlers(overrides = {}) {
       unreferenced_in_code: [],
       value_anomalies: [{ key: 'LEGACY_TOKEN', file: '.env', issue: 'EMPTY_VALUE' }]
     }),
+    'GET /pq-preflight': () => ({
+      success: true,
+      vault_suite: 'legacy',
+      migration_needed: true,
+      ready: false,
+      blockers: ['2 operator(s) unreachable'],
+      warnings: [],
+      operators: { reachable: 1, total: 3, suites: ['legacy'], hybrid_operators: 0 },
+      command: 'ciphervault migrate pq --vault . --kit <offline-kit-file>'
+    }),
     'POST /seal': () => ({ binary: 'ok', vault: true, working_tree_sealed: true }),
     'POST /set': ({ body }) => ({
       success: true,
@@ -496,11 +508,16 @@ test('all registered surfaces independently destructure { ctx } and invoke statu
   assert.doesNotMatch(paneText, /Vault backend unavailable/)
   assert.match(paneText, /v1234abcd/)
   assert.match(paneText, /sealed \(0B on disk\)/)
+  assert.match(paneText, /Legacy/)
+  assert.match(paneText, /PQ migration/)
+  assert.match(paneText, /Blocked/)
+  assert.match(paneText, /2 operator\(s\) unreachable/)
   const paneEndpoints = hPane.restCalls.map(c => `${c.method} ${c.endpoint}`)
   assert.ok(paneEndpoints.includes(`GET /status?cwd=${enc}`), `missing GET /status: ${paneEndpoints}`)
   assert.ok(paneEndpoints.includes(`GET /audit?cwd=${enc}&limit=10`), `missing GET /audit: ${paneEndpoints}`)
   assert.ok(paneEndpoints.includes(`GET /pending-prompts?cwd=${enc}`), `missing GET /pending-prompts: ${paneEndpoints}`)
   assert.ok(paneEndpoints.includes(`GET /env-health?cwd=${enc}`), `missing GET /env-health: ${paneEndpoints}`)
+  assert.ok(paneEndpoints.includes(`GET /pq-preflight?cwd=${enc}`), `missing GET /pq-preflight: ${paneEndpoints}`)
 
   // Refresh button refetches status + dependent vault queries
   const beforeRefresh = hPane.restCalls.length
@@ -518,10 +535,13 @@ test('all registered surfaces independently destructure { ctx } and invoke statu
   const pageText = collectText(pageTree).join('\n')
   assert.doesNotMatch(pageText, /Vault backend unavailable/)
   assert.match(pageText, /v1234abcd/)
+  assert.match(pageText, /Legacy/)
+  assert.match(pageText, /PQ migration/)
   assert.ok(hPage.restCalls.some(c => c.method === 'GET' && c.endpoint === `/status?cwd=${enc}`))
   assert.ok(hPage.restCalls.some(c => c.method === 'GET' && c.endpoint === `/audit?cwd=${enc}&limit=10`))
   assert.ok(hPage.restCalls.some(c => c.method === 'GET' && c.endpoint === `/pending-prompts?cwd=${enc}`))
   assert.ok(hPage.restCalls.some(c => c.method === 'GET' && c.endpoint === `/env-health?cwd=${enc}`))
+  assert.ok(hPage.restCalls.some(c => c.method === 'GET' && c.endpoint === `/pq-preflight?cwd=${enc}`))
 
   // Fresh harness for VaultChip
   const hChip = createHarness({ cwd, handlers: defaultHandlers() })
@@ -541,7 +561,12 @@ test('Network Explorer renders in Hermes and supports lookup and local block nav
   const block = { height: 2, hash: 'cd'.repeat(32), commitments: 1, signatures: 1, timestamp_signed: true, timestamp_ms: 1760000000000 }
   const h = createHarness({ cwd: '/workspace/vault', handlers: {
     '/explorer': () => ({ state: 'ready', counts: { reachable: 2, total: 3 }, feed: { count: 1 },
-      operators_available: true, operators: [{ operator_id: 'op1', status: 'reachable', latency_ms: 42 }],
+      operators_available: true, operator_info_available: true,
+      operator_summary: { reachable: 2, total: 3, suites: ['hybrid'], versions: ['1.0.40'],
+        mixed_suites: false, mixed_versions: false, hybrid_operators: 1,
+        warnings: ['At least one operator signs hybrid cvpq1 receipts.'] },
+      operators: [{ operator_id: 'op1', status: 'reachable', latency_ms: 42,
+        receipt_suite: 'hybrid', binary_version: '1.0.40', build_sha: 'aa1dc3bff0e11abf' }],
       anchors_available: true, anchors: [{ tx_hash_hex: cid, block_number: 2, finality_status: 'unverified' }] }),
     '/explorer/object': () => ({ state: 'ready', cid, quorum: { present: 2, required: 3, satisfied: false },
       replicas: [{ operator_id: 'op1', status: 'present' }] }),
@@ -555,6 +580,9 @@ test('Network Explorer renders in Hermes and supports lookup and local block nav
   assert.match(text, /Network Explorer/)
   assert.match(text, /2 \/ 3 responding/)
   assert.match(text, /42 ms/)
+  assert.match(text, /Fleet warnings/)
+  assert.match(text, /suite hybrid/)
+  assert.match(text, /v1\.0\.40 · aa1dc3bf/)
   assert.equal(h.restCalls.length, 1)
 
   findAll(tree, node => node.props?.['aria-label'] === 'Object CID')[0]

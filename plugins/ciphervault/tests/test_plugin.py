@@ -2469,6 +2469,7 @@ def test_dashboard_plugin_api_hardening_and_endpoints(tmp_path, monkeypatch):
                 "working_tree_sealed": True,
                 "working_tree_plaintext_files": 0,
                 "operators": ["https://op1.cipherv.online"],
+                "suite": "pq",
                 "unexpected_secret_field": "should-be-stripped",
             }))
         if argv[1] == "push":
@@ -2488,6 +2489,8 @@ def test_dashboard_plugin_api_hardening_and_endpoints(tmp_path, monkeypatch):
     st = api._status(str(tmp_path))
     assert st["working_tree_sealed"] is True
     assert st["working_tree_plaintext_files"] == 0
+    assert st["vault_suite"] == "pq"
+    assert st["vault_suite_supported"] is True
     assert "unexpected_secret_field" not in st
     assert "OPENAI_API_KEY" not in calls[-1][1]["env"]
 
@@ -2518,7 +2521,76 @@ def test_dashboard_plugin_api_hardening_and_endpoints(tmp_path, monkeypatch):
     assert "/seal?cwd=" in desktop_js
     assert "/set?cwd=" in desktop_js
     assert "/pending-prompts?cwd=" in desktop_js
+    assert "/pq-preflight?cwd=" in desktop_js
+    assert "vault_suite" in desktop_js
     assert "Save to Vault" in desktop_js
+
+
+def test_dashboard_explorer_merges_operator_suites_and_pq_preflight(tmp_path, monkeypatch):
+    import importlib.util as _ilu
+    api_spec = _ilu.spec_from_file_location("cv_plugin_api_suite", PLUGIN_DIR / "dashboard" / "plugin_api.py")
+    api = _ilu.module_from_spec(api_spec)
+    api_spec.loader.exec_module(api)
+
+    def fake_public(path):
+        if path == "/api/explorer/overview":
+            return {
+                "operators": {"reachable": 2, "total": 3},
+                "anchors": {"count": 1, "status": "ok"},
+                "observed_at_utc": "2026-12-06T00:00:00Z",
+            }
+        if path == "/api/operators":
+            return [{"operator_id": "cv-operator-1", "display_name": "cv-operator-1",
+                     "region": "us-central1", "status": "reachable", "latency_ms": 12}]
+        if path == "/api/anchors":
+            return []
+        raise AssertionError(path)
+
+    monkeypatch.setattr(api, "_read_public_explorer", fake_public)
+    monkeypatch.setattr(api._cv_tools, "_tool_operator_info", lambda params: json.dumps({
+        "success": True,
+        "reachable": 2,
+        "total": 3,
+        "suites": ["hybrid", "legacy"],
+        "mixed_suites": True,
+        "hybrid_operators": 1,
+        "versions": ["1.0.40"],
+        "mixed_versions": False,
+        "warnings": ["Receipt suites are mixed; a push verifies all replicas."],
+        "operators": [
+            {"endpoint": "https://op1.cipherv.online", "reachable": True,
+             "operator_id": "cv-operator-1", "binary_version": "1.0.40",
+             "build_sha": "aa1dc3bff0e11abf", "receipt_suite": "legacy"},
+            {"endpoint": "https://op2.cipherv.online", "reachable": True,
+             "operator_id": "cv-operator-2", "binary_version": "1.0.40",
+             "build_sha": "aa1dc3bff0e11abf", "receipt_suite": "hybrid"},
+        ],
+    }))
+
+    out = api._public_explorer_overview(str(tmp_path))
+    assert out["operator_info_available"] is True
+    assert out["operators"][0]["receipt_suite"] == "legacy"
+    assert out["operators"][0]["binary_version"] == "1.0.40"
+    assert out["operator_summary"]["mixed_suites"] is True
+    assert out["operator_summary"]["hybrid_operators"] == 1
+    assert "mixed" in out["operator_summary"]["warnings"][0].lower()
+
+    monkeypatch.setattr(api._cv_tools, "_tool_pq_preflight", lambda params: json.dumps({
+        "success": True,
+        "vault_suite": "legacy",
+        "migration_needed": True,
+        "ready": False,
+        "blockers": ["operators older than 1.0.39: cv-operator-3"],
+        "warnings": [],
+        "operators": {"reachable": 3, "total": 3, "suites": ["legacy"], "hybrid_operators": 0},
+        "command": "ciphervault migrate pq --vault . --kit <offline-kit-file>",
+    }))
+    if api.router is not None:
+        preflight = api.pq_preflight(str(tmp_path))
+        assert preflight["ready"] is False
+        assert preflight["vault_suite"] == "legacy"
+        assert "older than 1.0.39" in preflight["blockers"][0]
+
 
 
 def test_secret_prompt_queued_and_interactive(ctx, tmp_path, monkeypatch):

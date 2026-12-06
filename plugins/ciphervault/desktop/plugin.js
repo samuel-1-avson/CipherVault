@@ -66,6 +66,17 @@ function useEnvHealth(ctx, enabled) {
   })
 }
 
+function usePqPreflight(ctx, enabled) {
+  const cwd = useValue(host.state.cwd)
+  return useQuery({
+    queryKey: [ID, 'pq-preflight', String(cwd || '')],
+    enabled: Boolean(enabled),
+    retry: false,
+    refetchInterval: 60000,
+    queryFn: async () => ctx.rest('/pq-preflight?cwd=' + encodeURIComponent(String(cwd || '')), { timeoutMs: 20000 })
+  })
+}
+
 function SecretEntryDrawer({
   ctx,
   cwd,
@@ -351,6 +362,118 @@ function SecretEntryDrawer({
   })
 }
 
+function PQPreflightCard({ preflightQ }) {
+  const t = usePluginI18n(ID)
+  const data = preflightQ?.data
+  const failed = preflightQ?.isError || (data && data.success === false)
+  if (!data || failed || (preflightQ?.isLoading && !data)) {
+    return jsxs('div', {
+      className: 'mt-2 rounded-lg border border-(--ui-stroke-secondary) p-2 text-[0.6875rem]',
+      children: [
+        jsx('div', { className: 'font-medium text-(--ui-text-secondary)', children: t('pqTitle') }),
+        jsx('div', {
+          className: 'mt-0.5 text-(--ui-text-tertiary)',
+          children: preflightQ?.isLoading && !failed
+            ? t('pqChecking')
+            : (data?.error ? String(data.error) : t('pqUnavailable'))
+        })
+      ]
+    })
+  }
+  const suite = data.vault_suite === 'pq' ? 'pq' : data.vault_suite === 'legacy' ? 'legacy' : 'unknown'
+  const already = suite === 'pq'
+  const ready = Boolean(data.ready)
+  const statusLabel = already ? t('pqAlready') : ready ? t('pqReady') : t('pqBlocked')
+  const statusClass = already || ready
+    ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-300'
+    : 'border-amber-400/40 bg-amber-500/10 text-amber-300'
+  const blockers = Array.isArray(data.blockers) ? data.blockers.slice(0, 4) : []
+  const warnings = Array.isArray(data.warnings) ? data.warnings.slice(0, 4) : []
+  const ops = data.operators && typeof data.operators === 'object' ? data.operators : {}
+  const suites = Array.isArray(ops.suites) && ops.suites.length ? ops.suites.join(', ') : t('suiteUnknown')
+  const command = typeof data.command === 'string' ? data.command : ''
+  return jsxs('div', {
+    className: 'mt-2 rounded-lg border border-(--ui-stroke-secondary) p-2',
+    children: [
+      jsxs('div', {
+        className: 'flex items-center justify-between gap-2',
+        children: [
+          jsx('span', {
+            className: 'text-[0.6875rem] font-medium uppercase tracking-wide text-(--ui-text-tertiary)',
+            children: t('pqTitle')
+          }),
+          jsx('span', {
+            className: cn('rounded border px-1.5 py-0.5 text-[0.625rem] font-medium', statusClass),
+            children: statusLabel
+          })
+        ]
+      }),
+      jsx('div', {
+        className: 'mt-1 text-[0.6875rem] text-(--ui-text-tertiary)',
+        children: `${ops.reachable ?? '—'}/${ops.total ?? '—'} ${t('pqOperators')} · ${suites}`
+      }),
+      blockers.length
+        ? jsxs('div', {
+            className: 'mt-1.5',
+            children: [
+              jsx('div', {
+                className: 'text-[0.625rem] font-medium uppercase tracking-wide text-amber-300',
+                children: t('pqBlockers')
+              }),
+              jsx('ul', {
+                className: 'mt-0.5 list-disc space-y-0.5 pl-4',
+                children: blockers.map((item, index) => jsx('li', {
+                  className: 'text-[0.6875rem] leading-snug text-amber-200',
+                  children: String(item)
+                }, `pq-blocker-${index}`))
+              })
+            ]
+          })
+        : null,
+      warnings.length
+        ? jsxs('div', {
+            className: 'mt-1.5',
+            children: [
+              jsx('div', {
+                className: 'text-[0.625rem] font-medium uppercase tracking-wide text-amber-300',
+                children: t('pqWarnings')
+              }),
+              jsx('ul', {
+                className: 'mt-0.5 list-disc space-y-0.5 pl-4',
+                children: warnings.map((item, index) => jsx('li', {
+                  className: 'text-[0.6875rem] leading-snug text-amber-200',
+                  children: String(item)
+                }, `pq-warning-${index}`))
+              })
+            ]
+          })
+        : null,
+      already
+        ? jsx('div', { className: 'mt-1 text-[0.6875rem] text-(--ui-text-tertiary)', children: t('pqNoMigration') })
+        : null,
+      ready && command
+        ? jsxs('div', {
+            className: 'mt-1.5',
+            children: [
+              jsx('div', {
+                className: 'text-[0.625rem] font-medium uppercase tracking-wide text-(--ui-text-tertiary)',
+                children: t('pqCommand')
+              }),
+              jsx('code', {
+                className: 'mt-0.5 block break-all rounded bg-(--chrome-action-hover) px-1.5 py-1 text-[0.625rem] text-(--ui-text-secondary)',
+                children: command
+              })
+            ]
+          })
+        : null,
+      jsx('div', {
+        className: 'mt-1 text-[0.625rem] text-(--ui-text-quaternary)',
+        children: t('pqPlanning')
+      })
+    ]
+  })
+}
+
 function StatusBody({ ctx }) {
   const t = usePluginI18n(ID)
   const cwd = useValue(host.state.cwd)
@@ -359,6 +482,7 @@ function StatusBody({ ctx }) {
   const auditQ = useVaultAudit(ctx, vaultReady)
   const pendingQ = usePendingPrompts(ctx, vaultReady)
   const healthQ = useEnvHealth(ctx, vaultReady)
+  const preflightQ = usePqPreflight(ctx, vaultReady)
   const [sealing, setSealing] = useState(false)
   const [generatingKey, setGeneratingKey] = useState(null)
   const [drawerOpen, setDrawerOpen] = useState(null)
@@ -509,6 +633,17 @@ function StatusBody({ ctx }) {
     })
   } else {
     const d = q.data
+    const suite = d.vault_suite === 'pq' ? 'pq' : d.vault_suite === 'legacy' ? 'legacy' : 'unknown'
+    const suiteSupported = d.vault_suite_supported === true
+    const suiteLabel = suite === 'pq' ? t('suitePq') : suite === 'legacy' ? t('suiteLegacy') : t('suiteUnknown')
+    const suiteClass = suite === 'pq'
+      ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-300'
+      : suite === 'legacy'
+        ? 'border-amber-400/40 bg-amber-500/10 text-amber-300'
+        : 'border-(--ui-stroke-secondary) bg-(--chrome-action-hover) text-(--ui-text-tertiary)'
+    const suiteHint = !suiteSupported
+      ? t('suiteUnknownHint')
+      : suite === 'pq' ? t('suitePqHint') : t('suiteLegacyHint')
     const row = (label, value) => jsxs('div', {
       className: 'flex items-baseline justify-between gap-2 py-0.5',
       children: [
@@ -539,6 +674,17 @@ function StatusBody({ ctx }) {
             row(t('fOperators'), d.operators ?? 0),
             row(t('fEpoch'), d.current_epoch ?? '—'),
             row(t('fCli'), d.cli_version || '—'),
+            jsxs('div', {
+              className: 'flex items-center justify-between gap-2 py-0.5',
+              children: [
+                jsx('span', { className: 'text-[0.6875rem] text-(--ui-text-tertiary)', children: t('fSuite') }),
+                jsx('span', {
+                  className: cn('rounded border px-1.5 py-0.5 text-[0.625rem] font-medium uppercase tracking-wide', suiteClass),
+                  title: suiteHint,
+                  children: suiteLabel
+                })
+              ]
+            }),
             row(
               t('fProfiles'),
               policyError
@@ -623,6 +769,7 @@ function StatusBody({ ctx }) {
               : null
           ]
         }),
+        jsx(PQPreflightCard, { preflightQ }),
         !d.working_tree_sealed
           ? jsx('div', {
               className: 'mt-2',
@@ -869,6 +1016,12 @@ function ExplorerOverview({ data, operatorFilter }) {
   const [receipt, setReceipt] = useState(null)
   const operators = Array.isArray(data.operators) ? data.operators : []
   const anchors = Array.isArray(data.anchors) ? data.anchors : []
+  const summary = data.operator_summary && typeof data.operator_summary === 'object' ? data.operator_summary : null
+  const warnings = Array.isArray(summary?.warnings) ? [...summary.warnings] : []
+  if (summary && (summary.reachable ?? 0) > 0
+      && (!Array.isArray(summary.suites) || summary.suites.length === 0)) {
+    warnings.push('Receipt suite is not reported by these operators (binary older than 1.0.39).')
+  }
   const reachable = explorerCount(data.counts?.reachable)
   const total = explorerCount(data.counts?.total)
   const needle = operatorFilter.trim().toLowerCase()
@@ -878,6 +1031,19 @@ function ExplorerOverview({ data, operatorFilter }) {
   return jsxs('div', {
     className: 'grid min-w-0 gap-3',
     children: [
+      warnings.length ? jsxs('section', {
+        className: 'rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200',
+        role: 'status',
+        children: [
+          jsx('h2', { className: 'font-semibold', children: 'Fleet warnings' }),
+          jsx('ul', {
+            className: 'mt-1 list-disc space-y-1 pl-4',
+            children: warnings.map((warning, index) => jsx('li', {
+              children: String(warning)
+            }, `fleet-warning-${index}`))
+          })
+        ]
+      }) : null,
       jsxs('div', { className: 'grid grid-cols-1 gap-3 sm:grid-cols-2', children: [
         jsxs('section', { className: EXPLORER_CARD, children: [
           jsx('h2', { className: 'font-semibold', children: 'Storage operators' }),
@@ -895,16 +1061,45 @@ function ExplorerOverview({ data, operatorFilter }) {
       ] }),
       jsxs('section', { className: EXPLORER_CARD, children: [
         jsx('h2', { className: 'mb-2 font-semibold', children: 'Operators' }),
-        visible.length ? explorerRows(visible.map((row, index) => jsxs('li', {
-          className: 'flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2',
-          children: [
-            jsx('span', { className: 'break-all', children: row.display_name || row.operator_id || 'Operator' }),
-            jsx('span', { className: EXPLORER_MUTED, children: [
-              row.status === 'reachable' || row.status === 'online' || row.online === true ? 'Responding' : 'No response',
-              row.region, Number.isFinite(row.latency_ms) ? `${row.latency_ms} ms` : null,
-            ].filter(Boolean).join(' · ') }),
-          ],
-        }, String(row.operator_id || index))), 'Operators') :
+        summary ? jsx('p', { className: EXPLORER_MUTED, children: [
+          `${summary.reachable ?? '—'}/${summary.total ?? '—'} with build data`,
+          Array.isArray(summary.suites) && summary.suites.length ? `suites: ${summary.suites.join(', ')}` : 'suites: unknown',
+          Array.isArray(summary.versions) && summary.versions.length ? `versions: ${summary.versions.join(', ')}` : null
+        ].filter(Boolean).join(' · ') }) : null,
+        !data.operator_info_available ? jsx('p', { className: EXPLORER_MUTED, children: data.operator_info_error
+          || 'Operator build metadata needs a local vault context.' }) : null,
+        visible.length ? explorerRows(visible.map((row, index) => {
+          const hasMeta = Boolean(row.receipt_suite || row.binary_version)
+          const suite = row.receipt_suite === 'legacy' ? 'legacy'
+            : row.receipt_suite === 'hybrid' ? 'hybrid' : 'unknown'
+          const suiteClass = suite === 'hybrid'
+            ? 'border-sky-400/40 bg-sky-500/10 text-sky-300'
+            : suite === 'legacy'
+              ? 'border-amber-400/40 bg-amber-500/10 text-amber-300'
+              : 'border-(--ui-stroke-secondary) bg-(--chrome-action-hover) text-(--ui-text-tertiary)'
+          const build = [
+            row.binary_version ? `v${row.binary_version}` : null,
+            row.build_sha ? String(row.build_sha).slice(0, 8) : null
+          ].filter(Boolean).join(' · ')
+          const details = [
+            row.status === 'reachable' || row.status === 'online' || row.online === true ? 'Responding' : 'No response',
+            row.region, Number.isFinite(row.latency_ms) ? `${row.latency_ms} ms` : null
+          ].filter(Boolean).join(' · ')
+          return jsxs('li', {
+            className: 'flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2',
+            children: [
+              jsx('span', { className: 'break-all', children: row.display_name || row.operator_id || 'Operator' }),
+              jsxs('span', { className: 'flex flex-wrap items-center gap-1.5 text-xs text-(--ui-text-secondary)', children: [
+                jsx('span', { className: EXPLORER_MUTED, children: details }),
+                hasMeta ? jsx('span', {
+                  className: cn('rounded border px-1 py-0.5 text-[0.625rem] font-medium uppercase tracking-wide', suiteClass),
+                  children: `suite ${suite}`
+                }) : null,
+                build ? jsx('span', { className: 'text-[0.625rem] text-(--ui-text-tertiary)', children: build }) : null
+              ] })
+            ],
+          }, String(row.operator_id || index))
+        }), 'Operators') :
           jsx('p', { className: EXPLORER_MUTED, children: data.operators_available
             ? (operators.length ? 'No operators match that filter.' : 'No operators reported.') : 'Operator details are unavailable.' }),
       ] }),
@@ -984,9 +1179,9 @@ function ExplorerPage({ ctx }) {
   const [draft, setDraft] = useState('')
   const [query, setQuery] = useState('')
   const [operatorFilter, setOperatorFilter] = useState('')
-  const network = useQuery({ queryKey: [ID, 'explorer'], enabled: mode === 'network', retry: false,
+  const network = useQuery({ queryKey: [ID, 'explorer', cwd], enabled: mode === 'network', retry: false,
     staleTime: 30000, refetchOnWindowFocus: false,
-    queryFn: () => ctx.rest('/explorer', { timeoutMs: 12000 }) })
+    queryFn: () => ctx.rest('/explorer?cwd=' + encodeURIComponent(cwd), { timeoutMs: 20000 }) })
   const lookup = useQuery({ queryKey: [ID, 'explorer-object', query], enabled: mode === 'network' && Boolean(query),
     retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
     queryFn: () => ctx.rest('/explorer/object?cid=' + encodeURIComponent(query), { timeoutMs: 12000 }) })
@@ -1102,6 +1297,13 @@ export default {
         noVault: 'No vault in this workspace',
         noVaultSub: 'Run `ciphervault init` here, then `ciphervault track .env` and `ciphervault push --local`.',
         fVault: 'Vault', fHead: 'Head', fSealed: 'Working tree', fFiles: 'Tracked files', fOperators: 'Operators', fEpoch: 'Epoch', fCli: 'CLI', fProfiles: 'Policy profiles',
+        fSuite: 'Vault suite',
+        suiteLegacy: 'Legacy',
+        suitePq: 'CV-PQ-1',
+        suiteUnknown: 'Unknown',
+        suiteLegacyHint: 'Ed25519/X25519; not post-quantum',
+        suitePqHint: 'Hybrid post-quantum suite',
+        suiteUnknownHint: 'The CLI does not report the vault suite',
         profilesTitle: 'Active policy profiles',
         profilesCount: n => `${n} active`,
         profileKeys: n => `${n} keys`,
@@ -1138,6 +1340,18 @@ export default {
         secretGenErr: e => `Generate failed: ${e}`,
         envHealthTitle: 'Env Health',
         envHealthy: 'healthy',
+        pqTitle: 'PQ migration',
+        pqChecking: 'Checking PQ readiness…',
+        pqUnavailable: 'PQ preflight unavailable',
+        pqReady: 'Ready to migrate',
+        pqBlocked: 'Blocked',
+        pqAlready: 'Already CV-PQ-1',
+        pqNoMigration: 'No migration needed.',
+        pqBlockers: 'Blockers',
+        pqWarnings: 'Warnings',
+        pqCommand: 'Human-run command',
+        pqOperators: 'operators',
+        pqPlanning: 'Planning only — nothing is executed.',
         bFill: 'Fill',
         bGenerate: 'Generate',
         bGenerating: 'Generating…',

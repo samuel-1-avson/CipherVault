@@ -146,7 +146,7 @@ hermes ciphervault doctor
 ```
 
 The catalog installs the version it pins, which can lag this repository (it was
-v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.7 and all 16
+v0.6.5 with 7 tools when last checked, 20 November 2026). For v0.8.8 and all 16
 tools, copy `plugins/ciphervault/` into `$HERMES_HOME/plugins/ciphervault/`
 (default `~/.hermes`), then run `hermes plugins enable ciphervault`.
 
@@ -158,6 +158,23 @@ In Hermes Desktop, open **CipherVault: vault status** from the command
 palette, then **Add secret**. The **Destination file** picker follows the
 app's theme, supports keyboard navigation, and shows the exact file path
 before you save. The save and seal behavior is unchanged since v0.8.2.
+
+### Suite badge, PQ readiness, and operator builds (new in v0.8.8)
+
+The desktop pane now shows the vault suite as a **Legacy** (amber) or
+**CV-PQ-1** (emerald) badge, driven by `status --json` `suite`. A **PQ
+migration** card runs the same planning-only preflight as
+`ciphervault_pq_preflight`: it shows Ready/Blocked, unreachable or
+pre-1.0.39 operators, mixed-suite warnings, and the exact human-run command.
+It never executes `migrate pq`, never reads the recovery kit, and says so in
+the card.
+
+**Network Explorer** now merges each configured operator's public
+`/v1/info` build and receipt suite into the operator list, with
+Legacy/Hybrid/Unknown badges, version + build SHA, and a fleet-warning banner
+for mixed suites, mixed versions, or operators that predate suite reporting.
+Without a local vault context the badges are omitted; the public explorer
+still works.
 
 ### Snapshot history, restore preview, and watcher health (new in v0.8.0)
 
