@@ -119,7 +119,39 @@ def _chain_digests(values) -> list[str]:
         if isinstance(values, list) else []
 
 
-def _public_explorer_overview() -> dict:
+def _operator_suite_summary(cwd: str | None) -> dict:
+    """Configured-operator builds and receipt suites for the explorer.
+
+    Public /api/operators does not carry build metadata, so reuse the same
+    /v1/info probe as ciphervault_operator_info. No vault data is sent.
+    """
+    if not cwd:
+        return {"available": False}
+    try:
+        payload = json.loads(_cv_tools._tool_operator_info({"cwd": cwd}))
+    except Exception as exc:
+        return {"available": False, "error": str(exc)[:200]}
+    if not isinstance(payload, dict) or not payload.get("success"):
+        return {
+            "available": False,
+            "error": str((payload or {}).get("error") or "operator info unavailable")[:200],
+        }
+    summary = {
+        key: payload.get(key)
+        for key in ("reachable", "total", "suites", "mixed_suites",
+                    "hybrid_operators", "versions", "mixed_versions")
+    }
+    summary["warnings"] = [
+        str(warning)[:300] for warning in (payload.get("warnings") or [])[:8]
+    ]
+    return {
+        "available": True,
+        "operators": payload.get("operators") or [],
+        "summary": summary,
+    }
+
+
+def _public_explorer_overview(cwd: str | None = None) -> dict:
     paths = ("/api/explorer/overview", "/api/operators", "/api/anchors")
     results = []
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -132,16 +164,31 @@ def _public_explorer_overview() -> dict:
     overview = overview if isinstance(overview, dict) else {}
     counts = _pick(overview.get("operators"), ("total", "reachable"))
     feed = _pick(overview.get("anchors"), ("count", "status"))
+    operator_rows = [_pick(row, ("operator_id", "display_name", "region", "latency_ms", "status",
+                                 "online", "identity_verification"))
+                     for row in operators[:30]] if isinstance(operators, list) else []
+    info = _operator_suite_summary(_safe_cwd(cwd) if cwd else None)
+    if info.get("available"):
+        by_id = {
+            entry.get("operator_id"): entry
+            for entry in info.get("operators", [])
+            if isinstance(entry, dict) and entry.get("operator_id")
+        }
+        for row in operator_rows:
+            match = by_id.get(row.get("operator_id")) or by_id.get(row.get("display_name"))
+            if match:
+                row.update(_pick(match, ("receipt_suite", "binary_version", "build_sha")))
     return {
         "state": "unavailable" if all(result is None for result in results) else "ready",
         **_pick(overview, ("observed_at_utc",)),
         "counts": counts,
         "feed": feed,
         "operators_available": isinstance(operators, list),
+        "operator_info_available": bool(info.get("available")),
+        "operator_info_error": None if info.get("available") else info.get("error"),
+        "operator_summary": info.get("summary"),
         "anchors_available": isinstance(anchors, list),
-        "operators": [_pick(row, ("operator_id", "display_name", "region", "latency_ms", "status",
-                                  "online", "identity_verification")) for row in operators[:30]]
-        if isinstance(operators, list) else [],
+        "operators": operator_rows,
         "anchors": [_pick(row, ("tx_hash_hex", "tx_hash", "commitment_hex", "network",
                                 "reported_block_number", "block_number", "finality_status"))
                     for row in anchors[:20]] if isinstance(anchors, list) else [],
@@ -370,6 +417,9 @@ def _status(cwd: str | None) -> dict:
         "working_tree_sealed", "working_tree_plaintext_files",
     )
     out = {k: data.get(k) for k in keep if k in data}
+    suite = data.get("suite")
+    out["vault_suite"] = suite if suite in ("legacy", "pq") else "unknown"
+    out["vault_suite_supported"] = suite in ("legacy", "pq")
     out["binary"] = "ok"
     out["operators"] = len(data.get("operators") or [])
     out["policy_profiles"] = profiles
@@ -980,8 +1030,18 @@ def _env_health(cwd: str | None) -> dict:
 
 if router is not None:
     @router.get("/explorer")
-    def explorer():
-        return _public_explorer_overview()
+    def explorer(cwd: str | None = None):
+        return _public_explorer_overview(cwd)
+
+    @router.get("/pq-preflight")
+    def pq_preflight(cwd: str | None = None):
+        try:
+            payload = json.loads(_cv_tools._tool_pq_preflight({"cwd": cwd}))
+        except Exception as exc:
+            return {"success": False, "error": f"PQ preflight unavailable: {str(exc)[:160]}"}
+        if not isinstance(payload, dict):
+            return {"success": False, "error": "PQ preflight returned an unexpected payload"}
+        return payload
 
     @router.get("/explorer/object")
     def explorer_object(cid: str):
