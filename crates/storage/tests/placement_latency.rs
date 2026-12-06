@@ -29,8 +29,9 @@ use ciphervault_storage::types::{
 };
 use ciphervault_storage::vouchers::WriteVoucher;
 use ciphervault_storage::{
-    LeaseReceipt, MemoryTransport, MultiOperatorPool, OperatorClient, OperatorInfo,
-    OperatorTopology, OperatorTransport, PeerDescriptor, ProofOfStorageReceipt, StorageError,
+    DurableReplication, LeaseReceipt, MemoryTransport, MultiOperatorPool, OperatorClient,
+    OperatorInfo, OperatorTopology, OperatorTransport, PeerDescriptor, ProofOfStorageReceipt,
+    StorageError,
 };
 use ed25519_dalek::SigningKey;
 
@@ -431,4 +432,252 @@ async fn reads_are_served_by_the_nearest_tier_holding_the_object() {
     let started = tokio::time::Instant::now();
     assert_eq!(pool.fetch_object_from_any(&cid).await.unwrap(), bytes);
     assert_eq!(started.elapsed(), Duration::from_millis(5 + 240));
+}
+
+// ---------------------------------------------------------------------------
+// WP5: quorum-first acknowledgement
+// ---------------------------------------------------------------------------
+
+/// Inputs of one push of a single new object plus the genesis record, kept
+/// so a later run (the offsite outbox drain) can replay the same closure.
+struct Push {
+    vault_id: [u8; 32],
+    key: SigningKey,
+    cid: [u8; 32],
+    bytes: Vec<u8>,
+    closure_digest: [u8; 32],
+    locator: [u8; 32],
+    genesis: Vec<u8>,
+}
+
+impl Push {
+    fn new() -> Self {
+        let vault_id: [u8; 32] = rand::random();
+        let key = generate_signing_key();
+        let bytes = format!("quorum-first fixture {}", hex::encode(vault_id)).into_bytes();
+        let genesis = genesis_bytes(&vault_id, &key);
+        Self {
+            vault_id,
+            cid: compute_digest(&bytes),
+            bytes,
+            closure_digest: rand::random(),
+            locator: rand::random(),
+            genesis,
+            key,
+        }
+    }
+
+    async fn until_durable(
+        &self,
+        pool: &MultiOperatorPool,
+        required: usize,
+    ) -> Result<DurableReplication, StorageError> {
+        pool.replicate_until_durable(
+            &self.vault_id,
+            &self.key,
+            &[(self.cid, self.bytes.clone())],
+            &self.closure_digest,
+            self.bytes.len() as u64,
+            30,
+            &self.locator,
+            &self.genesis,
+            std::slice::from_ref(&self.genesis),
+            required,
+        )
+        .await
+    }
+
+    async fn wait_for_all(
+        &self,
+        pool: &MultiOperatorPool,
+        required: usize,
+    ) -> Result<Vec<(String, LeaseReceipt)>, StorageError> {
+        pool.replicate_and_verify_with_endpoints(
+            &self.vault_id,
+            &self.key,
+            &[(self.cid, self.bytes.clone())],
+            &self.closure_digest,
+            self.bytes.len() as u64,
+            30,
+            &self.locator,
+            &self.genesis,
+            std::slice::from_ref(&self.genesis),
+            required,
+        )
+        .await
+    }
+}
+
+fn endpoints_of(durable: &DurableReplication) -> Vec<&str> {
+    durable.receipts.iter().map(|(e, _)| e.as_str()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn quorum_first_ack_lands_at_the_kth_fastest_independent_domain() {
+    let (pool, _) = topology_pool(&[
+        ("memory://op-local", 1),
+        ("memory://op-near-a", 5),
+        ("memory://op-near-b", 8),
+        ("memory://op3", 240),
+    ]);
+    let started = tokio::time::Instant::now();
+    let durable = Push::new()
+        .until_durable(&pool, 2)
+        .await
+        .expect("two metro domains");
+    // Authentication runs inside each pipeline, so the ack costs the second
+    // independent domain's 10 round trips: 10 x 8 ms, not 10 x 240 ms.
+    assert_eq!(started.elapsed(), Duration::from_millis(10 * 8));
+    assert_eq!(durable.independent, 2);
+    // The same-host copy is held but does not count toward independence.
+    assert_eq!(
+        endpoints_of(&durable),
+        vec![
+            "memory://op-local",
+            "memory://op-near-a",
+            "memory://op-near-b"
+        ]
+    );
+    assert_eq!(durable.pending, vec!["memory://op3".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_regional_down_waits_for_the_next_independent_domain() {
+    let (pool, inners) = topology_pool(&[
+        ("memory://op-near-a", 5),
+        ("memory://op-near-b", 8),
+        ("memory://op3", 240),
+    ]);
+    inners[1].set_offline(true);
+    let started = tokio::time::Instant::now();
+    let durable = Push::new()
+        .until_durable(&pool, 2)
+        .await
+        .expect("metro-a plus us-east1");
+    assert_eq!(started.elapsed(), Duration::from_millis(10 * 240));
+    assert_eq!(durable.independent, 2);
+    assert_eq!(durable.pending, vec!["memory://op-near-b".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_regional_down_acknowledges_on_two_offsite_domains() {
+    let (pool, inners) = topology_pool(&[
+        ("memory://op-near-a", 5),
+        ("memory://op-near-b", 8),
+        ("memory://op1", 230),
+        ("memory://op3", 240),
+    ]);
+    inners[0].set_offline(true);
+    inners[1].set_offline(true);
+    let started = tokio::time::Instant::now();
+    let durable = Push::new()
+        .until_durable(&pool, 2)
+        .await
+        .expect("us-central1 plus us-east1");
+    assert_eq!(started.elapsed(), Duration::from_millis(10 * 240));
+    assert_eq!(endpoints_of(&durable), vec!["memory://op1", "memory://op3"]);
+    assert_eq!(
+        durable.pending,
+        vec![
+            "memory://op-near-a".to_string(),
+            "memory://op-near-b".to_string()
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn quorum_first_never_acknowledges_a_placement_deficit() {
+    // A same-host copy plus two operators in one region can never make two
+    // independent replicas: refused before any request is sent.
+    let (pool, inners) = topology_pool(&[
+        ("memory://op-local", 1),
+        ("memory://op1", 230),
+        ("memory://op2", 230),
+    ]);
+    let started = tokio::time::Instant::now();
+    match Push::new().until_durable(&pool, 2).await {
+        Err(StorageError::PlacementDeficit {
+            required: 2,
+            verified: 0,
+            independent: 1,
+        }) => {}
+        other => panic!("expected an up-front placement deficit, got {other:?}"),
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert!(inners.iter().all(|inner| inner.stats().puts == 0));
+
+    // Failures that make two domains unreachable end the wait early instead
+    // of waiting out the last operator still running.
+    let (pool, inners) = topology_pool(&[
+        ("memory://op-near-a", 5),
+        ("memory://op1", 230),
+        ("memory://op3", 240),
+    ]);
+    inners[0].set_offline(true);
+    inners[2].set_offline(true);
+    let started = tokio::time::Instant::now();
+    match Push::new().until_durable(&pool, 2).await {
+        Err(StorageError::QuorumDeficit {
+            required: 2,
+            successful: 0,
+        }) => {}
+        other => panic!("expected a quorum deficit, got {other:?}"),
+    }
+    assert_eq!(started.elapsed(), Duration::from_millis(240));
+}
+
+#[tokio::test(start_paused = true)]
+async fn quorum_first_refuses_an_undeclared_topology() {
+    let (client, inner) = delayed_client("memory://op1", 100);
+    let pool = MultiOperatorPool::from_clients(vec![client]);
+    let started = tokio::time::Instant::now();
+    assert!(matches!(
+        Push::new().until_durable(&pool, 1).await,
+        Err(StorageError::QuorumAckNeedsTopology)
+    ));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(inner.stats().challenges, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_operator_catches_up_by_replaying_the_full_pipeline() {
+    let (pool, inners) = topology_pool(&[
+        ("memory://op-near-a", 5),
+        ("memory://op-near-b", 8),
+        ("memory://op3", 240),
+    ]);
+    let push = Push::new();
+    let durable = push.until_durable(&pool, 2).await.expect("metro pair");
+    assert_eq!(durable.pending, vec!["memory://op3".to_string()]);
+    assert!(inners[2]
+        .get_recovery_records(&push.locator)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // The outbox drain: the same closure, replayed to the pending operator
+    // alone through a fresh client, must complete its replica.
+    let op3 = OperatorClient::with_transport(
+        "memory://op3".to_string(),
+        Arc::new(DelayTransport {
+            inner: inners[2].clone(),
+            rtt: Duration::from_millis(240),
+        }) as Arc<dyn OperatorTransport>,
+    );
+    let drain =
+        MultiOperatorPool::from_clients(vec![op3]).with_topology(OperatorTopology::parse(TOPOLOGY));
+    let issued = push
+        .wait_for_all(&drain, 1)
+        .await
+        .expect("offsite catch-up");
+    assert_eq!(issued.len(), 1);
+    assert!(inners[2]
+        .get_recovery_records(&push.locator)
+        .await
+        .unwrap()
+        .contains(&push.genesis));
+    // Replaying again is harmless: the closure is already there.
+    push.wait_for_all(&drain, 1)
+        .await
+        .expect("idempotent replay");
 }

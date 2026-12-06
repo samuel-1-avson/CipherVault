@@ -39,6 +39,13 @@ pub enum StorageError {
         independent: usize,
     },
 
+    /// Quorum-first acknowledgement was requested without a declared
+    /// operator topology, so replica independence is undefined.
+    #[error(
+        "Quorum-first acknowledgement needs a declared operator topology (CIPHERVAULT_OPERATOR_REGIONS)"
+    )]
+    QuorumAckNeedsTopology,
+
     #[error("Operator unreachable: {endpoint} ({details})")]
     OperatorUnreachable { endpoint: String, details: String },
 

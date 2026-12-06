@@ -6,6 +6,7 @@ use crate::topology::OperatorTopology;
 use crate::types::LeaseReceipt;
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Default per-operator object concurrency for replication pipelines.
@@ -78,6 +79,21 @@ pub struct MultiOperatorPool {
     /// Read preference and independent-replica accounting. See
     /// [`OperatorTopology`] and `docs/LOW_LATENCY_DECISION.md`.
     topology: OperatorTopology,
+}
+
+/// Outcome of [`MultiOperatorPool::replicate_until_durable`].
+#[derive(Debug)]
+pub struct DurableReplication {
+    /// Verified, read-back receipts held when durability was reached,
+    /// sorted by operator ID. Same-host operators may appear here; they
+    /// never count toward `independent`.
+    pub receipts: Vec<(String, LeaseReceipt)>,
+    /// Independent replicas among `receipts` under the declared topology.
+    pub independent: usize,
+    /// Endpoints without a verified receipt when the call returned: still
+    /// in flight (their requests were dropped) or failed. The caller owes
+    /// each of them a full replication later (the offsite outbox).
+    pub pending: Vec<String>,
 }
 
 /// Trims trailing slashes, sorts and deduplicates operator endpoints, the
@@ -698,6 +714,146 @@ impl MultiOperatorPool {
         }
 
         Ok(verified_receipts)
+    }
+
+    /// Quorum-first acknowledgement (WP5 in `docs/LOW_LATENCY_DECISION.md`).
+    ///
+    /// Runs every operator's whole pipeline, authentication included,
+    /// independently, and returns as soon as `required_replicas` verified,
+    /// read-back receipts sit in distinct off-host failure domains of the
+    /// declared topology. A slow far operator therefore never delays the
+    /// acknowledgement once nearer independent replicas hold the closure.
+    ///
+    /// Operators that have not finished by then come back in
+    /// [`DurableReplication::pending`], and their in-flight requests are
+    /// dropped. Re-running the pipeline against them later is safe: objects
+    /// pass the proof-of-storage dedup, recovery appends of identical bytes
+    /// are no-ops on the operator, and only an extra lease is written.
+    ///
+    /// The placement rule never weakens: when nearby domains fail the call
+    /// keeps waiting for farther ones, and it fails as soon as the operators
+    /// still running cannot reach `required_replicas` domains. Without a
+    /// declared topology it refuses to run
+    /// ([`StorageError::QuorumAckNeedsTopology`]): independence is undefined.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep explicit protocol bindings matching replicate_and_verify"
+    )]
+    pub async fn replicate_until_durable(
+        &self,
+        vault_id: &[u8; 32],
+        signing_key: &SigningKey,
+        objects: &[([u8; 32], Vec<u8>)], // (cid, raw_bytes)
+        closure_digest: &[u8; 32],
+        total_bytes: u64,
+        term_days: u32,
+        locator: &[u8; 32],
+        head_record_bytes: &[u8],
+        recovery_records: &[Vec<u8>],
+        required_replicas: usize,
+    ) -> Result<DurableReplication, StorageError> {
+        if !self.topology.is_explicit() {
+            return Err(StorageError::QuorumAckNeedsTopology);
+        }
+        let all_endpoints = self.endpoints();
+        let reachable = self
+            .topology
+            .independent_replicas(all_endpoints.iter().map(String::as_str));
+        if reachable < required_replicas {
+            return Err(StorageError::PlacementDeficit {
+                required: required_replicas,
+                verified: 0,
+                independent: reachable,
+            });
+        }
+
+        let object_concurrency = self.object_concurrency.load(Ordering::Relaxed);
+        let attempts = self.clients.iter().map(|client| async move {
+            let outcome = match client.authenticate(vault_id, signing_key).await {
+                Ok(token) => {
+                    Self::replicate_to_single_operator(
+                        client,
+                        &token,
+                        objects,
+                        closure_digest,
+                        total_bytes,
+                        term_days,
+                        locator,
+                        head_record_bytes,
+                        recovery_records,
+                        object_concurrency,
+                    )
+                    .await
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Warning: Failed to authenticate with operator {}: {}",
+                        client.endpoint(),
+                        e
+                    );
+                    None
+                }
+            };
+            (client.endpoint().to_string(), outcome)
+        });
+
+        let mut in_flight: FuturesUnordered<_> = attempts.collect();
+        let mut running: HashSet<String> = all_endpoints.iter().cloned().collect();
+        let mut receipts: Vec<(String, LeaseReceipt)> = Vec::new();
+        let mut verified_keys = HashSet::new();
+        let mut independent = 0;
+        while let Some((endpoint, outcome)) = in_flight.next().await {
+            running.remove(&endpoint);
+            if let Some((operator_pk, receipt)) = outcome {
+                if verified_keys.insert(operator_pk) {
+                    receipts.push((endpoint, receipt));
+                }
+            }
+            let verified: Vec<&str> = receipts.iter().map(|(e, _)| e.as_str()).collect();
+            independent = self.topology.independent_replicas(verified.iter().copied());
+            if independent >= required_replicas {
+                break;
+            }
+            let reachable = self.topology.independent_replicas(
+                verified
+                    .iter()
+                    .copied()
+                    .chain(running.iter().map(String::as_str)),
+            );
+            if reachable < required_replicas {
+                break;
+            }
+        }
+        // Dropping the stream cancels every pipeline still running.
+        drop(in_flight);
+        receipts.sort_by(|a, b| a.1.operator_id.cmp(&b.1.operator_id));
+
+        if independent < required_replicas {
+            return Err(if receipts.len() < required_replicas {
+                StorageError::QuorumDeficit {
+                    required: required_replicas,
+                    successful: receipts.len(),
+                }
+            } else {
+                StorageError::PlacementDeficit {
+                    required: required_replicas,
+                    verified: receipts.len(),
+                    independent,
+                }
+            });
+        }
+
+        let verified: HashSet<&str> = receipts.iter().map(|(e, _)| e.as_str()).collect();
+        let pending = all_endpoints
+            .iter()
+            .filter(|endpoint| !verified.contains(endpoint.as_str()))
+            .cloned()
+            .collect();
+        Ok(DurableReplication {
+            receipts,
+            independent,
+            pending,
+        })
     }
 
     /// Queries all surviving operators for recovery records (candidate heads and envelopes).

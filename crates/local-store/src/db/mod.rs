@@ -272,6 +272,16 @@ impl LocalVaultStore {
                 created_at_utc INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS offsite_outbox (
+                snapshot_id BLOB NOT NULL,
+                record_cid BLOB NOT NULL,
+                endpoint TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at_utc INTEGER NOT NULL,
+                PRIMARY KEY (snapshot_id, endpoint)
+            );
+
             CREATE TABLE IF NOT EXISTS activity_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_type TEXT NOT NULL,
@@ -1655,9 +1665,11 @@ impl LocalVaultStore {
 }
 
 mod activity;
+mod outbox;
 mod retention;
 mod scoped;
 #[cfg(test)]
 mod tests;
 
+pub use outbox::{OffsiteOutboxEntry, OffsiteOutboxSummary};
 pub use scoped::{CachedBinding, CachedSecretMeta, ScopedContext};

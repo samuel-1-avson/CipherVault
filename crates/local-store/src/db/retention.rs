@@ -29,37 +29,9 @@ impl LocalVaultStore {
         &self,
         snapshot_id: &[u8; 32],
     ) -> Result<usize, LocalStoreError> {
-        use std::collections::{HashMap, HashSet};
-
-        let records = self.list_snapshots()?;
-        // Parents may name a snapshot by id or by record CID (both are
-        // stored as aliases), so index every record under both keys.
-        let mut by_key: HashMap<Vec<u8>, usize> = HashMap::new();
-        for (index, record) in records.iter().enumerate() {
-            by_key.insert(record.snapshot_id.clone(), index);
-            if let Ok(cid) = record.compute_record_cid() {
-                by_key.insert(cid.to_vec(), index);
-            }
-        }
-        let Some(&head) = by_key.get(snapshot_id.as_slice()) else {
+        let Some(ancestors) = self.ancestor_keys(snapshot_id)? else {
             return Ok(0);
         };
-        let mut ancestors: HashSet<Vec<u8>> = HashSet::new();
-        let mut seen: HashSet<usize> = HashSet::from([head]);
-        let mut frontier: Vec<Vec<u8>> = records[head].parent_snapshot_ids.clone();
-        while let Some(parent) = frontier.pop() {
-            ancestors.insert(parent.clone());
-            if let Some(&index) = by_key.get(&parent) {
-                if seen.insert(index) {
-                    let record = &records[index];
-                    ancestors.insert(record.snapshot_id.clone());
-                    if let Ok(cid) = record.compute_record_cid() {
-                        ancestors.insert(cid.to_vec());
-                    }
-                    frontier.extend(record.parent_snapshot_ids.iter().cloned());
-                }
-            }
-        }
         let superseded: Vec<[u8; 32]> = self
             .list_pending_uploads()?
             .into_iter()
@@ -81,8 +53,50 @@ impl LocalVaultStore {
         Ok(superseded.len())
     }
 
+    /// Every key naming an ancestor of `snapshot_id` (both the snapshot ID
+    /// and the record CID of each, since parents may use either alias), or
+    /// `None` when `snapshot_id` is not a known snapshot.
+    pub(super) fn ancestor_keys(
+        &self,
+        snapshot_id: &[u8; 32],
+    ) -> Result<Option<std::collections::HashSet<Vec<u8>>>, LocalStoreError> {
+        use std::collections::{HashMap, HashSet};
+
+        let records = self.list_snapshots()?;
+        // Parents may name a snapshot by id or by record CID (both are
+        // stored as aliases), so index every record under both keys.
+        let mut by_key: HashMap<Vec<u8>, usize> = HashMap::new();
+        for (index, record) in records.iter().enumerate() {
+            by_key.insert(record.snapshot_id.clone(), index);
+            if let Ok(cid) = record.compute_record_cid() {
+                by_key.insert(cid.to_vec(), index);
+            }
+        }
+        let Some(&head) = by_key.get(snapshot_id.as_slice()) else {
+            return Ok(None);
+        };
+        let mut ancestors: HashSet<Vec<u8>> = HashSet::new();
+        let mut seen: HashSet<usize> = HashSet::from([head]);
+        let mut frontier: Vec<Vec<u8>> = records[head].parent_snapshot_ids.clone();
+        while let Some(parent) = frontier.pop() {
+            ancestors.insert(parent.clone());
+            if let Some(&index) = by_key.get(&parent) {
+                if seen.insert(index) {
+                    let record = &records[index];
+                    ancestors.insert(record.snapshot_id.clone());
+                    if let Ok(cid) = record.compute_record_cid() {
+                        ancestors.insert(cid.to_vec());
+                    }
+                    frontier.extend(record.parent_snapshot_ids.iter().cloned());
+                }
+            }
+        }
+        Ok(Some(ancestors))
+    }
+
     /// Deletes the given snapshots (by record CID) with fail-closed guards:
-    /// the active head and any snapshot with a pending upload row are skipped.
+    /// the active head, any snapshot with a pending upload row, and any
+    /// snapshot still owed to an offsite operator (offsite outbox) are skipped.
     /// Removes snapshot rows (both aliases), recovery sets, and inactive head
     /// rows, then garbage-collects chunks unreferenced by retained recovery
     /// sets. Chunk GC is skipped entirely when any retained snapshot lacks a
@@ -96,11 +110,17 @@ impl LocalVaultStore {
         let active_head_cid: Option<[u8; 32]> = self
             .get_active_head()?
             .and_then(|head| head.snapshot_id.as_slice().try_into().ok());
-        let pending: HashSet<[u8; 32]> = self
+        let mut pending: HashSet<[u8; 32]> = self
             .list_pending_uploads()?
             .into_iter()
             .map(|upload| upload.record_cid)
             .collect();
+        // The offsite outbox drain rebuilds its replica from these rows.
+        pending.extend(
+            self.list_offsite_outbox()?
+                .into_iter()
+                .map(|entry| entry.record_cid),
+        );
 
         let tx = self.conn.unchecked_transaction()?;
         let mut removed = 0usize;
