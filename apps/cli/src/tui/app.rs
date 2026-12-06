@@ -74,6 +74,191 @@ impl TuiTheme {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTarget {
+    File(usize),
+    Snapshot(usize),
+    Operator(usize),
+    Activity,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub kind: &'static str,
+    pub title: String,
+    pub detail: String,
+    pub target: SearchTarget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAction {
+    Push,
+    PullDryRun,
+    Pull,
+    Anchor,
+    Track,
+    Untrack,
+    Refresh,
+    Search,
+    Theme,
+    Help,
+    Diff,
+    Restore,
+    SignIn,
+    SignOut,
+    Update,
+    Tab(TuiTab),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CommandItem {
+    pub action: CommandAction,
+    pub title: &'static str,
+    pub detail: &'static str,
+    pub shortcut: &'static str,
+}
+
+const COMMANDS: &[CommandItem] = &[
+    CommandItem {
+        action: CommandAction::Push,
+        title: "Push snapshot",
+        detail: "Encrypt tracked files and replicate them to operators",
+        shortcut: "p",
+    },
+    CommandItem {
+        action: CommandAction::PullDryRun,
+        title: "Check for remote changes",
+        detail: "Read-only pull check; writes nothing",
+        shortcut: "d",
+    },
+    CommandItem {
+        action: CommandAction::Pull,
+        title: "Pull latest snapshot",
+        detail: "Apply remote files after confirmation",
+        shortcut: "D",
+    },
+    CommandItem {
+        action: CommandAction::Track,
+        title: "Track a confidential file",
+        detail: "Add a file such as .env or secrets/dev.key",
+        shortcut: "t",
+    },
+    CommandItem {
+        action: CommandAction::Refresh,
+        title: "Refresh vault and operators",
+        detail: "Reload local state and ping every operator",
+        shortcut: "r",
+    },
+    CommandItem {
+        action: CommandAction::Search,
+        title: "Search the vault",
+        detail: "Files, history, operators, and activity",
+        shortcut: "/",
+    },
+    CommandItem {
+        action: CommandAction::Theme,
+        title: "Change theme",
+        detail: "Cycle Quiet, Midnight, Paper, and Ember",
+        shortcut: "T / c",
+    },
+    CommandItem {
+        action: CommandAction::Diff,
+        title: "Show masked diff",
+        detail: "Compare the selected item with head or working tree",
+        shortcut: "F",
+    },
+    CommandItem {
+        action: CommandAction::Restore,
+        title: "Restore selected snapshot",
+        detail: "Overwrite working files after confirmation",
+        shortcut: "R",
+    },
+    CommandItem {
+        action: CommandAction::SignIn,
+        title: "Sign in to local account",
+        detail: "Use the OS-protected account key",
+        shortcut: "l",
+    },
+    CommandItem {
+        action: CommandAction::SignOut,
+        title: "Sign out",
+        detail: "Revoke the local account session after confirmation",
+        shortcut: "o",
+    },
+    CommandItem {
+        action: CommandAction::Update,
+        title: "Check for updates",
+        detail: "Look for a newer CipherVault release",
+        shortcut: "u",
+    },
+    CommandItem {
+        action: CommandAction::Anchor,
+        title: "Anchor head to CipherChain",
+        detail: "Publish a quorum-signed checkpoint after confirmation",
+        shortcut: "a",
+    },
+    CommandItem {
+        action: CommandAction::Untrack,
+        title: "Untrack selected file",
+        detail: "Future snapshots skip it; existing snapshots remain",
+        shortcut: "x",
+    },
+    CommandItem {
+        action: CommandAction::Help,
+        title: "Open help",
+        detail: "Start here, tab guide, colours, and every shortcut",
+        shortcut: "?",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::Overview),
+        title: "Go to Overview",
+        detail: "Vault health, suite, fleet, and posture",
+        shortcut: "1",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::Files),
+        title: "Go to Files",
+        detail: "What is protected and where it lives",
+        shortcut: "2",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::Snapshots),
+        title: "Go to History",
+        detail: "Snapshots, commits, restore, and diff",
+        shortcut: "3",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::Operators),
+        title: "Go to Operators",
+        detail: "Storage nodes, latency, builds, and receipts",
+        shortcut: "4",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::FastCdc),
+        title: "Go to FastCDC",
+        detail: "Chunk distribution and deduplication inspector",
+        shortcut: "5",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::HardwareToken),
+        title: "Go to Token",
+        detail: "Hardware key and PIV slot readiness",
+        shortcut: "6",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::Explorer),
+        title: "Go to Explorer",
+        detail: "CipherChain telemetry, checkpoints, and object lookup",
+        shortcut: "7",
+    },
+    CommandItem {
+        action: CommandAction::Tab(TuiTab::Activity),
+        title: "Go to Activity",
+        detail: "Commit/push rhythm and local analytics",
+        shortcut: "8",
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
     Overview = 0,
     Files = 1,
@@ -668,6 +853,16 @@ pub struct TuiApp {
     /// Vertical scroll offset for the keyboard reference. The help overlay is
     /// taller than a small terminal, so it must never trap later shortcuts.
     pub help_scroll: usize,
+    /// Global finder over files, history, operators, and activity.
+    pub show_search: bool,
+    pub search_buffer: String,
+    pub search_hits: Vec<SearchHit>,
+    pub search_index: usize,
+    /// Searchable action menu (`:` or Ctrl+K). Commands are descriptions
+    /// first, shortcuts second, so they remain usable without memorisation.
+    pub show_command_palette: bool,
+    pub command_buffer: String,
+    pub command_index: usize,
     pub show_snapshot_modal: bool,
     /// Pending destructive/expensive action staged by `[a]`/`[x]`.
     /// While `Some`, the confirm modal owns `[y]/[Enter]/[n]/[Esc]`
@@ -707,7 +902,7 @@ impl TuiApp {
             active_tab: TuiTab::Overview,
             theme: TuiTheme::Quiet,
             should_quit: false,
-            status_message: "Ready. [?] Help · [T] Theme · [Tab/1-8] Tabs".into(),
+            status_message: "Ready. [?] Help · [:] Commands · [T] Theme · [Tab/1-8] Tabs".into(),
             status_level: StatusLevel::Info,
             last_status_update: Instant::now(),
             anim_tick: 0,
@@ -800,6 +995,13 @@ impl TuiApp {
             chain_loading: false,
             show_help: false,
             help_scroll: 0,
+            show_search: false,
+            search_buffer: String::new(),
+            search_hits: Vec::new(),
+            search_index: 0,
+            show_command_palette: false,
+            command_buffer: String::new(),
+            command_index: 0,
             show_snapshot_modal: false,
             confirm_action: None,
 
@@ -852,6 +1054,274 @@ impl TuiApp {
             ),
             StatusLevel::Info,
         );
+    }
+
+    /// Opens the global finder. Empty queries deliberately show every object
+    /// so a non-technical user can browse without knowing a search term.
+    pub fn open_search(&mut self) {
+        self.show_search = true;
+        self.search_buffer.clear();
+        self.search_index = 0;
+        self.refresh_search_hits();
+    }
+
+    pub fn close_search(&mut self) {
+        self.show_search = false;
+        self.search_buffer.clear();
+        self.search_hits.clear();
+        self.search_index = 0;
+    }
+
+    pub fn search_input(&mut self, character: char) {
+        if self.search_buffer.chars().count() < 80 {
+            self.search_buffer.push(character);
+            self.search_index = 0;
+            self.refresh_search_hits();
+        }
+    }
+
+    pub fn search_backspace(&mut self) {
+        self.search_buffer.pop();
+        self.search_index = 0;
+        self.refresh_search_hits();
+    }
+
+    pub fn search_step(&mut self, forward: bool) {
+        let len = self.search_hits.len();
+        if len == 0 {
+            self.search_index = 0;
+            return;
+        }
+        self.search_index = if forward {
+            (self.search_index + 1) % len
+        } else if self.search_index == 0 {
+            len - 1
+        } else {
+            self.search_index - 1
+        };
+    }
+
+    pub fn refresh_search_hits(&mut self) {
+        let query = self.search_buffer.trim().to_lowercase();
+        let mut hits = Vec::new();
+        let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
+
+        for (index, file) in self.tracked_files.iter().enumerate() {
+            let state = if file.exists_on_disk {
+                "present"
+            } else {
+                "missing"
+            };
+            let haystack = format!(
+                "{} {} {} {state}",
+                file.path, file.file_id_hex, file.size_bytes
+            );
+            if matches(&haystack) {
+                hits.push(SearchHit {
+                    kind: "FILE",
+                    title: file.path.clone(),
+                    detail: format!("{} bytes · {} · {state}", file.size_bytes, file.file_id_hex),
+                    target: SearchTarget::File(index),
+                });
+            }
+        }
+        for (index, snapshot) in self.snapshots.iter().enumerate() {
+            let state = if snapshot.is_head { "HEAD" } else { "commit" };
+            let haystack = format!(
+                "{} {} {} {} {state}",
+                snapshot.snapshot_id_hex,
+                snapshot.parent_id_hex,
+                snapshot.message,
+                snapshot.timestamp_rfc3339
+            );
+            if matches(&haystack) {
+                hits.push(SearchHit {
+                    kind: "SNAPSHOT",
+                    title: snapshot.snapshot_id_hex.clone(),
+                    detail: format!("{} · {}", snapshot.timestamp_rfc3339, snapshot.message),
+                    target: SearchTarget::Snapshot(index),
+                });
+            }
+        }
+        for (index, operator) in self.operators.iter().enumerate() {
+            let status = if operator.online { "online" } else { "offline" };
+            let suite = operator.receipt_suite.as_deref().unwrap_or("unknown");
+            let haystack = format!(
+                "{} {} {} {status} {suite} {}",
+                operator.operator_id,
+                operator.endpoint,
+                operator.binary_version.as_deref().unwrap_or(""),
+                operator.build_sha.as_deref().unwrap_or("")
+            );
+            if matches(&haystack) {
+                hits.push(SearchHit {
+                    kind: "OPERATOR",
+                    title: operator.operator_id.clone(),
+                    detail: format!(
+                        "{} · {status} · {}ms · {suite}",
+                        operator.endpoint, operator.latency_ms
+                    ),
+                    target: SearchTarget::Operator(index),
+                });
+            }
+        }
+        for entry in &self.activity {
+            let haystack = format!("{} {}", entry.event_type, entry.summary);
+            if matches(&haystack) {
+                hits.push(SearchHit {
+                    kind: "ACTIVITY",
+                    title: entry.event_type.clone(),
+                    detail: entry.summary.clone(),
+                    target: SearchTarget::Activity,
+                });
+            }
+        }
+        hits.truncate(60);
+        self.search_hits = hits;
+        if self.search_index >= self.search_hits.len() {
+            self.search_index = self.search_hits.len().saturating_sub(1);
+        }
+    }
+
+    pub fn apply_search_hit(&mut self) {
+        let Some(hit) = self.search_hits.get(self.search_index) else {
+            return;
+        };
+        let target = hit.target;
+        let title = hit.title.clone();
+        self.close_search();
+        match target {
+            SearchTarget::File(index) => {
+                self.active_tab = TuiTab::Files;
+                self.file_table_index = index;
+                self.file_scroll = scroll_offset_for(
+                    self.file_scroll,
+                    self.file_table_index,
+                    self.tracked_files.len(),
+                    self.file_visible,
+                );
+                self.set_status(format!("File: {title}"), StatusLevel::Info);
+            }
+            SearchTarget::Snapshot(index) => {
+                self.active_tab = TuiTab::Snapshots;
+                self.snapshot_table_index = index;
+                self.snapshot_scroll = scroll_offset_for(
+                    self.snapshot_scroll,
+                    self.snapshot_table_index,
+                    self.snapshots.len(),
+                    self.snapshot_visible,
+                );
+                self.set_status(format!("Snapshot: {title}"), StatusLevel::Info);
+            }
+            SearchTarget::Operator(index) => {
+                self.active_tab = TuiTab::Operators;
+                self.operator_table_index = index;
+                self.set_status(format!("Operator: {title}"), StatusLevel::Info);
+            }
+            SearchTarget::Activity => {
+                self.active_tab = TuiTab::Activity;
+                self.set_status("Opened Activity analytics.", StatusLevel::Info);
+            }
+        }
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.show_command_palette = true;
+        self.command_buffer.clear();
+        self.command_index = 0;
+    }
+
+    pub fn close_command_palette(&mut self) {
+        self.show_command_palette = false;
+        self.command_buffer.clear();
+        self.command_index = 0;
+    }
+
+    pub fn command_items(&self) -> Vec<CommandItem> {
+        let query = self.command_buffer.trim().to_lowercase();
+        COMMANDS
+            .iter()
+            .copied()
+            .filter(|item| {
+                query.is_empty()
+                    || format!("{} {} {}", item.title, item.detail, item.shortcut)
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn command_input(&mut self, character: char) {
+        if self.command_buffer.chars().count() < 60 {
+            self.command_buffer.push(character);
+            self.command_index = 0;
+        }
+    }
+
+    pub fn command_backspace(&mut self) {
+        self.command_buffer.pop();
+        self.command_index = 0;
+    }
+
+    pub fn command_step(&mut self, forward: bool) {
+        let len = self.command_items().len();
+        if len == 0 {
+            self.command_index = 0;
+            return;
+        }
+        self.command_index = if forward {
+            (self.command_index + 1) % len
+        } else if self.command_index == 0 {
+            len - 1
+        } else {
+            self.command_index - 1
+        };
+    }
+
+    pub fn run_selected_command(&mut self) {
+        let items = self.command_items();
+        let Some(item) = items.get(self.command_index).copied() else {
+            self.close_command_palette();
+            self.set_status("No matching command.", StatusLevel::Warning);
+            return;
+        };
+        self.close_command_palette();
+        match item.action {
+            CommandAction::Push => self.spawn_push(),
+            CommandAction::PullDryRun => self.spawn_pull(true),
+            CommandAction::Pull => self.request_pull_confirm(),
+            CommandAction::Anchor => self.request_anchor_confirm(),
+            CommandAction::Track => {
+                self.show_track_modal = true;
+                self.track_input_buffer.clear();
+            }
+            CommandAction::Untrack => self.untrack_selected_file(),
+            CommandAction::Refresh => {
+                self.set_status("Refreshing local state and operators...", StatusLevel::Info);
+                self.refresh_local_state();
+                self.spawn_operator_poll();
+                self.spawn_explorer_refresh();
+            }
+            CommandAction::Search => self.open_search(),
+            CommandAction::Theme => self.cycle_theme(),
+            CommandAction::Help => {
+                self.help_scroll = 0;
+                self.show_help = true;
+            }
+            CommandAction::Diff => self.spawn_diff_for_context(),
+            CommandAction::Restore => self.request_restore_confirm(),
+            CommandAction::SignIn => self.login_local_account(),
+            CommandAction::SignOut => self.request_logout_confirm(),
+            CommandAction::Update => self.spawn_update_check(true),
+            CommandAction::Tab(tab) => {
+                self.switch_tab(tab);
+                match tab {
+                    TuiTab::HardwareToken => self.spawn_token_probe(),
+                    TuiTab::Explorer => self.spawn_explorer_refresh(),
+                    _ => {}
+                }
+            }
+        }
     }
 
     pub fn refresh_local_state(&mut self) {
@@ -2957,6 +3427,48 @@ fn replicate_boundary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_finds_and_opens_a_tracked_file() {
+        let mut app = TuiApp::new(Duration::from_secs(30));
+        app.tracked_files = vec![TrackedFileItem {
+            path: ".env".into(),
+            size_bytes: 128,
+            file_id_hex: "ab".repeat(32),
+            exists_on_disk: true,
+        }];
+        app.open_search();
+        app.search_buffer = "env".into();
+        app.refresh_search_hits();
+        assert!(app.search_hits.iter().any(|hit| hit.kind == "FILE"));
+        app.search_index = app
+            .search_hits
+            .iter()
+            .position(|hit| hit.kind == "FILE")
+            .unwrap();
+        app.apply_search_hit();
+        assert_eq!(app.active_tab, TuiTab::Files);
+        assert_eq!(app.file_table_index, 0);
+        assert!(!app.show_search);
+    }
+
+    #[test]
+    fn command_palette_filters_and_runs_a_tab_action() {
+        let mut app = TuiApp::new(Duration::from_secs(30));
+        app.open_command_palette();
+        for character in "activity".chars() {
+            app.command_input(character);
+        }
+        let items = app.command_items();
+        let index = items
+            .iter()
+            .position(|item| item.action == CommandAction::Tab(TuiTab::Activity))
+            .expect("activity command");
+        app.command_index = index;
+        app.run_selected_command();
+        assert_eq!(app.active_tab, TuiTab::Activity);
+        assert!(!app.show_command_palette);
+    }
 
     #[test]
     fn theme_cycle_walks_all_palettes() {

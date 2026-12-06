@@ -233,7 +233,7 @@ CipherVault is a modular Rust workspace with operating system cryptography, SQLi
 * **Capacitive Touch Presence**: Enforce physical finger touch on the security key before signing snapshot commits (`ciphervault push --touch`).
 
 ### 🖥️ Dual User Interfaces
-* **Interactive Terminal UI (TUI)**: Fast, full-screen terminal interface powered by Ratatui and Crossterm with 8 views: Overview, Files, History, Operators, FastCDC chunk distribution, Hardware Token telemetry, Network Explorer, and Activity analytics (`ciphervault tui`). The Overview now shows the vault cryptographic suite and a live post-quantum posture panel; Operators shows each node's build and receipt suite; Activity shows commit/push counts, a daily rhythm chart, and a local analytics report.
+* **Interactive Terminal UI (TUI)**: Fast, full-screen terminal interface powered by Ratatui and Crossterm with 8 views: Overview, Files, History, Operators, FastCDC chunk distribution, Hardware Token telemetry, Network Explorer, and Activity analytics (`ciphervault tui`). The Overview now shows the vault cryptographic suite and a live post-quantum posture panel; Operators shows each node's build and receipt suite; Activity shows commit/push counts, a daily rhythm chart, and a local analytics report. Press `/` (or `Ctrl+F`) for global search and `:` (or `Ctrl+K`) for the command palette; `T`/`c` cycles four themes, and `?` opens the scrollable help guide.
 * **Embedded Web Dashboard & Explorer**: Self-contained local web dashboard with zero tracking or external CDN dependencies for visually exploring chunk graphs, diffing secrets, and simulating Shamir ceremonies (`ciphervault ui`).
 
 ### ⏱️ Autonomous File Watcher Daemon (`ciphervault watch`)

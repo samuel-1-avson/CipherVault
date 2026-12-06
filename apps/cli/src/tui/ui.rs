@@ -204,6 +204,8 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         && app.active_tab == TuiTab::Overview
         && app.confirm_action.is_none()
         && !app.show_help
+        && !app.show_search
+        && !app.show_command_palette
         && !app.show_track_modal
         && !app.show_explorer_search_modal
         && !app.show_update_modal
@@ -242,6 +244,10 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         render_update_modal(frame, app);
     } else if app.show_help {
         render_help_modal(frame, app);
+    } else if app.show_search {
+        render_search_modal(frame, app);
+    } else if app.show_command_palette {
+        render_command_palette(frame, app);
     } else if app.show_snapshot_modal {
         render_snapshot_modal(frame, app);
     } else if app.show_diff_modal {
@@ -2687,6 +2693,219 @@ fn render_track_modal(frame: &mut Frame, app: &TuiApp) {
     frame.render_widget(help, inner[2]);
 }
 
+fn render_search_modal(frame: &mut Frame, app: &TuiApp) {
+    let area = centered_rect(72, 72, frame.area());
+    clear_modal(frame, area);
+    frame.render_widget(
+        Block::default()
+            .title(" Search vault ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(fg(pal::ACCENT)),
+        area,
+    );
+    let inner = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .margin(1)
+        .split(area);
+    let query = if app.search_buffer.is_empty() {
+        Span::styled("type a path, snapshot, operator, or event…", fg(pal::FAINT))
+    } else {
+        Span::styled(
+            sanitize_cell(&app.search_buffer),
+            fg(pal::TEXT).add_modifier(Modifier::BOLD),
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                "Files, history, operators, and activity are searched together.",
+                fg(pal::MUTED),
+            )),
+            Line::from(vec![
+                Span::styled("› ", fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
+                query,
+                Span::styled("█", fg(pal::ACCENT)),
+            ]),
+        ]),
+        inner[0],
+    );
+    frame.render_widget(
+        Paragraph::new(if app.search_buffer.is_empty() {
+            "Start typing to filter, or browse the list below."
+        } else {
+            "Results update as you type."
+        })
+        .style(fg(pal::FAINT)),
+        inner[1],
+    );
+
+    if app.search_hits.is_empty() {
+        frame.render_widget(
+            Paragraph::new(
+                "No matches. Try a shorter word, or press Esc and search a different tab.",
+            )
+            .style(fg(pal::FAINT))
+            .wrap(Wrap { trim: true }),
+            inner[2],
+        );
+    } else {
+        let visible = inner[2].height as usize;
+        let selected = app.search_index.min(app.search_hits.len() - 1);
+        let start = selected.saturating_sub(visible.saturating_sub(1));
+        for (offset, hit) in app.search_hits.iter().skip(start).take(visible).enumerate() {
+            let index = start + offset;
+            let is_selected = index == selected;
+            let marker = if is_selected { "▸ " } else { "  " };
+            let kind_color = match hit.kind {
+                "FILE" => pal::ACCENT,
+                "SNAPSHOT" => pal::VIOLET,
+                "OPERATOR" => pal::SUCCESS,
+                _ => pal::WARNING,
+            };
+            let title_width = 36_usize;
+            let detail_width = (inner[2].width as usize)
+                .saturating_sub(9 + title_width + 5)
+                .max(12);
+            let line = Line::from(vec![
+                Span::styled(marker, fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{:<9}", hit.kind), fg(kind_color)),
+                Span::styled(
+                    format!(
+                        "{:<width$}",
+                        truncate_text(&sanitize_cell(&hit.title), title_width),
+                        width = title_width
+                    ),
+                    fg(pal::TEXT),
+                ),
+                Span::styled(
+                    truncate_text(&sanitize_cell(&hit.detail), detail_width),
+                    fg(pal::MUTED),
+                ),
+            ]);
+            let style = if is_selected {
+                selection_style()
+            } else {
+                Style::default()
+            };
+            let row = Rect {
+                x: inner[2].x,
+                y: inner[2].y + offset as u16,
+                width: inner[2].width,
+                height: 1,
+            };
+            frame.render_widget(Paragraph::new(line).style(style), row);
+        }
+    }
+    frame.render_widget(
+        Paragraph::new("↑/↓ select · Enter open · Esc close")
+            .alignment(Alignment::Right)
+            .style(fg(pal::FAINT)),
+        inner[3],
+    );
+}
+
+fn render_command_palette(frame: &mut Frame, app: &TuiApp) {
+    let area = centered_rect(68, 72, frame.area());
+    clear_modal(frame, area);
+    frame.render_widget(
+        Block::default()
+            .title(" Commands ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Double)
+            .border_style(fg(pal::ACCENT)),
+        area,
+    );
+    let inner = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(1),
+        ])
+        .margin(1)
+        .split(area);
+    let query = if app.command_buffer.is_empty() {
+        Span::styled("type to find an action…", fg(pal::FAINT))
+    } else {
+        Span::styled(
+            sanitize_cell(&app.command_buffer),
+            fg(pal::TEXT).add_modifier(Modifier::BOLD),
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                "Run a vault action without memorising a shortcut.",
+                fg(pal::MUTED),
+            )),
+            Line::from(vec![
+                Span::styled("› ", fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
+                query,
+                Span::styled("█", fg(pal::ACCENT)),
+            ]),
+        ]),
+        inner[0],
+    );
+    frame.render_widget(
+        Paragraph::new(
+            "Enter runs the highlighted action. Destructive actions still ask for confirmation.",
+        )
+        .style(fg(pal::FAINT)),
+        inner[1],
+    );
+    let commands = app.command_items();
+    if commands.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No matching command. Press Esc to close.").style(fg(pal::FAINT)),
+            inner[2],
+        );
+    } else {
+        let visible = inner[2].height as usize;
+        let selected = app.command_index.min(commands.len() - 1);
+        let start = selected.saturating_sub(visible.saturating_sub(1));
+        for (offset, command) in commands.iter().skip(start).take(visible).enumerate() {
+            let index = start + offset;
+            let is_selected = index == selected;
+            let marker = if is_selected { "▸ " } else { "  " };
+            let line = Line::from(vec![
+                Span::styled(marker, fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{:<32}", truncate_text(command.title, 32)),
+                    fg(pal::TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{:<8}", command.shortcut), fg(pal::FAINT)),
+                Span::styled(truncate_text(command.detail, 52), fg(pal::MUTED)),
+            ]);
+            let style = if is_selected {
+                selection_style()
+            } else {
+                Style::default()
+            };
+            let row = Rect {
+                x: inner[2].x,
+                y: inner[2].y + offset as u16,
+                width: inner[2].width,
+                height: 1,
+            };
+            frame.render_widget(Paragraph::new(line).style(style), row);
+        }
+    }
+    frame.render_widget(
+        Paragraph::new("↑/↓ select · Enter run · Esc close")
+            .alignment(Alignment::Right)
+            .style(fg(pal::FAINT)),
+        inner[3],
+    );
+}
+
 fn render_help_modal(frame: &mut Frame, app: &TuiApp) {
     let wide = frame.area().width >= 130;
     let area = centered_rect(if wide { 65 } else { 94 }, 92, frame.area());
@@ -2700,7 +2919,7 @@ fn render_help_modal(frame: &mut Frame, app: &TuiApp) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Start here: 1 Overview → 2 Files → [p] Push. [r] refreshes. Destructive actions always ask [y].",
+            "Start here: 1 Overview → 2 Files → [p] Push. [:] Commands, [/] Search, [r] Refresh. Destructive actions always ask [y].",
             fg(pal::MUTED),
         )),
         Line::from(Span::styled(
@@ -2758,7 +2977,15 @@ fn render_help_modal(frame: &mut Frame, app: &TuiApp) {
         ]),
         Line::from(vec![
             Span::styled("/          ", fg(pal::WARNING)),
-            Span::raw("Open the explorer object lookup (64-hex CID, presence-only)"),
+            Span::raw("Search files, history, operators, and activity (Explorer: CID lookup)"),
+        ]),
+        Line::from(vec![
+            Span::styled(": / Ctrl+K ", fg(pal::WARNING)),
+            Span::raw("Open the command palette (run actions by name)"),
+        ]),
+        Line::from(vec![
+            Span::styled("Ctrl+F     ", fg(pal::WARNING)),
+            Span::raw("Open global search from any tab, including Explorer"),
         ]),
         Line::from(vec![
             Span::styled("u          ", fg(pal::WARNING)),
@@ -2816,7 +3043,10 @@ fn render_help_modal(frame: &mut Frame, app: &TuiApp) {
     ];
 
     let viewport = area.height.saturating_sub(2) as usize;
-    let max_scroll = help_text.len().saturating_sub(viewport);
+    // `Paragraph::line_count` is unstable in this Ratatui release. Help lines
+    // are prose-heavy and wrap, so reserve up to two rendered rows per line;
+    // the paragraph clamps any excess at the bottom.
+    let max_scroll = help_text.len().saturating_mul(2).saturating_sub(viewport);
     let scroll = app.help_scroll.min(max_scroll);
     let p = Paragraph::new(help_text)
         .wrap(Wrap { trim: true })
@@ -3548,6 +3778,41 @@ mod tests {
     }
 
     #[test]
+    fn search_modal_renders_global_results() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.is_initialized = true;
+        app.tracked_files = vec![TrackedFileItem {
+            path: ".env".into(),
+            size_bytes: 128,
+            file_id_hex: "ab".repeat(32),
+            exists_on_disk: true,
+        }];
+        app.open_search();
+        for character in "env".chars() {
+            app.search_input(character);
+        }
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(text.contains("Search vault"), "search modal missing");
+        assert!(text.contains("Files, history"), "search scope missing");
+        assert!(text.contains("FILE"), "file result missing");
+        assert!(text.contains(".env"), "file path missing");
+    }
+
+    #[test]
+    fn command_palette_renders_filtered_actions() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.is_initialized = true;
+        app.open_command_palette();
+        for character in "push".chars() {
+            app.command_input(character);
+        }
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(text.contains("Commands"), "command palette missing");
+        assert!(text.contains("Push snapshot"), "push command missing");
+        assert!(text.contains("Enter runs"), "command help missing");
+    }
+
+    #[test]
     fn overview_reports_operator_health_honestly() {
         let mut app = TuiApp::new(std::time::Duration::from_secs(30));
         app.is_initialized = true; // simulate a loaded vault (else onboarding shows)
@@ -3873,18 +4138,18 @@ mod tests {
         let mut app = TuiApp::new(std::time::Duration::from_secs(30));
         app.show_help = true;
         let text = drawn_text(&mut app, 140, 44);
+        for key in ["Start here", "Theme:", "PgUp/PgDn", "Home/End"] {
+            assert!(text.contains(key), "missing top help entry {key}");
+        }
+        app.help_scroll = 6;
+        let bottom = drawn_text(&mut app, 140, 44);
         for key in [
-            "PgUp/PgDn",
-            "Home/End",
-            "Enter",
             "untrack confirmation",
             "Confirm the staged",
             "Esc never quits",
             "y / Enter",
-            "Start here",
-            "Theme:",
         ] {
-            assert!(text.contains(key), "missing help entry {key}");
+            assert!(bottom.contains(key), "missing scrolled help entry {key}");
         }
     }
 
