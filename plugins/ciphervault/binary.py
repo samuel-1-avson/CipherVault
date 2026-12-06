@@ -20,7 +20,7 @@ from . import _runtime
 _self = sys.modules[__name__]
 
 PLUGIN_DIR = _runtime.PLUGIN_DIR
-RELEASE_VERSION = "1.0.39"
+RELEASE_VERSION = "1.0.40"
 # Per-platform release assets, SHA-256 pinned in source (catalog rule
 # 17: setup-time fetches must be checksum-pinned). bootstrap_binary()
 # also cross-checks the release SHA256SUMS.txt against these values.
@@ -31,27 +31,27 @@ RELEASE_VERSION = "1.0.39"
 RELEASE_ASSETS = {
     "windows-amd64": (
         "ciphervault.exe",
-        "eabc83b591e25d0663bbb3212cf5239b9a3502dfdec6a900eb551d42f9b88c38",
+        "a62b017a36e927e03d8e657f18626e00b70c70a45af510e1f619a08994ad011f",
     ),
     "linux-amd64": (
         "ciphervault-linux-amd64",
-        "f18e4de9133168b452d4f810ac4fee1606c0d55b5e75b8fc81effc233b2e678e",
+        "767c546efb88a11effcb3f4daf9f4d14445c082af9e7d6c082be3d218367cafc",
     ),
     "linux-amd64-musl": (
         "ciphervault-linux-amd64-musl",
-        "319c684cf14cc8e17117ac24e4177851c816a08f3261b2630a00671dcc3ce300",
+        "421278488d8db1fa49e26ba7433dfdea1b344d9591d1684b1b6114d9cf5884d3",
     ),
     "linux-arm64": (
         "ciphervault-linux-arm64",
-        "e41791bca8ff60e788019e699b9f3b2f28464796d07838a08e56ac8501cae28c",
+        "a933b785037efeea5b4dae5a9143da077868d30119170f369b33c7a6258cfe42",
     ),
     "macos-arm64": (
         "ciphervault-macos-arm64",
-        "1d3562891b9c9d7ec6c370a3ccf54668bd653b82d9a91cb29242064d7fdbd344",
+        "3336def4852021ff008e10750a67a8d7f6b9eafd384e4952602a0ad633f92917",
     ),
     "macos-amd64": (
         "ciphervault-macos-amd64",
-        "d943a34fa382460b3d74a646f7ead26edf973898464157882b642e1929bf26dd",
+        "eab1d209cded0cf375fa4ba132594e758b1892acb8c863cbd1cad3c993a6e636",
     ),
 }
 # Backward-compatible alias for the Windows pin.
