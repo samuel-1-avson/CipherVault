@@ -1,4 +1,5 @@
 use super::app::{BoundaryKind, ConfirmAction, DiffLineLevel, StatusLevel, TuiApp, TuiTab};
+use chrono::{DateTime, NaiveDate, Utc};
 use ciphervault_format::Suite;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -7,7 +8,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, HighlightSpacing, Paragraph, Row, Table, Wrap},
     Frame,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One quiet palette: cool neutrals, a single cyan accent, and three
 /// semantic colors. Widgets use these tokens instead of ad-hoc ANSI hues so
@@ -82,6 +83,7 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         TuiTab::FastCdc => render_fastcdc_tab(frame, app, content),
         TuiTab::HardwareToken => render_token_tab(frame, app, content),
         TuiTab::Explorer => render_explorer_tab(frame, app, content),
+        TuiTab::Activity => render_activity_tab(frame, app, content),
     }
 
     render_footer(frame, app, chunks[2]);
@@ -632,8 +634,416 @@ fn render_stat(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
-/// Renders a section label with a single accent tick and returns the body
-/// rectangle below its breathing room. No box: the whitespace is the panel.
+fn render_activity_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let today = Utc::now().date_naive();
+    let days = if area.width >= 96 { 30 } else { 14 };
+    let start_day = today - chrono::Duration::days((days - 1) as i64);
+
+    let mut all_commits_by_day: BTreeMap<NaiveDate, u32> = BTreeMap::new();
+    let mut commits_by_day: BTreeMap<NaiveDate, u32> = BTreeMap::new();
+    let mut pushes_by_day: BTreeMap<NaiveDate, u32> = BTreeMap::new();
+    let mut commit_days: BTreeSet<NaiveDate> = BTreeSet::new();
+    let mut activity_days: BTreeSet<NaiveDate> = BTreeSet::new();
+
+    for snapshot in &app.snapshots {
+        if let Some(day) = snapshot_day(&snapshot.timestamp_rfc3339) {
+            commit_days.insert(day);
+            *all_commits_by_day.entry(day).or_default() += 1;
+            if day >= start_day {
+                *commits_by_day.entry(day).or_default() += 1;
+            }
+        }
+    }
+    for entry in &app.activity {
+        if let Some(day) = activity_day(entry.created_at_utc) {
+            activity_days.insert(day);
+            if entry.event_type == "PUSH_OK" && day >= start_day {
+                *pushes_by_day.entry(day).or_default() += 1;
+            }
+        }
+    }
+
+    let commits_total = app.snapshots.len();
+    let pushes_total = count_activity(app, "PUSH_OK");
+    let syncs_total = count_activity(app, "WATCH_SYNC_OK");
+    let failures_total = count_activity(app, "WATCH_SYNC_FAILED")
+        + count_activity(app, "WATCH_SYNC_TIMEOUT")
+        + count_activity(app, "PUSH_FAILED");
+    let active_days = commit_days.union(&activity_days).count();
+    let push_pct = if commits_total == 0 {
+        0.0
+    } else {
+        (pushes_total as f64 / commits_total as f64 * 100.0).min(100.0)
+    };
+    let avg_per_day = if commit_days.is_empty() {
+        0.0
+    } else {
+        commits_total as f64 / commit_days.len() as f64
+    };
+    let last_push = app
+        .activity
+        .iter()
+        .filter(|entry| entry.event_type == "PUSH_OK")
+        .max_by_key(|entry| entry.created_at_utc);
+    let best_streak = commit_days
+        .iter()
+        .copied()
+        .fold((0usize, 0usize, None), |(best, run, previous), day| {
+            let next_run = previous
+                .filter(|prior| *prior + chrono::Duration::days(1) == day)
+                .map(|_| run + 1)
+                .unwrap_or(1);
+            (best.max(next_run), next_run, Some(day))
+        })
+        .0;
+    let last_commit = commit_days
+        .iter()
+        .next_back()
+        .map(|day| day.format("%b %d").to_string())
+        .unwrap_or_else(|| "never".into());
+    let busiest = all_commits_by_day
+        .iter()
+        .max_by_key(|(_day, count)| **count)
+        .map(|(day, count)| (*day, *count));
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Length(11),
+            Constraint::Min(9),
+        ])
+        .split(area);
+    let kpi_body = section_header(
+        frame,
+        layout[0],
+        "ACTIVITY",
+        Some("local vault   ·   lifetime"),
+        pal::ACCENT,
+    );
+    let kpi_group = |label: &'static str, value: String, color: Color| -> Vec<Span<'static>> {
+        vec![
+            Span::styled(format!("{label:<12}"), fg(pal::FAINT)),
+            Span::styled(
+                format!("{value:<7}"),
+                fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ]
+    };
+    let kpis = vec![
+        Line::from(
+            [
+                kpi_group("COMMITS", commits_total.to_string(), pal::ACCENT),
+                kpi_group("PUSHES", pushes_total.to_string(), pal::SUCCESS),
+                kpi_group("SYNCS", syncs_total.to_string(), pal::TEXT),
+                kpi_group("EVENTS", app.activity.len().to_string(), pal::MUTED),
+            ]
+            .concat(),
+        ),
+        Line::from(
+            [
+                kpi_group("ACTIVE DAYS", active_days.to_string(), pal::TEXT),
+                kpi_group("BEST STREAK", format!("{best_streak}d"), pal::TEXT),
+                kpi_group("LAST COMMIT", last_commit, pal::MUTED),
+                kpi_group(
+                    "LAST PUSH",
+                    last_push
+                        .map(|entry| relative_time(entry.created_at_utc))
+                        .unwrap_or_else(|| "never".into()),
+                    pal::MUTED,
+                ),
+            ]
+            .concat(),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(kpis).wrap(Wrap { trim: true }), kpi_body);
+
+    render_activity_chart(
+        frame,
+        layout[1],
+        start_day,
+        days,
+        &commits_by_day,
+        &pushes_by_day,
+    );
+
+    let lower = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+        .split(layout[2]);
+    render_activity_report(
+        frame,
+        lower[0],
+        avg_per_day,
+        push_pct,
+        busiest,
+        last_push,
+        syncs_total,
+        failures_total,
+    );
+    render_activity_recent(frame, app, lower[1]);
+}
+
+fn render_activity_chart(
+    frame: &mut Frame,
+    area: Rect,
+    start_day: NaiveDate,
+    days: u16,
+    commits: &BTreeMap<NaiveDate, u32>,
+    pushes: &BTreeMap<NaiveDate, u32>,
+) {
+    let peak = commits
+        .values()
+        .chain(pushes.values())
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let body = section_header(
+        frame,
+        area,
+        "RHYTHM",
+        Some(&format!("█ commits   ▓ pushes   ·   peak {peak}")),
+        pal::ACCENT,
+    );
+    let bar_rows = body.height.saturating_sub(2).clamp(1, 7);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(bar_rows),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(body);
+    let max = peak.max(1);
+    if peak == 0 {
+        frame.render_widget(
+            Paragraph::new("No commits or pushes in this window.")
+                .style(fg(pal::FAINT))
+                .alignment(Alignment::Center),
+            rows[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(start_day.format("%b %d").to_string(), fg(pal::FAINT)),
+                Span::styled(format!("      last {days} days      "), fg(pal::FAINT)),
+                Span::styled("today", fg(pal::FAINT)),
+            ])),
+            rows[1],
+        );
+        return;
+    }
+    for level in (1..=bar_rows).rev() {
+        let mut spans = vec![Span::raw(" ")];
+        for day_index in 0..days {
+            let day = start_day + chrono::Duration::days(day_index as i64);
+            let commit_value = commits.get(&day).copied().unwrap_or(0);
+            let push_value = pushes.get(&day).copied().unwrap_or(0);
+            let commit_level = activity_level(commit_value, max, bar_rows);
+            let push_level = activity_level(push_value, max, bar_rows);
+            spans.push(Span::styled(
+                if commit_level >= level { "█" } else { " " },
+                fg(pal::ACCENT),
+            ));
+            spans.push(Span::styled(
+                if commit_level >= level { "█" } else { " " },
+                fg(pal::ACCENT),
+            ));
+            spans.push(Span::styled(
+                if push_level >= level { "▓" } else { " " },
+                fg(pal::SUCCESS),
+            ));
+        }
+        let row = Rect {
+            x: rows[0].x,
+            y: rows[0].y + (bar_rows - level),
+            width: rows[0].width,
+            height: 1,
+        };
+        frame.render_widget(Paragraph::new(Line::from(spans)), row);
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(start_day.format("%b %d").to_string(), fg(pal::FAINT)),
+            Span::styled(format!("      last {days} days      "), fg(pal::FAINT)),
+            Span::styled("today", fg(pal::FAINT)),
+        ])),
+        rows[1],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_activity_report(
+    frame: &mut Frame,
+    area: Rect,
+    avg_per_day: f64,
+    push_pct: f64,
+    busiest: Option<(NaiveDate, u32)>,
+    last_push: Option<&ciphervault_local_store::ActivityEntry>,
+    syncs: usize,
+    failures: usize,
+) {
+    let body = section_header(frame, area, "ANALYTICS REPORT", None, pal::MUTED);
+    let bar_width = 14usize;
+    let filled = ((push_pct / 100.0) * bar_width as f64).round() as usize;
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("CADENCE    ", fg(pal::FAINT)),
+            Span::styled(
+                format!("{avg_per_day:.1} commits / active day"),
+                fg(pal::TEXT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("PUSH RATIO ", fg(pal::FAINT)),
+            Span::styled("█".repeat(filled), fg(pal::SUCCESS)),
+            Span::styled("░".repeat(bar_width - filled), fg(pal::FAINT)),
+            Span::styled(format!("  {push_pct:.0}%"), fg(pal::MUTED)),
+        ]),
+        Line::from(vec![
+            Span::styled("BUSIEST    ", fg(pal::FAINT)),
+            Span::styled(
+                busiest
+                    .map(|(day, count)| format!("{} · {count} commit(s)", day.format("%b %d")))
+                    .unwrap_or_else(|| "no commits yet".into()),
+                fg(pal::TEXT),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("LAST PUSH  ", fg(pal::FAINT)),
+            Span::styled(
+                last_push
+                    .map(|entry| relative_time(entry.created_at_utc))
+                    .unwrap_or_else(|| "never".into()),
+                fg(pal::MUTED),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("SYNC HEALTH ", fg(pal::FAINT)),
+            Span::styled(
+                format!("{syncs} ok · {failures} failed"),
+                fg(if failures == 0 {
+                    pal::SUCCESS
+                } else {
+                    pal::WARNING
+                }),
+            ),
+        ]),
+    ];
+    if avg_per_day == 0.0 && push_pct == 0.0 {
+        lines.push(Line::from(Span::styled(
+            "No activity recorded yet. Commit or push to start the report.",
+            fg(pal::FAINT),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+}
+
+fn render_activity_recent(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let body = section_header(
+        frame,
+        area,
+        "RECENT ACTIVITY",
+        Some(&format!("{} local events", app.activity.len())),
+        pal::VIOLET,
+    );
+    if app.activity.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No activity events recorded yet.")
+                .style(fg(pal::FAINT))
+                .alignment(Alignment::Center),
+            body,
+        );
+        return;
+    }
+    let max_summary = (body.width as usize).saturating_sub(35).max(8);
+    let lines: Vec<Line> = app
+        .activity
+        .iter()
+        .take(8)
+        .map(|entry| {
+            let when = relative_time(entry.created_at_utc);
+            let event = sanitize_cell(&entry.event_type);
+            let summary = truncate_text(&sanitize_cell(&entry.summary), max_summary);
+            Line::from(vec![
+                Span::styled(format!("{when:<9}"), fg(pal::FAINT)),
+                Span::styled(
+                    format!("{:<18}  ", truncate_text(&event, 18)),
+                    fg(activity_event_color(&event)),
+                ),
+                Span::styled(summary, fg(pal::MUTED)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+}
+
+fn count_activity(app: &TuiApp, event_type: &str) -> usize {
+    app.activity
+        .iter()
+        .filter(|entry| entry.event_type == event_type)
+        .count()
+}
+
+fn snapshot_day(timestamp: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(timestamp.get(0..10)?, "%Y-%m-%d").ok()
+}
+
+fn activity_day(created_at_utc: i64) -> Option<NaiveDate> {
+    DateTime::<Utc>::from_timestamp(created_at_utc, 0).map(|moment| moment.date_naive())
+}
+
+fn relative_time(created_at_utc: i64) -> String {
+    let seconds = Utc::now().timestamp().saturating_sub(created_at_utc);
+    if seconds < 0 {
+        "now".into()
+    } else if seconds < 60 {
+        format!("{seconds}s ago")
+    } else if seconds < 3_600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3_600)
+    } else if seconds < 604_800 {
+        format!("{}d ago", seconds / 86_400)
+    } else {
+        DateTime::<Utc>::from_timestamp(created_at_utc, 0)
+            .map(|moment| moment.format("%b %d").to_string())
+            .unwrap_or_else(|| "—".into())
+    }
+}
+
+fn activity_level(value: u32, max: u32, rows: u16) -> u16 {
+    if value == 0 || max == 0 {
+        0
+    } else {
+        (value * rows as u32).div_ceil(max).min(rows as u32) as u16
+    }
+}
+
+fn activity_event_color(event_type: &str) -> Color {
+    match event_type {
+        "PUSH_OK" | "WATCH_SYNC_OK" | "RECOVERY_TEST_OK" => pal::SUCCESS,
+        "WATCH_SYNC_FAILED" | "WATCH_SYNC_TIMEOUT" | "PUSH_FAILED" => pal::DANGER,
+        "KEYBACKUP_OK" => pal::VIOLET,
+        "VAULT_SECRET_GENERATED" => pal::ACCENT_DIM,
+        "VAULT_SECRET_UNSET" => pal::WARNING,
+        "SNAPSHOT_RESTORE" => pal::WARNING,
+        _ => pal::MUTED,
+    }
+}
+
+fn truncate_text(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value.to_string()
+    } else {
+        let mut out = value
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect::<String>();
+        out.push('…');
+        out
+    }
+}
+
 fn section_header(
     frame: &mut Frame,
     area: Rect,
@@ -2154,8 +2564,8 @@ fn render_help_modal(frame: &mut Frame) {
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("1 - 7      ", Style::default().fg(pal::WARNING)),
-            Span::raw("Switch directly to tabs 1 through 7"),
+            Span::styled("1 - 8      ", Style::default().fg(pal::WARNING)),
+            Span::raw("Switch directly to tabs 1 through 8"),
         ]),
         Line::from(vec![
             Span::styled("Tab        ", Style::default().fg(pal::WARNING)),
@@ -2449,7 +2859,7 @@ fn footer_hint_spans(roomy: bool) -> Vec<Span<'static>> {
             spans.push(Span::styled(format!(" {text} "), label));
         }
     };
-    push(&mut spans, "[1-7/Tab]", "Tabs", key);
+    push(&mut spans, "[1-8/Tab]", "Tabs", key);
     push(&mut spans, "[p]", "Push", key);
     push(&mut spans, "[d/D]", "Pull", key);
     push(&mut spans, "[a]", "Anchor", key);
@@ -2473,7 +2883,7 @@ fn footer_hint_spans(roomy: bool) -> Vec<Span<'static>> {
 }
 
 /// Builds the header tab strip for `inner_width` columns. When every title
-/// fits, all seven render separated by │; on narrow terminals the strip
+/// fits, all eight render separated by │; on narrow terminals the strip
 /// windows around the selected tab with ◀ ▶ overflow markers so the active
 /// tab is never cut off. The active label breathes; the geometry does not.
 #[allow(dead_code)]
@@ -2908,6 +3318,64 @@ mod tests {
     }
 
     #[test]
+    fn activity_tab_renders_counts_graph_and_report() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.switch_tab(TuiTab::Activity);
+        let today = Utc::now();
+        let timestamp = today.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+        app.snapshots = (0..3)
+            .map(|index| SnapshotItem {
+                snapshot_id_hex: format!("{:064x}", index + 1),
+                parent_id_hex: "Genesis".into(),
+                message: format!("Epoch #{index}"),
+                timestamp_rfc3339: timestamp.clone(),
+                files_count: None,
+                is_head: index == 2,
+            })
+            .collect();
+        app.activity = vec![
+            ciphervault_local_store::ActivityEntry {
+                id: 1,
+                event_type: "PUSH_OK".into(),
+                summary: "Push replicated snapshot 0001".into(),
+                details_json: "{}".into(),
+                created_at_utc: today.timestamp() - 120,
+            },
+            ciphervault_local_store::ActivityEntry {
+                id: 2,
+                event_type: "WATCH_SYNC_OK".into(),
+                summary: "Watcher synced snapshot 0002".into(),
+                details_json: "{}".into(),
+                created_at_utc: today.timestamp() - 60,
+            },
+        ];
+
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(text.contains("ACTIVITY"), "activity header missing");
+        assert!(text.contains("COMMITS"), "commit count missing");
+        assert!(text.contains("PUSHES"), "push count missing");
+        assert!(text.contains("RHYTHM"), "rhythm chart missing");
+        assert!(
+            text.contains("ANALYTICS REPORT"),
+            "analytics report missing"
+        );
+        assert!(text.contains("RECENT ACTIVITY"), "recent activity missing");
+        assert!(text.contains("PUSH_OK"), "push event missing");
+        assert!(text.contains("WATCH_SYNC_OK"), "sync event missing");
+        assert!(text.contains('█'), "graphical commit bar missing");
+        assert!(text.contains('▓'), "graphical push bar missing");
+    }
+
+    #[test]
+    fn activity_tab_survives_compact_terminal() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.is_initialized = true;
+        app.switch_tab(TuiTab::Activity);
+        let text = drawn_text(&mut app, 80, 24);
+        assert!(text.contains("ACTIVITY"));
+    }
+
+    #[test]
     fn overview_reports_operator_health_honestly() {
         let mut app = TuiApp::new(std::time::Duration::from_secs(30));
         app.is_initialized = true; // simulate a loaded vault (else onboarding shows)
@@ -2955,7 +3423,7 @@ mod tests {
         let mut app = TuiApp::new(std::time::Duration::from_secs(30));
         let narrow = drawn_text(&mut app, 80, 24);
         assert!(narrow.contains("[q]"), "quit hint cut off");
-        assert!(narrow.contains("[1-7/Tab]"), "tab hint cut off");
+        assert!(narrow.contains("[1-8/Tab]"), "tab hint cut off");
         assert!(narrow.contains("[d/D]"), "pull hint cut off");
 
         let mut wide = TuiApp::new(std::time::Duration::from_secs(30));

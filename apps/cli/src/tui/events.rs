@@ -204,6 +204,7 @@ pub async fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
             app.switch_tab(TuiTab::Explorer);
             app.spawn_explorer_refresh();
         }
+        KeyCode::Char('8') => app.switch_tab(TuiTab::Activity),
         KeyCode::Char('b') if app.active_tab == TuiTab::Explorer => {
             app.show_chain_explorer = true;
             app.spawn_chain_explorer(None);

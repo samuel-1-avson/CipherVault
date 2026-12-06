@@ -6,7 +6,7 @@ use ciphervault_crypto::hsm::{
     PcscHardwareToken,
 };
 use ciphervault_format::Suite;
-use ciphervault_local_store::AccountStore;
+use ciphervault_local_store::{AccountStore, ActivityEntry};
 use ciphervault_snapshot::fastcdc::{config_from_env, fastcdc_chunk, FastCdcConfig, GEAR_MATRIX};
 use std::collections::VecDeque;
 use std::fs;
@@ -33,10 +33,11 @@ pub enum TuiTab {
     FastCdc = 4,
     HardwareToken = 5,
     Explorer = 6,
+    Activity = 7,
 }
 
 impl TuiTab {
-    pub const ALL: [TuiTab; 7] = [
+    pub const ALL: [TuiTab; 8] = [
         TuiTab::Overview,
         TuiTab::Files,
         TuiTab::Snapshots,
@@ -44,6 +45,7 @@ impl TuiTab {
         TuiTab::FastCdc,
         TuiTab::HardwareToken,
         TuiTab::Explorer,
+        TuiTab::Activity,
     ];
 
     pub fn title(&self) -> &'static str {
@@ -55,18 +57,20 @@ impl TuiTab {
             TuiTab::FastCdc => "5: FastCDC",
             TuiTab::HardwareToken => "6: Token",
             TuiTab::Explorer => "7: Explorer",
+            TuiTab::Activity => "8: Activity",
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
-        match idx % 7 {
+        match idx % 8 {
             0 => TuiTab::Overview,
             1 => TuiTab::Files,
             2 => TuiTab::Snapshots,
             3 => TuiTab::Operators,
             4 => TuiTab::FastCdc,
             5 => TuiTab::HardwareToken,
-            _ => TuiTab::Explorer,
+            6 => TuiTab::Explorer,
+            _ => TuiTab::Activity,
         }
     }
 }
@@ -542,6 +546,10 @@ pub struct TuiApp {
     pub snapshot_scroll: usize,
     pub snapshot_visible: usize,
 
+    /// Local activity log (PUSH_OK, WATCH_SYNC_OK, recovery drills, ...).
+    /// Read-only analytics input; never contains secret values.
+    pub activity: Vec<ActivityEntry>,
+
     pub operators: Vec<OperatorHealthItem>,
     pub operator_table_index: usize,
     operator_http: reqwest::Client,
@@ -643,7 +651,7 @@ impl TuiApp {
         let mut app = Self {
             active_tab: TuiTab::Overview,
             should_quit: false,
-            status_message: "Ready. Press [?] for keybindings, [Tab/1-7] to navigate.".into(),
+            status_message: "Ready. Press [?] for keybindings, [Tab/1-8] to navigate.".into(),
             status_level: StatusLevel::Info,
             last_status_update: Instant::now(),
             anim_tick: 0,
@@ -673,6 +681,8 @@ impl TuiApp {
             snapshot_table_index: 0,
             snapshot_scroll: 0,
             snapshot_visible: 10,
+
+            activity: Vec::new(),
 
             operators: Vec::new(),
             operator_table_index: 0,
@@ -767,7 +777,7 @@ impl TuiApp {
 
     pub fn previous_tab(&mut self) {
         let current_idx = self.active_tab as usize;
-        let next_idx = if current_idx == 0 { 6 } else { current_idx - 1 };
+        let next_idx = if current_idx == 0 { 7 } else { current_idx - 1 };
         self.active_tab = TuiTab::from_index(next_idx);
     }
 
@@ -864,10 +874,19 @@ impl TuiApp {
                         })
                         .collect();
                 }
+
+                // Local activity is the analytics source of truth for pushes,
+                // watcher syncs, recovery drills, and key backups. It is local,
+                // bounded, and contains only summaries and snapshot IDs.
+                self.activity.clear();
+                if let Ok(entries) = store.list_activity(5000) {
+                    self.activity = entries;
+                }
             }
             Err(_) => {
                 self.is_initialized = false;
                 self.vault_suite = None;
+                self.activity.clear();
                 self.vault_id_hex = "Not Initialized (Run 'ciphervault init')".into();
             }
         }
@@ -2872,19 +2891,23 @@ mod tests {
 
     #[test]
     fn tab_cycle_covers_explorer() {
-        assert_eq!(TuiTab::ALL.len(), 7);
+        assert_eq!(TuiTab::ALL.len(), 8);
         assert_eq!(TuiTab::from_index(6), TuiTab::Explorer);
-        assert_eq!(TuiTab::from_index(7), TuiTab::Overview);
+        assert_eq!(TuiTab::from_index(7), TuiTab::Activity);
+        assert_eq!(TuiTab::from_index(8), TuiTab::Overview);
         assert_eq!(TuiTab::Explorer.title(), "7: Explorer");
+        assert_eq!(TuiTab::Activity.title(), "8: Activity");
 
         let mut app = TuiApp::new(Duration::from_secs(30));
         app.switch_tab(TuiTab::HardwareToken);
         app.next_tab();
         assert_eq!(app.active_tab, TuiTab::Explorer);
         app.next_tab();
+        assert_eq!(app.active_tab, TuiTab::Activity);
+        app.next_tab();
         assert_eq!(app.active_tab, TuiTab::Overview);
         app.previous_tab();
-        assert_eq!(app.active_tab, TuiTab::Explorer);
+        assert_eq!(app.active_tab, TuiTab::Activity);
     }
 
     #[test]
@@ -2967,14 +2990,16 @@ mod tests {
 
     #[test]
     fn tab_cycle_wraps_both_ends() {
-        assert_eq!(TuiTab::from_index(7), TuiTab::Overview);
-        assert_eq!(TuiTab::from_index(13), TuiTab::Explorer);
+        assert_eq!(TuiTab::from_index(8), TuiTab::Overview);
+        assert_eq!(TuiTab::from_index(14), TuiTab::Explorer);
         let mut app = TuiApp::new(Duration::from_secs(30));
         app.switch_tab(TuiTab::Explorer);
         app.next_tab();
+        assert_eq!(app.active_tab, TuiTab::Activity);
+        app.next_tab();
         assert_eq!(app.active_tab, TuiTab::Overview);
         app.previous_tab();
-        assert_eq!(app.active_tab, TuiTab::Explorer);
+        assert_eq!(app.active_tab, TuiTab::Activity);
     }
 
     fn prng_bytes(len: usize, seed: u64) -> Vec<u8> {
