@@ -504,6 +504,9 @@ pub struct TuiApp {
     pub status_message: String,
     pub status_level: StatusLevel,
     pub last_status_update: Instant,
+    /// 50 ms UI tick. Renderers derive restrained motion (live pulse, tab
+    /// underline, header shimmer) from this; no layout depends on it.
+    pub anim_tick: u64,
 
     // Vault metadata
     pub is_initialized: bool,
@@ -643,6 +646,7 @@ impl TuiApp {
             status_message: "Ready. Press [?] for keybindings, [Tab/1-7] to navigate.".into(),
             status_level: StatusLevel::Info,
             last_status_update: Instant::now(),
+            anim_tick: 0,
 
             is_initialized: false,
             load_attempted: false,

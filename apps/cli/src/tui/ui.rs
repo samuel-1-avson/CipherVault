@@ -9,6 +9,25 @@ use ratatui::{
 };
 use std::collections::BTreeMap;
 
+/// One quiet palette: cool neutrals, a single cyan accent, and three
+/// semantic colors. Widgets use these tokens instead of ad-hoc ANSI hues so
+/// every tab reads as one product.
+mod pal {
+    use ratatui::style::Color;
+
+    pub const SURFACE: Color = Color::Rgb(17, 24, 32);
+    pub const BORDER: Color = Color::Rgb(42, 52, 66);
+    pub const TEXT: Color = Color::Rgb(226, 232, 240);
+    pub const MUTED: Color = Color::Rgb(148, 163, 184);
+    pub const FAINT: Color = Color::Rgb(71, 85, 105);
+    pub const ACCENT: Color = Color::Rgb(103, 232, 249);
+    pub const ACCENT_DIM: Color = Color::Rgb(34, 211, 238);
+    pub const SUCCESS: Color = Color::Rgb(52, 211, 153);
+    pub const WARNING: Color = Color::Rgb(251, 191, 36);
+    pub const DANGER: Color = Color::Rgb(248, 113, 113);
+    pub const VIOLET: Color = Color::Rgb(167, 139, 250);
+}
+
 pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
     let size = frame.area();
 
@@ -19,15 +38,23 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         return;
     }
 
-    // Main layout: Header (3 rows), Content (flex), Footer (3 rows)
+    // Main layout: a quiet three-line chrome, a content stage inset by one
+    // column on each side, and a two-line footer. The gutters are what make
+    // the dashboard read as a designed surface rather than a table dump.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(10),
-            Constraint::Length(3),
+            Constraint::Length(2),
         ])
         .split(size);
+    let content = Rect {
+        x: chunks[1].x.saturating_add(1),
+        y: chunks[1].y,
+        width: chunks[1].width.saturating_sub(2),
+        height: chunks[1].height,
+    };
 
     render_header(frame, app, chunks[0]);
 
@@ -42,19 +69,19 @@ pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
         && !app.show_snapshot_modal
         && !app.show_diff_modal
     {
-        render_onboarding(frame, app, chunks[1]);
+        render_onboarding(frame, app, content);
         render_footer(frame, app, chunks[2]);
         return;
     }
 
     match app.active_tab {
-        TuiTab::Overview => render_overview_tab(frame, app, chunks[1]),
-        TuiTab::Files => render_files_tab(frame, app, chunks[1]),
-        TuiTab::Snapshots => render_snapshots_tab(frame, app, chunks[1]),
-        TuiTab::Operators => render_operators_tab(frame, app, chunks[1]),
-        TuiTab::FastCdc => render_fastcdc_tab(frame, app, chunks[1]),
-        TuiTab::HardwareToken => render_token_tab(frame, app, chunks[1]),
-        TuiTab::Explorer => render_explorer_tab(frame, app, chunks[1]),
+        TuiTab::Overview => render_overview_tab(frame, app, content),
+        TuiTab::Files => render_files_tab(frame, app, content),
+        TuiTab::Snapshots => render_snapshots_tab(frame, app, content),
+        TuiTab::Operators => render_operators_tab(frame, app, content),
+        TuiTab::FastCdc => render_fastcdc_tab(frame, app, content),
+        TuiTab::HardwareToken => render_token_tab(frame, app, content),
+        TuiTab::Explorer => render_explorer_tab(frame, app, content),
     }
 
     render_footer(frame, app, chunks[2]);
@@ -89,7 +116,7 @@ fn render_onboarding(frame: &mut Frame, _app: &TuiApp, area: Rect) {
         Line::from(Span::styled(
             "No CipherVault in this directory yet",
             Style::default()
-                .fg(Color::Yellow)
+                .fg(pal::WARNING)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -117,291 +144,289 @@ fn render_onboarding(frame: &mut Frame, _app: &TuiApp, area: Rect) {
 }
 
 fn render_header(frame: &mut Frame, app: &TuiApp, area: Rect) {
-    let header_layout = Layout::default()
-        .direction(Direction::Horizontal)
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(22),
-            Constraint::Min(40),
-            Constraint::Length(26),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(area);
 
-    // 1. Logo / Title
-    let logo = Paragraph::new(Line::from(vec![
+    // Line 1: a quiet wordmark on the left, live state on the right.
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(20), Constraint::Length(34)])
+        .split(rows[0]);
+    let brand = Line::from(vec![
+        Span::styled("◆ ", fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
         Span::styled(
-            "CIPHER",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+            "CIPHERVAULT",
+            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
         ),
+        Span::styled(concat!("  v", env!("CARGO_PKG_VERSION")), fg(pal::FAINT)),
+    ]);
+    frame.render_widget(Paragraph::new(brand), top[0]);
+
+    let (label, color) = header_live_status(app);
+    let polling = app.poll_in_flight || (app.polls_completed == 0 && !app.operators.is_empty());
+    let glyph = if polling {
+        spinner_frame(app.anim_tick)
+    } else {
+        "●"
+    };
+    let live = Paragraph::new(Line::from(vec![
         Span::styled(
-            "VAULT ",
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            format!("{glyph} "),
+            fg(pulse_color(color, app.anim_tick)).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(Color::DarkGray),
-        ),
+        Span::styled(label, fg(color)),
     ]))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan)),
-    );
-    frame.render_widget(logo, header_layout[0]);
+    .alignment(Alignment::Right);
+    frame.render_widget(live, top[1]);
 
-    // 2. Tab Navigation. The strip windows itself on narrow terminals so
-    // the selected tab is always visible instead of being cut off.
-    let tab_inner = header_layout[1].width.saturating_sub(2) as usize;
-    let tabs = Paragraph::new(Line::from(tab_strip_spans(
+    // Line 2: flat tab rail. Active tab is accent text, not an inverted block.
+    let tabs = Paragraph::new(Line::from(tab_strip_spans_at(
         app.active_tab as usize,
-        tab_inner,
-    )))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
-    frame.render_widget(tabs, header_layout[1]);
+        rows[1].width as usize,
+        app.anim_tick,
+    )));
+    frame.render_widget(tabs, rows[1]);
 
-    // 3. Durability / Status Badge
-    let online_count = app.operators.iter().filter(|o| o.online).count();
-    let total_count = app.operators.len();
+    // Line 3: hairline with a slow single-colour shimmer. This is the only
+    // moving chrome element, so it stays quiet instead of competing with data.
+    render_rule(frame, rows[2], app.anim_tick, true);
+}
 
-    let (badge_text, badge_color) = if total_count > 0 && app.polls_completed == 0 {
-        (" POLLING… ".to_string(), Color::Yellow)
-    } else if online_count == total_count && total_count > 0 {
+fn header_live_status(app: &TuiApp) -> (String, Color) {
+    let total = app.operators.len();
+    let online = app.operators.iter().filter(|op| op.online).count();
+    if total == 0 {
+        ("no operators configured".into(), pal::FAINT)
+    } else if app.poll_in_flight || app.polls_completed == 0 {
         (
-            format!(" {online_count}/{total_count} RESPONDING "),
-            Color::Green,
+            format!(
+                "POLLING  {total} operator{}",
+                if total == 1 { "" } else { "s" }
+            ),
+            pal::WARNING,
         )
-    } else if online_count > 0 {
-        (
-            format!(" {online_count}/{total_count} RESPONDING "),
-            Color::Yellow,
-        )
+    } else if online == total {
+        (format!("{online}/{total} responding"), pal::SUCCESS)
+    } else if online > 0 {
+        (format!("{online}/{total} responding"), pal::WARNING)
     } else {
-        (
-            format!(" {online_count}/{total_count} RESPONDING "),
-            Color::Red,
-        )
-    };
+        (format!("0/{total} responding"), pal::DANGER)
+    }
+}
 
-    // Without color the badge keeps its text label and renders as bold
-    // text instead of an inverted color block.
-    let badge_style = if use_color() {
-        Style::default()
-            .fg(Color::Black)
-            .bg(badge_color)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD)
+fn spinner_frame(tick: u64) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    FRAMES[((tick / 3) as usize) % FRAMES.len()]
+}
+
+/// Slow breathing colour. 4 ticks per step keeps it at ~5 Hz at the 50 ms
+/// event-loop cadence; the lower bound is never fully dark.
+fn pulse_color(color: Color, tick: u64) -> Color {
+    if !use_color() {
+        return Color::Reset;
+    }
+    let Color::Rgb(r, g, b) = color else {
+        return color;
     };
-    let badge_border = if use_color() {
-        badge_color
+    let phase = ((tick / 4) % 16) as f32 / 15.0;
+    let amplitude = (std::f32::consts::PI * phase).sin().abs();
+    let t = 0.62 + amplitude * 0.38;
+    Color::Rgb(
+        (r as f32 * t) as u8,
+        (g as f32 * t) as u8,
+        (b as f32 * t) as u8,
+    )
+}
+
+/// One-column rule. When `shimmer` is set, a short accent segment travels
+/// across it; the rest stays a faint hairline.
+fn render_rule(frame: &mut Frame, area: Rect, tick: u64, shimmer: bool) {
+    let width = area.width as usize;
+    if width == 0 {
+        return;
+    }
+    let mut spans = Vec::with_capacity(3);
+    if !shimmer {
+        spans.push(Span::styled("─".repeat(width), fg(pal::BORDER)));
     } else {
-        Color::Reset
-    };
-    let badge = Paragraph::new(Line::from(vec![Span::styled(badge_text, badge_style)]))
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(badge_border)),
-        );
-    frame.render_widget(badge, header_layout[2]);
+        let len = 14.min(width);
+        let start = ((tick as usize / 5) % width).min(width.saturating_sub(len));
+        if start > 0 {
+            spans.push(Span::styled("─".repeat(start), fg(pal::BORDER)));
+        }
+        spans.push(Span::styled(
+            "─".repeat(len),
+            fg(pulse_color(pal::ACCENT_DIM, tick)),
+        ));
+        let tail = width.saturating_sub(start + len);
+        if tail > 0 {
+            spans.push(Span::styled("─".repeat(tail), fg(pal::BORDER)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let (suite_label, suite_detail, suite_color) = match app.vault_suite {
-        Some(Suite::Pq1) => ("CV-PQ-1", "CV-PQ-1 (hybrid)", Color::Green),
-        Some(Suite::Legacy) => ("Legacy", "Legacy (not post-quantum)", Color::Yellow),
-        None => ("Unknown", "Unknown (genesis unavailable)", Color::DarkGray),
+        Some(Suite::Pq1) => ("CV-PQ-1", "CV-PQ-1 (hybrid)", pal::SUCCESS),
+        Some(Suite::Legacy) => ("Legacy", "Legacy (not post-quantum)", pal::WARNING),
+        None => ("Unknown", "Unknown (genesis unavailable)", pal::FAINT),
     };
-    let main_layout = Layout::default()
+
+    let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(8)])
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Length(5),
+            Constraint::Min(7),
+        ])
         .split(area);
 
-    let top_cards = Layout::default()
+    // Hero: identity, provenance, inventory. One accent bar anchors it.
+    let hero = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(main_layout[0]);
-
-    // Left Card: Vault Identity & Cryptographic Roots
-    let vid_snippet = elide_hex(&app.vault_id_hex);
-    let head_snippet = elide_hex(&app.head_cid_hex);
-    let locator_snippet = elide_hex(&app.recovery_locator_hex);
-
-    let mut info_text = vec![
+        .constraints([Constraint::Percentage(64), Constraint::Percentage(36)])
+        .split(layout[0]);
+    let total_size: u64 = app.tracked_files.iter().map(|f| f.size_bytes).sum();
+    let hero_lines = vec![
         Line::from(vec![
-            Span::styled("Vault ID:        ", Style::default().fg(Color::Gray)),
+            Span::styled("▌ ", fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("VAULT", fg(pal::MUTED).add_modifier(Modifier::BOLD)),
+            Span::styled("  ", Style::default()),
             Span::styled(
-                vid_snippet,
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                elide_hex(&app.vault_id_hex),
+                fg(pal::TEXT).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Active Epoch:    ", Style::default().fg(Color::Gray)),
+            Span::styled("   ", Style::default()),
             Span::styled(
-                format!("Epoch #{}", app.active_epoch),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                format!(
+                    "epoch {}   ·   head {}",
+                    app.active_epoch,
+                    elide_hex(&app.head_cid_hex)
+                ),
+                fg(pal::MUTED),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Latest Head:     ", Style::default().fg(Color::Gray)),
-            Span::styled(head_snippet, Style::default().fg(Color::Green)),
-        ]),
-        Line::from(vec![
-            Span::styled("Public Locator:  ", Style::default().fg(Color::Gray)),
-            Span::styled(locator_snippet, Style::default().fg(Color::Magenta)),
-        ]),
-        Line::from(vec![
-            Span::styled("Store Mode:      ", Style::default().fg(Color::Gray)),
-            Span::styled(store_mode_label(), Style::default().fg(Color::LightGreen)),
-        ]),
-        Line::from(vec![
-            Span::styled("Vault Suite:     ", Style::default().fg(Color::Gray)),
+            Span::styled("   ", Style::default()),
             Span::styled(
-                suite_label,
-                Style::default()
-                    .fg(suite_color)
-                    .add_modifier(Modifier::BOLD),
+                format!(
+                    "{} protected files   ·   {}   ·   {} snapshots",
+                    app.tracked_files.len(),
+                    format_bytes(total_size),
+                    app.snapshots.len()
+                ),
+                fg(pal::MUTED),
             ),
         ]),
     ];
-    let (backup_label, drill_label) = app
-        .backup_status
-        .as_ref()
-        .map(|status| (status.replication_label(), status.drill_label()))
-        .unwrap_or(("Unavailable", "Unavailable"));
-    info_text.extend([
-        Line::from(vec![
-            Span::styled("Backup:          ", Style::default().fg(Color::Gray)),
-            Span::raw(backup_label),
-        ]),
-        Line::from(vec![
-            Span::styled("Recovery drill:  ", Style::default().fg(Color::Gray)),
-            Span::raw(drill_label),
-        ]),
-    ]);
-
-    let info_block = Paragraph::new(info_text).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Vault Cryptographic Identity ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan)),
+    frame.render_widget(
+        Paragraph::new(hero_lines).wrap(Wrap { trim: true }),
+        hero[0],
     );
-    frame.render_widget(info_block, top_cards[0]);
 
-    // Right Card: Quick Health & Capacity
-    let total_size: u64 = app.tracked_files.iter().map(|f| f.size_bytes).sum();
+    let chip = vec![
+        Line::from(Span::styled("VAULT SUITE", fg(pal::FAINT))),
+        Line::from(vec![
+            Span::styled(
+                "● ",
+                fg(pulse_color(suite_color, app.anim_tick)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(suite_label, fg(suite_color).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(Span::styled(store_mode_label(), fg(pal::MUTED))),
+    ];
+    frame.render_widget(Paragraph::new(chip).alignment(Alignment::Right), hero[1]);
+
+    // Four quiet stat columns, no cards. Labels are small; numbers carry the
+    // hierarchy.
+    let stats = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+        ])
+        .split(layout[1]);
     let online_ops = app.operators.iter().filter(|o| o.online).count();
     let total_ops = app.operators.len();
-    let (operator_text, operator_color) = if total_ops == 0 {
-        ("No operators configured".to_string(), Color::DarkGray)
+    let (operator_value, operator_detail, operator_color) = if total_ops == 0 {
+        (
+            "—".to_string(),
+            "No operators configured".to_string(),
+            pal::FAINT,
+        )
     } else if app.polls_completed == 0 {
-        (format!("Polling {total_ops} operators…"), Color::Yellow)
-    } else if online_ops == total_ops {
-        (format!("All {total_ops} responding"), Color::Green)
-    } else if online_ops == 0 {
         (
-            format!("0 of {total_ops} responding (unreachable)"),
-            Color::Red,
+            format!("{total_ops}"),
+            format!("Polling {total_ops} operators"),
+            pal::WARNING,
         )
     } else {
         (
-            format!("{online_ops} of {total_ops} responding (degraded)"),
-            Color::Yellow,
+            format!("{online_ops}/{total_ops}"),
+            "responding".to_string(),
+            if online_ops == total_ops {
+                pal::SUCCESS
+            } else {
+                pal::WARNING
+            },
         )
     };
-    let (token_text, token_color) = if app.token_status.probing {
-        ("Probing…".to_string(), Color::Yellow)
+    let (token_value, token_detail, token_color) = if app.token_status.probing {
+        ("…".to_string(), "probing".to_string(), pal::WARNING)
     } else if app.token_status.token_attached {
-        ("PIV token attached".to_string(), Color::Green)
+        (
+            "PIV".to_string(),
+            "hardware token".to_string(),
+            pal::SUCCESS,
+        )
     } else {
-        ("No PIV token".to_string(), Color::DarkGray)
+        ("—".to_string(), "No PIV token".to_string(), pal::FAINT)
     };
-
-    let health_text = vec![
-        Line::from(vec![
-            Span::styled("Tracked Files:    ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                format!("{} confidential files", app.tracked_files.len()),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Protected Volume: ", Style::default().fg(Color::Gray)),
-            Span::styled(format_bytes(total_size), Style::default().fg(Color::Cyan)),
-        ]),
-        Line::from(vec![
-            Span::styled("Total Snapshots:  ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                format!("{} commits in DAG", app.snapshots.len()),
-                Style::default().fg(Color::White),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Operator Responses:", Style::default().fg(Color::Gray)),
-            Span::styled(operator_text, Style::default().fg(operator_color)),
-        ]),
-        Line::from(vec![
-            Span::styled("Hardware Token:   ", Style::default().fg(Color::Gray)),
-            Span::styled(token_text, Style::default().fg(token_color)),
-        ]),
-        Line::from(vec![
-            Span::styled("Account Session:  ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                if !app.account_configured {
-                    "Not configured"
-                } else if app.account_authenticated {
-                    if app.account_session_device_id.is_some() {
-                        "Authenticated (device-bound)"
-                    } else {
-                        "Authenticated (account-only)"
-                    }
-                } else {
-                    "Signed out"
-                },
-                Style::default().fg(if app.account_authenticated {
-                    Color::Green
-                } else if app.account_configured {
-                    Color::Yellow
-                } else {
-                    Color::DarkGray
-                }),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Keys:           ", Style::default().fg(Color::Gray)),
-            Span::raw("[l] sign-in · [o] sign-out · [u] update · [/] object lookup"),
-        ]),
-    ];
-
-    let health_block = Paragraph::new(health_text).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Federation & Storage Metrics ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Green)),
+    render_stat(
+        frame,
+        stats[0],
+        "FILES",
+        &app.tracked_files.len().to_string(),
+        "protected",
+        pal::ACCENT,
     );
-    frame.render_widget(health_block, top_cards[1]);
+    render_stat(
+        frame,
+        stats[1],
+        "SNAPSHOTS",
+        &app.snapshots.len().to_string(),
+        "in the DAG",
+        pal::ACCENT,
+    );
+    render_stat(
+        frame,
+        stats[2],
+        "OPERATORS",
+        &operator_value,
+        &operator_detail,
+        operator_color,
+    );
+    render_stat(
+        frame,
+        stats[3],
+        "HARDWARE",
+        &token_value,
+        &token_detail,
+        token_color,
+    );
 
-    // Bottom Section: live post-quantum posture, not static slogans. This is
-    // where the 1.0.40 suite and operator build metadata become actionable.
+    // Posture: the same facts as 1.0.40, with one clear next action.
     let online_operators: Vec<&super::app::OperatorHealthItem> =
         app.operators.iter().filter(|op| op.online).collect();
     let mut legacy = 0usize;
@@ -458,88 +483,217 @@ fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     };
     let mut posture = vec![
         Line::from(vec![
-            Span::styled("Vault suite:     ", Style::default().fg(Color::Gray)),
+            Span::styled("▌ ", fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Post-Quantum Posture",
+                fg(pal::MUTED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   ", Style::default()),
+            Span::styled(
+                if consistent { "ALIGNED" } else { "ATTENTION" },
+                fg(if consistent {
+                    pal::SUCCESS
+                } else {
+                    pal::WARNING
+                })
+                .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Suite      ", fg(pal::FAINT)),
             Span::styled(suite_detail, fg(suite_color).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
-            Span::styled("Operator suites: ", Style::default().fg(Color::Gray)),
+            Span::styled("Receipts   ", fg(pal::FAINT)),
             Span::styled(
                 suite_counts,
                 fg(if unknown > 0 || (legacy > 0 && hybrid > 0) {
-                    Color::Yellow
+                    pal::WARNING
                 } else {
-                    Color::White
+                    pal::TEXT
                 }),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Operator builds: ", Style::default().fg(Color::Gray)),
+            Span::styled("Builds     ", fg(pal::FAINT)),
             Span::styled(
                 version_text,
                 fg(if versions.len() > 1 {
-                    Color::Yellow
+                    pal::WARNING
                 } else {
-                    Color::White
+                    pal::TEXT
                 }),
             ),
         ]),
     ];
     if consistent {
         posture.push(Line::from(Span::styled(
-            "Fleet posture consistent: one suite and one build across responding operators.",
-            fg(Color::Green),
+            "✓  Fleet posture is consistent across responding operators.",
+            fg(pal::SUCCESS),
         )));
     } else {
         for warning in &warnings {
             posture.push(Line::from(vec![
-                Span::styled("⚠ ", fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Span::styled(warning.as_str(), fg(Color::Yellow)),
+                Span::styled("!  ", fg(pal::WARNING).add_modifier(Modifier::BOLD)),
+                Span::styled(warning.as_str(), fg(pal::WARNING)),
             ]));
         }
     }
-    posture.push(Line::from(Span::styled(
-        if app.vault_suite == Some(Suite::Legacy) {
-            "PQ path: upgrade every operator to 1.0.39+, run ciphervault_pq_preflight, then migrate pq with the offline kit."
-        } else if app.vault_suite == Some(Suite::Pq1) {
-            "PQ path: CV-PQ-1 is active; keep the v2 recovery kit offline and re-drill after operator changes."
-        } else {
-            "PQ path: suite unavailable; verify the vault genesis before planning a migration."
-        },
-        fg(Color::DarkGray),
-    )));
-    let posture_block = Paragraph::new(posture).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Post-Quantum Posture ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(fg(if app.vault_suite == Some(Suite::Pq1) && consistent {
-                Color::Green
+    posture.push(Line::from(vec![
+        Span::styled("NEXT  ", fg(pal::FAINT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            if app.vault_suite == Some(Suite::Legacy) {
+                "upgrade operators to 1.0.39+ → preflight → migrate pq"
+            } else if app.vault_suite == Some(Suite::Pq1) {
+                "keep the v2 recovery kit offline and re-drill after operator changes"
             } else {
-                Color::Cyan
-            })),
+                "verify the vault genesis before planning a migration"
+            },
+            fg(pal::MUTED),
+        ),
+    ]));
+    if area.width >= 110 {
+        let lower = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(layout[2]);
+        frame.render_widget(Paragraph::new(posture).wrap(Wrap { trim: true }), lower[0]);
+        render_overview_fleet(frame, app, lower[1]);
+    } else {
+        frame.render_widget(Paragraph::new(posture).wrap(Wrap { trim: true }), layout[2]);
+    }
+}
+
+fn render_overview_fleet(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let online = app.operators.iter().filter(|op| op.online).count();
+    let hint = format!("{online}/{}", app.operators.len());
+    let body = section_header(frame, area, "FLEET", Some(&hint), pal::SUCCESS);
+    if app.operators.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No operators configured")
+                .style(fg(pal::FAINT))
+                .alignment(Alignment::Center),
+            body,
+        );
+        return;
+    }
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!("  {:<12}", "NODE"), fg(pal::FAINT)),
+        Span::styled(format!("{:>7}", "LAT"), fg(pal::FAINT)),
+        Span::styled(format!("  {:<8}", "RECEIPTS"), fg(pal::FAINT)),
+    ])];
+    for op in app.operators.iter().take(6) {
+        let (suite, suite_color) = operator_suite_label(op.receipt_suite.as_deref());
+        let dot = if op.online { "●" } else { "○" };
+        let dot_color = if op.online { pal::SUCCESS } else { pal::DANGER };
+        let latency = if op.online {
+            format!("{}ms", op.latency_ms)
+        } else {
+            "--".to_string()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{dot} "),
+                fg(pulse_color(dot_color, app.anim_tick)).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<12}", sanitize_cell(&op.operator_id)),
+                fg(pal::TEXT),
+            ),
+            Span::styled(format!("{:>7}", latency), fg(pal::MUTED)),
+            Span::styled(format!("  {:<8}", suite), fg(suite_color)),
+        ]));
+    }
+    if app.operators.len() > 6 {
+        lines.push(Line::from(Span::styled(
+            format!("+{} more", app.operators.len() - 6),
+            fg(pal::FAINT),
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
+}
+
+fn render_stat(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    value: &str,
+    detail: &str,
+    accent: Color,
+) {
+    let lines = vec![
+        Line::from(Span::styled(label, fg(pal::FAINT))),
+        Line::from(Span::styled(
+            value.to_string(),
+            fg(accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(detail.to_string(), fg(pal::MUTED))),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+}
+
+/// Renders a section label with a single accent tick and returns the body
+/// rectangle below its breathing room. No box: the whitespace is the panel.
+fn section_header(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    hint: Option<&str>,
+    accent: Color,
+) -> Rect {
+    let mut spans = vec![
+        Span::styled("▌ ", fg(accent).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            title.to_string(),
+            fg(pal::MUTED).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(hint) = hint {
+        spans.push(Span::styled(format!("   {hint}"), fg(pal::FAINT)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1.min(area.height),
+        },
     );
-    frame.render_widget(posture_block, main_layout[1]);
+    Rect {
+        x: area.x,
+        y: area.y.saturating_add(2),
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    }
+}
+
+fn table_header_style() -> Style {
+    Style::default().fg(pal::MUTED)
 }
 
 fn render_files_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let visible = area.height.saturating_sub(4) as usize;
+    let (start, end) = window_range(app.file_scroll, app.tracked_files.len(), visible);
+    let hint = format!(
+        "{} files{}   ·   [t] track new",
+        app.tracked_files.len(),
+        window_label(start, end, app.tracked_files.len())
+    );
+    let body = section_header(frame, area, "TRACKED FILES", Some(&hint), pal::ACCENT);
     if app.tracked_files.is_empty() {
-        let p = Paragraph::new(
-            "No files tracked yet. Press [t] to track a file (e.g. .env or secrets/dev.key)",
-        )
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .title(" Tracked Files ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded),
+        frame.render_widget(
+            Paragraph::new(
+                "No files tracked yet. Press [t] to track a file (e.g. .env or secrets/dev.key)",
+            )
+            .style(fg(pal::MUTED))
+            .alignment(Alignment::Center),
+            body,
         );
-        frame.render_widget(p, area);
         return;
     }
 
-    app.file_visible = table_page_height(area);
-    let (start, end) = window_range(app.file_scroll, app.tracked_files.len(), app.file_visible);
-
+    app.file_visible = visible;
     let rows: Vec<Row> = app
         .tracked_files
         .iter()
@@ -547,86 +701,64 @@ fn render_files_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         .skip(start)
         .take(end - start)
         .map(|(i, f)| {
-            let status_span = if f.exists_on_disk {
-                Span::styled("✓ Present", Style::default().fg(Color::Green))
+            let status = if f.exists_on_disk {
+                Span::styled("present", fg(pal::SUCCESS))
             } else {
-                Span::styled("✗ Missing", Style::default().fg(Color::Red))
+                Span::styled("missing", fg(pal::DANGER))
             };
-
-            let row_style = if i == app.file_table_index {
+            Row::new(vec![
+                Span::styled(format!("{:02}", i + 1), fg(pal::FAINT)),
+                Span::styled(sanitize_cell(&f.path), fg(pal::TEXT)),
+                Span::styled(format_bytes(f.size_bytes), fg(pal::MUTED)),
+                Span::styled(&f.file_id_hex, fg(pal::ACCENT)),
+                status,
+            ])
+            .style(if i == app.file_table_index {
                 selection_style()
             } else {
                 Style::default()
-            };
-
-            Row::new(vec![
-                Span::raw(format!("{}", i + 1)),
-                Span::styled(sanitize_cell(&f.path), Style::default().fg(Color::White)),
-                Span::styled(format_bytes(f.size_bytes), Style::default().fg(Color::Cyan)),
-                Span::styled(&f.file_id_hex, Style::default().fg(Color::Yellow)),
-                status_span,
-            ])
-            .style(row_style)
+            })
         })
         .collect();
-
     let widths = [
-        Constraint::Length(4),
-        Constraint::Percentage(45),
-        Constraint::Length(14),
+        Constraint::Length(3),
+        Constraint::Percentage(40),
+        Constraint::Length(10),
         Constraint::Length(12),
-        Constraint::Length(14),
+        Constraint::Length(9),
     ];
-
     let table = Table::new(rows, widths)
         .header(
-            Row::new(vec!["#", "File Path", "Size", "File ID", "Disk Status"])
-                .style(
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )
+            Row::new(vec!["#", "PATH", "SIZE", "FILE ID", "STATE"])
+                .style(table_header_style())
                 .bottom_margin(1),
         )
-        .block(
-            Block::default()
-                .title(format!(
-                    " Tracked Confidential Files ({} files{}) - [t] track new ",
-                    app.tracked_files.len(),
-                    window_label(start, end, app.tracked_files.len())
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .highlight_spacing(HighlightSpacing::Always);
-
-    frame.render_widget(table, area);
+        .highlight_spacing(HighlightSpacing::Never);
+    frame.render_widget(table, body);
 }
 
 fn render_snapshots_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let visible = area.height.saturating_sub(4) as usize;
+    let (start, end) = window_range(app.snapshot_scroll, app.snapshots.len(), visible);
+    let hint = format!(
+        "{} commits{}   ·   [Enter] inspect   ·   [F] diff",
+        app.snapshots.len(),
+        window_label(start, end, app.snapshots.len())
+    );
+    let body = section_header(frame, area, "HISTORY", Some(&hint), pal::ACCENT);
     if app.snapshots.is_empty() {
-        let p = Paragraph::new(
-            "No snapshots committed yet. Press [p] to create and replicate your first snapshot!",
-        )
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .title(" Snapshot History DAG ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded),
+        frame.render_widget(
+            Paragraph::new(
+                "No snapshots yet. Press [p] to create and replicate your first snapshot.",
+            )
+            .style(fg(pal::MUTED))
+            .alignment(Alignment::Center),
+            body,
         );
-        frame.render_widget(p, area);
         return;
     }
 
-    app.snapshot_visible = table_page_height(area);
-    let (start, end) = window_range(
-        app.snapshot_scroll,
-        app.snapshots.len(),
-        app.snapshot_visible,
-    );
-
+    app.snapshot_visible = visible;
     let rows: Vec<Row> = app
         .snapshots
         .iter()
@@ -634,107 +766,86 @@ fn render_snapshots_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
         .skip(start)
         .take(end - start)
         .map(|(i, s)| {
-            let cid_snippet = format!("{}...", hex_head(&s.snapshot_id_hex, 8));
-            let parent_snippet = if s.parent_id_hex == "Genesis" {
-                "Genesis".into()
+            let cid = format!("{}…", hex_head(&s.snapshot_id_hex, 8));
+            let parent = if s.parent_id_hex == "Genesis" {
+                "Genesis".to_string()
             } else {
-                format!("{}...", hex_head(&s.parent_id_hex, 8))
+                format!("{}…", hex_head(&s.parent_id_hex, 8))
             };
-
-            let head_badge = if s.is_head {
+            let when = s.timestamp_rfc3339.clone();
+            let state = if s.is_head {
+                Span::styled("HEAD", fg(pal::SUCCESS).add_modifier(Modifier::BOLD))
+            } else {
+                Span::styled("commit", fg(pal::FAINT))
+            };
+            Row::new(vec![
+                Span::styled(format!("{:02}", i + 1), fg(pal::FAINT)),
+                Span::styled(cid, fg(pal::ACCENT)),
+                Span::styled(parent, fg(pal::FAINT)),
+                Span::styled(sanitize_cell(&s.message), fg(pal::TEXT)),
+                Span::styled(when, fg(pal::MUTED)),
                 Span::styled(
-                    " [HEAD] ",
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(" commit ", Style::default().fg(Color::DarkGray))
-            };
-
-            let row_style = if i == app.snapshot_table_index {
+                    s.files_count
+                        .map(|count| format!("{count}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                    fg(pal::MUTED),
+                ),
+                state,
+            ])
+            .style(if i == app.snapshot_table_index {
                 selection_style()
             } else {
                 Style::default()
-            };
-
-            Row::new(vec![
-                Span::raw(format!("{}", i + 1)),
-                Span::styled(cid_snippet, Style::default().fg(Color::Cyan)),
-                Span::styled(parent_snippet, Style::default().fg(Color::Gray)),
-                Span::styled(&s.message, Style::default().fg(Color::White)),
-                Span::styled(&s.timestamp_rfc3339, Style::default().fg(Color::Yellow)),
-                Span::styled(
-                    s.files_count
-                        .map(|c| format!("{c} files"))
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    Style::default().fg(Color::White),
-                ),
-                head_badge,
-            ])
-            .style(row_style)
+            })
         })
         .collect();
-
     let widths = [
-        Constraint::Length(4),
+        Constraint::Length(3),
         Constraint::Length(12),
         Constraint::Length(12),
-        Constraint::Percentage(35),
-        Constraint::Length(23),
-        Constraint::Length(10),
-        Constraint::Length(10),
+        Constraint::Min(28),
+        Constraint::Length(24),
+        Constraint::Length(6),
+        Constraint::Length(8),
     ];
-
     let table = Table::new(rows, widths)
         .header(
             Row::new(vec![
-                "#",
-                "CID",
-                "Parent",
-                "Commit Message",
-                "Timestamp",
-                "Files",
-                "Status",
+                "#", "CID", "PARENT", "MESSAGE", "WHEN", "FILES", "STATE",
             ])
-            .style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .style(table_header_style())
             .bottom_margin(1),
         )
-        .block(
-            Block::default()
-                .title(format!(
-                    " Immutable Snapshot History DAG ({} commits{}) ",
-                    app.snapshots.len(),
-                    window_label(start, end, app.snapshots.len())
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan)),
-        );
-
-    frame.render_widget(table, area);
+        .highlight_spacing(HighlightSpacing::Never);
+    frame.render_widget(table, body);
 }
 
 fn operator_suite_label(suite: Option<&str>) -> (&'static str, Color) {
     match suite {
-        Some("legacy") => ("legacy", Color::Yellow),
-        Some("hybrid") => ("hybrid", Color::Green),
-        Some("pq") => ("pq", Color::Green),
-        Some(_) => ("other", Color::Gray),
-        None => ("unknown", Color::DarkGray),
+        Some("legacy") => ("legacy", pal::WARNING),
+        Some("hybrid") => ("hybrid", pal::SUCCESS),
+        Some("pq") => ("pq", pal::SUCCESS),
+        Some(_) => ("other", pal::MUTED),
+        None => ("unknown", pal::FAINT),
     }
 }
 
 fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let configured = app.operators.len();
+    let hint = format!("{configured} nodes   ·   [j/k] select   ·   [r] re-poll");
+    let body = section_header(frame, area, "FLEET", Some(&hint), pal::ACCENT);
+    let table_height = (app.operators.len() as u16)
+        .saturating_add(3)
+        .clamp(6, 15)
+        .min(body.height.saturating_sub(9).max(6));
     let panes = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(9)])
-        .split(area);
+        .constraints([
+            Constraint::Length(table_height),
+            Constraint::Length(8),
+            Constraint::Min(0),
+        ])
+        .split(body);
 
     let rows: Vec<Row> = app
         .operators
@@ -754,122 +865,76 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 })
                 .unwrap_or_else(|| "--".to_string());
             let (status_span, latency_span) = if op.online {
-                // Latency tiers keep their millisecond text without color;
-                // the number itself is the signal, color is decoration.
                 let lat_color = if !use_color() {
                     Color::Reset
                 } else if op.latency_ms < 50 {
-                    Color::Green
+                    pal::SUCCESS
                 } else if op.latency_ms < 200 {
-                    Color::Yellow
+                    pal::WARNING
                 } else {
-                    Color::Red
+                    pal::DANGER
                 };
                 (
-                    Span::styled("ONLINE", fg(Color::Green).add_modifier(Modifier::BOLD)),
+                    Span::styled("ONLINE", fg(pal::SUCCESS).add_modifier(Modifier::BOLD)),
                     Span::styled(format!("{} ms", op.latency_ms), fg(lat_color)),
                 )
             } else if app.polls_completed == 0 {
                 (
-                    Span::styled(
-                        "PROBING",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled("…", Style::default().fg(Color::DarkGray)),
+                    Span::styled("PROBING", fg(pal::WARNING).add_modifier(Modifier::BOLD)),
+                    Span::styled("…", fg(pal::FAINT)),
                 )
             } else {
                 (
-                    Span::styled(
-                        "OFFLINE",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        sanitize_cell(op.last_error.as_deref().unwrap_or("Unavailable")),
-                        Style::default().fg(Color::DarkGray),
-                    ),
+                    Span::styled("OFFLINE", fg(pal::DANGER).add_modifier(Modifier::BOLD)),
+                    Span::styled("--", fg(pal::FAINT)),
                 )
             };
-
             let row_style = if i == app.operator_table_index && !app.operators.is_empty() {
                 selection_style()
             } else {
                 Style::default()
             };
-
             Row::new(vec![
-                Span::raw(format!("{}", i + 1)),
-                Span::styled(
-                    sanitize_cell(&op.operator_id),
-                    Style::default().fg(Color::White),
-                ),
-                Span::styled(
-                    sanitize_cell(&op.endpoint),
-                    Style::default().fg(Color::Cyan),
-                ),
+                Span::styled(format!("{:02}", i + 1), fg(pal::FAINT)),
+                Span::styled(sanitize_cell(&op.operator_id), fg(pal::TEXT)),
+                Span::styled(sanitize_cell(&op.endpoint), fg(pal::MUTED)),
                 status_span,
                 latency_span,
-                Span::styled(version, Style::default().fg(Color::Gray)),
+                Span::styled(version, fg(pal::MUTED)),
                 Span::styled(suite_label, fg(suite_color)),
-                Span::styled(
-                    sanitize_cell(op.retention_policy.as_deref().unwrap_or("Not observed")),
-                    Style::default().fg(Color::Gray),
-                ),
             ])
             .style(row_style)
         })
         .collect();
 
     let widths = [
-        Constraint::Length(4),
-        Constraint::Length(12),
-        Constraint::Length(24),
-        Constraint::Length(10),
-        Constraint::Length(10),
-        Constraint::Length(10),
+        Constraint::Length(3),
+        Constraint::Length(16),
+        Constraint::Min(24),
         Constraint::Length(8),
-        Constraint::Min(14),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
     ];
-
     let table = Table::new(rows, widths)
         .header(
             Row::new(vec![
-                "#",
-                "Operator ID",
-                "Endpoint URI",
-                "Status",
-                "Latency",
-                "Version",
-                "Suite",
-                "Retention Policy",
+                "#", "OPERATOR", "ENDPOINT", "STATE", "LATENCY", "BUILD", "RECEIPTS",
             ])
-            .style(
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            )
+            .style(table_header_style())
             .bottom_margin(1),
         )
-        .block(
-            Block::default()
-                .title(" Storage Operator Responses & Live Latency ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Green)),
-        );
-
+        .highlight_spacing(HighlightSpacing::Never);
     frame.render_widget(table, panes[0]);
-    render_operator_detail(frame, app, panes[1]);
+    render_operator_detail_flat(frame, app, panes[1]);
 }
 
-/// Selected-operator inspector: endpoint, rolling latency samples behind
-/// the displayed median, and the retained probe error when unreachable.
-fn render_operator_detail(frame: &mut Frame, app: &TuiApp, area: Rect) {
+fn render_operator_detail_flat(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let body = section_header(frame, area, "OPERATOR DETAIL", None, pal::MUTED);
     let detail: Vec<Line> = match app.operators.get(app.operator_table_index) {
         None => vec![Line::from(Span::styled(
             "No operators configured. Set CIPHERVAULT_OPERATORS or press [r] after configuring endpoints.",
-            Style::default().fg(Color::DarkGray),
+            fg(pal::FAINT),
         ))],
         Some(op) => {
             let (suite_label, suite_color) = operator_suite_label(op.receipt_suite.as_deref());
@@ -902,140 +967,97 @@ fn render_operator_detail(frame: &mut Frame, app: &TuiApp, area: Rect) {
             };
             vec![
                 Line::from(vec![
-                    Span::styled("Endpoint:  ", Style::default().fg(Color::Gray)),
-                    Span::styled(sanitize_cell(&op.endpoint), Style::default().fg(Color::Cyan)),
+                    Span::styled("Endpoint  ", fg(pal::FAINT)),
+                    Span::styled(sanitize_cell(&op.endpoint), fg(pal::ACCENT)),
                 ]),
                 Line::from(vec![
-                    Span::styled("Operator:  ", Style::default().fg(Color::Gray)),
+                    Span::styled("Operator  ", fg(pal::FAINT)),
                     Span::styled(
                         format!(
-                            "{} | retention {}",
+                            "{}   ·   retention {}",
                             sanitize_cell(&op.operator_id),
                             sanitize_cell(
                                 op.retention_policy.as_deref().unwrap_or("not observed")
                             )
                         ),
-                        Style::default().fg(Color::White),
+                        fg(pal::TEXT),
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Build:     ", Style::default().fg(Color::Gray)),
-                    Span::styled(build, Style::default().fg(Color::White)),
+                    Span::styled("Build:    ", fg(pal::FAINT)),
+                    Span::styled(build, fg(pal::TEXT)),
                 ]),
                 Line::from(vec![
-                    Span::styled("Receipts:  ", Style::default().fg(Color::Gray)),
+                    Span::styled("Receipts: ", fg(pal::FAINT)),
                     Span::styled(suite_label, fg(suite_color)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Samples:   ", Style::default().fg(Color::Gray)),
+                    Span::styled("     Samples  ", fg(pal::FAINT)),
                     Span::styled(
-                        format!("median {} ms from [{samples}]", op.latency_ms),
-                        Style::default().fg(Color::White),
+                        format!("median {} ms from [{}]", op.latency_ms, samples),
+                        fg(pal::MUTED),
                     ),
                 ]),
                 Line::from(vec![
-                    Span::styled("Status:    ", Style::default().fg(Color::Gray)),
+                    Span::styled("Status    ", fg(pal::FAINT)),
                     Span::styled(
                         error_line,
-                        Style::default().fg(if op.online {
-                            Color::Green
-                        } else {
-                            Color::Yellow
-                        }),
+                        fg(if op.online { pal::SUCCESS } else { pal::WARNING }),
                     ),
                 ]),
                 Line::from(Span::styled(
-                    "[j/k] select operator · [r] re-poll now",
-                    Style::default().fg(Color::DarkGray),
+                    "[j/k] select   ·   [r] re-poll now",
+                    fg(pal::FAINT),
                 )),
             ]
         }
     };
-
-    let pane = Paragraph::new(detail).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Operator Detail ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
-    frame.render_widget(pane, area);
+    frame.render_widget(Paragraph::new(detail).wrap(Wrap { trim: true }), body);
 }
 
 fn render_fastcdc_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(5), Constraint::Min(8)])
-        .split(area);
-
-    app.chunk_visible = table_page_height(chunks[1]);
-    let (start, end) = window_range(
-        app.chunk_scroll,
-        app.fastcdc_chunks.len(),
-        app.chunk_visible,
-    );
+    let visible = area.height.saturating_sub(6) as usize;
+    let (start, end) = window_range(app.chunk_scroll, app.fastcdc_chunks.len(), visible);
+    let hint = app
+        .fastcdc_metrics
+        .as_ref()
+        .map(|m| {
+            format!(
+                "{}   ·   {} profile   ·   {} chunks",
+                m.source_name, m.profile, m.total_chunks
+            )
+        })
+        .unwrap_or_else(|| "select a tracked file to inspect its chunk boundaries".to_string());
+    let body = section_header(frame, area, "CHUNKING", Some(&hint), pal::VIOLET);
 
     if let Some(ref m) = app.fastcdc_metrics {
-        let metrics_text = vec![
+        let layout = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(3), Constraint::Min(6)])
+            .split(body);
+        let savings = format!(
+            "{} saved  ·  {:.1}% deduplicated",
+            format_bytes(m.saved_bytes as u64),
+            m.dedup_savings_pct
+        );
+        let summary = vec![
             Line::from(vec![
-                Span::styled("Analyzing File: ", Style::default().fg(Color::Gray)),
-                Span::styled(
-                    &m.source_name,
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(
-                        "  ({} total · {} profile)",
-                        format_bytes(m.total_bytes as u64),
-                        m.profile
-                    ),
-                    Style::default().fg(Color::Gray),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("Chunks Produced: ", Style::default().fg(Color::Gray)),
+                Span::styled("CHUNKS  ", fg(pal::FAINT)),
                 Span::styled(
                     format!("{}", m.total_chunks),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
+                    fg(pal::ACCENT).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    format!(
-                        " ({} unique, {} duplicate)",
-                        m.unique_chunks, m.duplicate_chunks
-                    ),
-                    Style::default().fg(Color::White),
-                ),
-                Span::styled(
-                    "  |  Deduplication Savings: ",
-                    Style::default().fg(Color::Gray),
-                ),
-                Span::styled(
-                    format!(
-                        "{:.1}% ({} pruned)",
-                        m.dedup_savings_pct,
-                        format_bytes(m.saved_bytes as u64)
-                    ),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Span::styled("   UNIQUE  ", fg(pal::FAINT)),
+                Span::styled(format!("{}", m.unique_chunks), fg(pal::TEXT)),
+                Span::styled("   DUPLICATE  ", fg(pal::FAINT)),
+                Span::styled(format!("{}", m.duplicate_chunks), fg(pal::MUTED)),
+            ]),
+            Line::from(vec![
+                Span::styled("DEDUP   ", fg(pal::FAINT)),
+                Span::styled(savings, fg(pal::SUCCESS)),
             ]),
         ];
+        frame.render_widget(Paragraph::new(summary), layout[0]);
 
-        let p = Paragraph::new(metrics_text).block(
-            Block::default()
-                .title(" FastCDC Dual-Mask Normalization Metrics ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan)),
-        );
-        frame.render_widget(p, chunks[0]);
-
-        // Table of chunks (scrollable window into the full chunk list)
+        app.chunk_visible = visible;
         let rows: Vec<Row> = app
             .fastcdc_chunks
             .iter()
@@ -1043,82 +1065,52 @@ fn render_fastcdc_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
             .skip(start)
             .take(end - start)
             .map(|(i, c)| {
-                let dup_span = if c.is_duplicate {
-                    Span::styled("Duplicate", Style::default().fg(Color::Yellow))
+                let dedup = if c.is_duplicate {
+                    Span::styled("duplicate", fg(pal::WARNING))
                 } else {
-                    Span::styled("Unique", Style::default().fg(Color::Green))
+                    Span::styled("unique", fg(pal::SUCCESS))
                 };
-
-                let row_style = if i == app.chunk_table_index {
+                Row::new(vec![
+                    Span::styled(format!("{:02}", c.index), fg(pal::FAINT)),
+                    Span::styled(format!("{}", c.offset), fg(pal::MUTED)),
+                    Span::styled(format_bytes(c.length as u64), fg(pal::ACCENT)),
+                    Span::styled(&c.gear_fingerprint, fg(pal::VIOLET)),
+                    Span::styled(c.boundary.label(), fg(boundary_color(c.boundary))),
+                    Span::styled(format!("{:.2}", c.entropy), fg(pal::TEXT)),
+                    dedup,
+                ])
+                .style(if i == app.chunk_table_index {
                     selection_style()
                 } else {
                     Style::default()
-                };
-
-                Row::new(vec![
-                    Span::raw(format!("{}", c.index)),
-                    Span::styled(format!("{}", c.offset), Style::default().fg(Color::Gray)),
-                    Span::styled(
-                        format_bytes(c.length as u64),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::styled(&c.gear_fingerprint, Style::default().fg(Color::Magenta)),
-                    Span::styled(
-                        c.boundary.label(),
-                        Style::default().fg(boundary_color(c.boundary)),
-                    ),
-                    Span::styled(
-                        format!("{:.2}", c.entropy),
-                        Style::default().fg(Color::White),
-                    ),
-                    dup_span,
-                    Span::styled("Masked", Style::default().fg(Color::DarkGray)),
-                ])
-                .style(row_style)
+                })
             })
             .collect();
-
         let widths = [
-            Constraint::Length(4),
-            Constraint::Length(10),
-            Constraint::Length(10),
+            Constraint::Length(3),
+            Constraint::Length(9),
+            Constraint::Length(9),
             Constraint::Length(18),
             Constraint::Length(5),
             Constraint::Length(8),
-            Constraint::Length(10),
-            Constraint::Length(8),
+            Constraint::Length(9),
         ];
-
         let table = Table::new(rows, widths)
             .header(
                 Row::new(vec![
                     "#",
-                    "Offset",
-                    "Length",
+                    "OFFSET",
+                    "LENGTH",
                     "Boundary Hash",
                     "Cut",
-                    "Entropy",
-                    "Dedup",
-                    "Content",
+                    "ENTROPY",
+                    "DEDUP",
                 ])
-                .style(
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )
+                .style(table_header_style())
                 .bottom_margin(1),
             )
-            .block(
-                Block::default()
-                    .title(format!(
-                        " Content-Defined Chunk Slices (Gear SplitMix64{}) ",
-                        window_label(start, end, app.fastcdc_chunks.len())
-                    ))
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(Color::Cyan)),
-            );
-        frame.render_widget(table, chunks[1]);
+            .highlight_spacing(HighlightSpacing::Never);
+        frame.render_widget(table, layout[1]);
     } else {
         let hint = app.fastcdc_notice.as_deref().unwrap_or_else(|| {
             if app.inspect_in_flight.is_some() {
@@ -1129,38 +1121,41 @@ fn render_fastcdc_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
                 "Preparing inspection for the selected file…"
             }
         });
-        let p = Paragraph::new(hint).alignment(Alignment::Center).block(
-            Block::default()
-                .title(" FastCDC Inspector ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded),
+        frame.render_widget(
+            Paragraph::new(hint)
+                .style(fg(pal::MUTED))
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            body,
         );
-        frame.render_widget(p, area);
     }
 }
 
 fn render_token_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
-    let main_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(8)])
-        .split(area);
-
     let status = &app.token_status;
-    let (token_title, token_color) = if status.token_attached {
-        (
-            " PIV Hardware Token Attached (slots probed live) ",
-            Color::Green,
-        )
+    let (status_label, status_color) = if status.token_attached {
+        ("PIV attached", pal::SUCCESS)
     } else if status.probing {
-        (" Probing PC/SC bus… ", Color::Yellow)
+        ("Probing PC/SC bus…", pal::WARNING)
     } else if status.last_error.is_some() {
-        (" Token Probe Failed ", Color::Red)
+        ("Token probe failed", pal::DANGER)
     } else {
-        (" No PIV Token Detected ", Color::Yellow)
+        ("No PIV Token", pal::WARNING)
     };
+    let body = section_header(
+        frame,
+        area,
+        "HARDWARE TOKEN",
+        Some(status_label),
+        status_color,
+    );
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(6), Constraint::Min(6)])
+        .split(body);
 
-    let readers_str = if status.readers.is_empty() {
-        "None detected".to_string()
+    let readers = if status.readers.is_empty() {
+        "none detected".to_string()
     } else {
         status
             .readers
@@ -1169,129 +1164,92 @@ fn render_token_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
             .collect::<Vec<_>>()
             .join(", ")
     };
-
-    let hardware_line: String = if status.token_attached {
+    let hardware = if status.token_attached {
         status
             .token_label
             .as_deref()
             .map(sanitize_cell)
             .unwrap_or_else(|| "PIV token attached".into())
     } else if status.probing {
-        "Probing readers for a responsive PIV applet…".into()
+        "probing readers for a responsive PIV applet…".into()
     } else if let Some(error) = status.last_error.as_deref() {
-        format!("Probe error: {}", sanitize_cell(error))
+        format!("probe error: {}", sanitize_cell(error))
     } else if status.readers.is_empty() {
-        "Waiting for hardware insertion".into()
+        "waiting for hardware insertion".into()
     } else {
-        "Readers present; no responsive PIV applet".into()
+        "readers present; no responsive PIV applet".into()
     };
-    let hardware_color = if status.token_attached {
-        Color::Green
-    } else if status.last_error.is_some() {
-        Color::Red
-    } else {
-        Color::Yellow
-    };
-
-    let slot_line = |ready: bool, detail: Option<&str>, purpose: &str| -> (String, Color) {
+    let slot = |ready: bool, detail: Option<&str>, purpose: &str| -> (String, Color) {
         match (ready, detail) {
-            (true, Some(detail)) => (format!("✓ Ready ({})", sanitize_cell(detail)), Color::Green),
-            (true, None) => ("✓ Ready".to_string(), Color::Green),
+            (true, Some(detail)) => (format!("ready ({})", sanitize_cell(detail)), pal::SUCCESS),
+            (true, None) => ("ready".to_string(), pal::SUCCESS),
             (false, Some(detail)) => (
-                format!("✗ Not ready ({})", sanitize_cell(detail)),
-                Color::Yellow,
+                format!("not ready ({})", sanitize_cell(detail)),
+                pal::WARNING,
             ),
-            (false, None) => (format!("· {purpose} (not probed)"), Color::DarkGray),
+            (false, None) => (format!("{purpose} (not probed)"), pal::FAINT),
         }
     };
-    let (slot_9c_text, slot_9c_color) = if status.token_attached || status.slot_9c_detail.is_some()
-    {
-        slot_line(
-            status.slot_9c_ready,
-            status.slot_9c_detail.as_deref(),
-            "Digital Signature",
-        )
-    } else {
-        (
-            "· Digital Signature (no token)".to_string(),
-            Color::DarkGray,
-        )
-    };
-    let (slot_9d_text, slot_9d_color) = if status.token_attached || status.slot_9d_detail.is_some()
-    {
-        slot_line(
-            status.slot_9d_ready,
-            status.slot_9d_detail.as_deref(),
-            "ECDH Key Management",
-        )
-    } else {
-        (
-            "· ECDH Key Management (no token)".to_string(),
-            Color::DarkGray,
-        )
-    };
-
-    let token_text = vec![
+    let (slot_9c, slot_9c_color) = slot(
+        status.slot_9c_ready,
+        status.slot_9c_detail.as_deref(),
+        "Digital Signature",
+    );
+    let (slot_9d, slot_9d_color) = slot(
+        status.slot_9d_ready,
+        status.slot_9d_detail.as_deref(),
+        "ECDH Key Management",
+    );
+    let summary = vec![
         Line::from(vec![
-            Span::styled("PC/SC Readers:    ", Style::default().fg(Color::Gray)),
-            Span::styled(readers_str, Style::default().fg(Color::White)),
+            Span::styled("READERS  ", fg(pal::FAINT)),
+            Span::styled(readers, fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Hardware Status:  ", Style::default().fg(Color::Gray)),
+            Span::styled("STATUS   ", fg(pal::FAINT)),
+            Span::styled(hardware, fg(status_color)),
+        ]),
+        Line::from(vec![
+            Span::styled("SLOT 9C  ", fg(pal::FAINT)),
+            Span::styled(slot_9c, fg(slot_9c_color)),
+            Span::styled("     SLOT 9D  ", fg(pal::FAINT)),
+            Span::styled(slot_9d, fg(slot_9d_color)),
+        ]),
+        Line::from(vec![
+            Span::styled("REFRESH  ", fg(pal::FAINT)),
             Span::styled(
-                hardware_line,
-                Style::default()
-                    .fg(hardware_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Slot 9C (Sign):   ", Style::default().fg(Color::Gray)),
-            Span::styled(slot_9c_text, Style::default().fg(slot_9c_color)),
-        ]),
-        Line::from(vec![
-            Span::styled("Slot 9D (KeyMgmt):", Style::default().fg(Color::Gray)),
-            Span::styled(slot_9d_text, Style::default().fg(slot_9d_color)),
-        ]),
-        Line::from(vec![
-            Span::styled("Refresh:          ", Style::default().fg(Color::Gray)),
-            Span::styled(
-                "probed on this tab + every [r] refresh",
-                Style::default().fg(Color::DarkGray),
+                "probed on this tab and on every [r] refresh",
+                fg(pal::MUTED),
             ),
         ]),
     ];
+    frame.render_widget(Paragraph::new(summary).wrap(Wrap { trim: true }), layout[0]);
 
-    let p = Paragraph::new(token_text).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(token_title)
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(token_color)),
-    );
-    frame.render_widget(p, main_layout[0]);
-
-    // Instructions Box
-    let guide_text = vec![
+    let guide_body = section_header(frame, layout[1], "TOUCH CEREMONY", None, pal::FAINT);
+    let guide = vec![
         Line::from(vec![
-            Span::styled("PIV Touch Ceremony Instructions:", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled("1  ", fg(pal::FAINT)),
+            Span::styled("bind a device identity:  ", fg(pal::MUTED)),
+            Span::styled("ciphervault init --hardware-token", fg(pal::ACCENT)),
         ]),
-        Line::from("1. To bind your device identity to physical hardware, run:"),
-        Line::from(Span::styled("   ciphervault init --hardware-token", Style::default().fg(Color::Yellow))),
-        Line::from("2. To require touch confirmation before replicating a snapshot commit:"),
-        Line::from(Span::styled("   ciphervault push --touch", Style::default().fg(Color::Yellow))),
-        Line::from("3. The token's touch indicator lights up; host execution pauses until the sensor is physically touched."),
-        Line::from("4. Private keys never touch host RAM or swap memory."),
+        Line::from(vec![
+            Span::styled("2  ", fg(pal::FAINT)),
+            Span::styled("require a touch on push:  ", fg(pal::MUTED)),
+            Span::styled("ciphervault push --touch", fg(pal::ACCENT)),
+        ]),
+        Line::from(vec![
+            Span::styled("3  ", fg(pal::FAINT)),
+            Span::styled(
+                "the token's touch indicator lights; execution pauses until the sensor is touched",
+                fg(pal::MUTED),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("4  ", fg(pal::FAINT)),
+            Span::styled("private keys never enter host RAM or swap", fg(pal::MUTED)),
+        ]),
     ];
-
-    let guide = Paragraph::new(guide_text).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Hardware Security Guide ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
-    frame.render_widget(guide, main_layout[1]);
+    frame.render_widget(Paragraph::new(guide).wrap(Wrap { trim: true }), guide_body);
 }
 
 fn render_explorer_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
@@ -1440,16 +1398,16 @@ fn render_explorer_cluster_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
             None => error.clone(),
         });
     let health_color = if total > 0 && reachable == total {
-        Color::Green
+        pal::SUCCESS
     } else if reachable > 0 {
-        Color::Yellow
+        pal::WARNING
     } else {
-        Color::Red
+        pal::DANGER
     };
     let required = ciphervault_storage::pool::DEFAULT_REQUIRED_REPLICAS;
 
     let mut text = vec![Line::from(vec![
-        Span::styled("Operators:     ", Style::default().fg(Color::Gray)),
+        Span::styled("Operators:     ", Style::default().fg(pal::MUTED)),
         Span::styled(
             format!("{reachable}/{total} reachable"),
             Style::default()
@@ -1459,38 +1417,32 @@ fn render_explorer_cluster_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
     ])];
     if let Some(error) = first_error {
         text.push(Line::from(vec![
-            Span::styled("First error:   ", Style::default().fg(Color::Gray)),
-            Span::styled(error, Style::default().fg(Color::Red)),
+            Span::styled("First error:   ", Style::default().fg(pal::MUTED)),
+            Span::styled(error, Style::default().fg(pal::DANGER)),
         ]));
     }
     text.extend([
         Line::from(vec![
-            Span::styled("Observed:      ", Style::default().fg(Color::Gray)),
-            Span::styled(&app.explorer_observed_at, Style::default().fg(Color::White)),
+            Span::styled("Observed:      ", Style::default().fg(pal::MUTED)),
+            Span::styled(&app.explorer_observed_at, Style::default().fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Quorum policy: ", Style::default().fg(Color::Gray)),
+            Span::styled("Quorum policy: ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 format!("{required} replicas"),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(pal::ACCENT)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(Span::styled(
             "Presence-only lookups; bytes never leave operators.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(pal::FAINT),
         )),
     ]);
 
-    let card = Paragraph::new(text).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Cluster Health ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan)),
-    );
-    frame.render_widget(card, area);
+    let body = section_header(frame, area, "Cluster Health", None, pal::ACCENT);
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), body);
 }
 
 fn explorer_tx_snippet(tx_hash_hex: Option<&str>) -> String {
@@ -1503,40 +1455,38 @@ fn explorer_tx_snippet(tx_hash_hex: Option<&str>) -> String {
 
 fn explorer_finality_color(status: &str) -> Color {
     match status {
-        "deeply_confirmed" | "publisher_signed" => Color::Green,
-        "unverified" => Color::Yellow,
-        "reorg_suspected" | "invalid" | "not_submitted" => Color::Red,
-        _ => Color::Gray,
+        "deeply_confirmed" | "publisher_signed" => pal::SUCCESS,
+        "unverified" => pal::WARNING,
+        "reorg_suspected" | "invalid" | "not_submitted" => pal::DANGER,
+        _ => pal::MUTED,
     }
 }
 
 fn render_explorer_feed_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let mut lines = vec![Line::from(vec![
-        Span::styled("Checkpoints: ", Style::default().fg(Color::Gray)),
+        Span::styled("Checkpoints: ", Style::default().fg(pal::MUTED)),
         Span::styled(
             format!("{}", app.explorer_checkpoints.len()),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
         ),
     ])];
 
     if !app.explorer_feed_configured {
         lines.push(Line::from(Span::styled(
             "No signed checkpoint feed configured.",
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(pal::WARNING),
         )));
         lines.push(Line::from(Span::styled(
             "Set CIPHERVAULT_PUBLIC_CHECKPOINT_FEED.",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(pal::FAINT),
         )));
     } else if let Some(head) = app.explorer_checkpoints.first() {
         lines.push(Line::from(vec![
-            Span::styled("Head: ", Style::default().fg(Color::Gray)),
-            Span::styled(head.network.clone(), Style::default().fg(Color::Cyan)),
+            Span::styled("Head: ", Style::default().fg(pal::MUTED)),
+            Span::styled(head.network.clone(), Style::default().fg(pal::ACCENT)),
             Span::styled(
                 format!("  {}", explorer_tx_snippet(head.tx_hash_hex.as_deref())),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(pal::WARNING),
             ),
         ]));
         let confirmations = head
@@ -1544,7 +1494,7 @@ fn render_explorer_feed_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
             .map(|count| format!(" ({count} conf)"))
             .unwrap_or_default();
         lines.push(Line::from(vec![
-            Span::styled("Finality: ", Style::default().fg(Color::Gray)),
+            Span::styled("Finality: ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 format!("{}{}", head.finality_status, confirmations),
                 Style::default()
@@ -1555,66 +1505,59 @@ fn render_explorer_feed_card(frame: &mut Frame, app: &TuiApp, area: Rect) {
     } else {
         lines.push(Line::from(Span::styled(
             "Feed configured; no checkpoints published yet.",
-            Style::default().fg(Color::Gray),
+            Style::default().fg(pal::MUTED),
         )));
     }
 
-    let card = Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-        Block::default()
-            .title(" Anchor Feed Head ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Magenta)),
-    );
-    frame.render_widget(card, area);
+    let body = section_header(frame, area, "Anchor Feed Head", None, pal::VIOLET);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
 }
 
 fn render_explorer_object_panel(frame: &mut Frame, app: &TuiApp, area: Rect) {
-    let block = Block::default()
-        .title(" Object Quorum Lookup  [/] Search  [b] CipherChain  [r] Refresh ")
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Green));
+    let body = section_header(
+        frame,
+        area,
+        "Object Quorum Lookup",
+        Some("[/] Search   ·   [b] CipherChain   ·   [r] Refresh"),
+        pal::SUCCESS,
+    );
 
     let Some(result) = app.explorer_object.as_ref() else {
         let hint = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
                 "Press [/] to look up a 64-hex content ID across every operator.",
-                Style::default().fg(Color::Gray),
+                Style::default().fg(pal::MUTED),
             )),
             Line::from(Span::styled(
                 "Operators prove possession with a PoS challenge; object bytes are never fetched.",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(pal::FAINT),
             )),
         ])
         .alignment(Alignment::Center)
-        .wrap(Wrap { trim: true })
-        .block(block);
-        frame.render_widget(hint, area);
+        .wrap(Wrap { trim: true });
+        frame.render_widget(hint, body);
         return;
     };
 
     let (badge, badge_color) = if result.satisfied {
-        (" SATISFIED ", Color::Green)
+        (" SATISFIED ", pal::SUCCESS)
     } else {
-        (" QUORUM MISSING ", Color::Red)
+        (" QUORUM MISSING ", pal::DANGER)
     };
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("CID: ", Style::default().fg(Color::Gray)),
-            Span::styled(result.cid_hex.clone(), Style::default().fg(Color::White)),
+            Span::styled("CID: ", Style::default().fg(pal::MUTED)),
+            Span::styled(result.cid_hex.clone(), Style::default().fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Quorum: ", Style::default().fg(Color::Gray)),
+            Span::styled("Quorum: ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 format!(
                     "{}/{} present (required {}) ",
                     result.present, result.checked, result.required
                 ),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 badge,
@@ -1628,9 +1571,9 @@ fn render_explorer_object_panel(frame: &mut Frame, app: &TuiApp, area: Rect) {
 
     for replica in result.replicas.iter().take(6) {
         let (marker, marker_color) = match replica.status.as_str() {
-            "present" => ("●", Color::Green),
-            "absent" => ("○", Color::Yellow),
-            _ => ("?", Color::Red),
+            "present" => ("●", pal::SUCCESS),
+            "absent" => ("○", pal::WARNING),
+            _ => ("?", pal::DANGER),
         };
         let detail = match replica.status.as_str() {
             "present" => {
@@ -1653,24 +1596,25 @@ fn render_explorer_object_panel(frame: &mut Frame, app: &TuiApp, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(replica.endpoint.clone(), Style::default().fg(Color::Cyan)),
+            Span::styled(replica.endpoint.clone(), Style::default().fg(pal::ACCENT)),
             Span::styled(
                 format!(" → {} · {}", replica.status, detail),
-                Style::default().fg(Color::Gray),
+                Style::default().fg(pal::MUTED),
             ),
         ]));
     }
     if result.replicas.len() > 6 {
         lines.push(Line::from(Span::styled(
             format!("…and {} more replicas", result.replicas.len() - 6),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(pal::FAINT),
         )));
     }
 
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), body);
 }
 
 fn render_explorer_operators_table(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let body = section_header(frame, area, "Cluster Operators", None, pal::SUCCESS);
     let rows: Vec<Row> = app
         .explorer_operators
         .iter()
@@ -1680,7 +1624,7 @@ fn render_explorer_operators_table(frame: &mut Frame, app: &TuiApp, area: Rect) 
                     Span::styled(
                         "REACHABLE",
                         Style::default()
-                            .fg(Color::Green)
+                            .fg(pal::SUCCESS)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -1688,32 +1632,34 @@ fn render_explorer_operators_table(frame: &mut Frame, app: &TuiApp, area: Rect) 
                             .latency_ms
                             .map(|latency| format!("{latency} ms"))
                             .unwrap_or_else(|| "--".to_string()),
-                        Style::default().fg(Color::White),
+                        Style::default().fg(pal::TEXT),
                     ),
                 )
             } else {
                 (
                     Span::styled(
                         "UNREACHABLE",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(pal::DANGER)
+                            .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("--", Style::default().fg(Color::DarkGray)),
+                    Span::styled("--", Style::default().fg(pal::FAINT)),
                 )
             };
             Row::new(vec![
                 Span::styled(
                     sanitize_cell(&operator.display_name),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(pal::TEXT),
                 ),
                 Span::styled(
                     sanitize_cell(&operator.region),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(pal::MUTED),
                 ),
                 status_span,
                 latency_span,
                 Span::styled(
                     sanitize_cell(&operator.identity),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(pal::ACCENT),
                 ),
             ])
         })
@@ -1730,47 +1676,49 @@ fn render_explorer_operators_table(frame: &mut Frame, app: &TuiApp, area: Rect) 
     let table = Table::new(rows, widths)
         .header(
             Row::new(vec!["Operator", "Region", "Status", "Latency", "Identity"])
-                .style(
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )
+                .style(table_header_style())
                 .bottom_margin(1),
         )
-        .block(
-            Block::default()
-                .title(" Cluster Operators ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Green)),
-        );
-    frame.render_widget(table, area);
+        .highlight_spacing(HighlightSpacing::Never);
+    frame.render_widget(table, body);
 }
 
 fn render_explorer_checkpoints_table(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
+    let visible = area.height.saturating_sub(4) as usize;
+    let (start, end) = window_range(
+        app.explorer_checkpoint_scroll,
+        app.explorer_checkpoints.len(),
+        visible,
+    );
+    let hint = format!(
+        "{} total{}",
+        app.explorer_checkpoints.len(),
+        window_label(start, end, app.explorer_checkpoints.len())
+    );
+    let body = section_header(
+        frame,
+        area,
+        "Published Checkpoints",
+        Some(&hint),
+        pal::VIOLET,
+    );
     if app.explorer_checkpoints.is_empty() {
         let message = if app.explorer_feed_configured {
             "Feed configured; no checkpoints published yet."
         } else {
             "No signed checkpoint feed (CIPHERVAULT_PUBLIC_CHECKPOINT_FEED)."
         };
-        let hint = Paragraph::new(message).alignment(Alignment::Center).block(
-            Block::default()
-                .title(" Published Checkpoints ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded),
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(fg(pal::MUTED))
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            body,
         );
-        frame.render_widget(hint, area);
         return;
     }
 
-    app.explorer_checkpoint_visible = table_page_height(area);
-    let (start, end) = window_range(
-        app.explorer_checkpoint_scroll,
-        app.explorer_checkpoints.len(),
-        app.explorer_checkpoint_visible,
-    );
-
+    app.explorer_checkpoint_visible = visible;
     let rows: Vec<Row> = app
         .explorer_checkpoints
         .iter()
@@ -1793,11 +1741,11 @@ fn render_explorer_checkpoints_table(frame: &mut Frame, app: &mut TuiApp, area: 
             Row::new(vec![
                 Span::styled(
                     explorer_tx_snippet(checkpoint.tx_hash_hex.as_deref()),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(pal::WARNING),
                 ),
                 Span::styled(
                     sanitize_cell(&checkpoint.network),
-                    Style::default().fg(Color::Cyan),
+                    Style::default().fg(pal::ACCENT),
                 ),
                 Span::styled(
                     sanitize_cell(&checkpoint.finality_status),
@@ -1808,9 +1756,9 @@ fn render_explorer_checkpoints_table(frame: &mut Frame, app: &mut TuiApp, area: 
                         .confirmations
                         .map(|count| count.to_string())
                         .unwrap_or_else(|| "--".to_string()),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(pal::TEXT),
                 ),
-                Span::styled(published, Style::default().fg(Color::Gray)),
+                Span::styled(published, Style::default().fg(pal::MUTED)),
             ])
             .style(row_style)
         })
@@ -1827,26 +1775,11 @@ fn render_explorer_checkpoints_table(frame: &mut Frame, app: &mut TuiApp, area: 
     let table = Table::new(rows, widths)
         .header(
             Row::new(vec!["Tx Hash", "Network", "Finality", "Conf", "Published"])
-                .style(
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
-                )
+                .style(table_header_style())
                 .bottom_margin(1),
         )
-        .block(
-            Block::default()
-                .title(format!(
-                    " Published Checkpoints ({} total{}) ",
-                    app.explorer_checkpoints.len(),
-                    window_label(start, end, app.explorer_checkpoints.len())
-                ))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Magenta)),
-        )
-        .highlight_spacing(HighlightSpacing::Always);
-    frame.render_widget(table, area);
+        .highlight_spacing(HighlightSpacing::Never);
+    frame.render_widget(table, body);
 }
 
 fn render_explorer_search_modal(frame: &mut Frame, app: &TuiApp) {
@@ -1870,7 +1803,7 @@ fn render_explorer_search_modal(frame: &mut Frame, app: &TuiApp) {
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(Style::default().fg(Color::Green));
+        .border_style(Style::default().fg(pal::SUCCESS));
 
     let inner = Layout::default()
         .direction(Direction::Vertical)
@@ -1888,25 +1821,23 @@ fn render_explorer_search_modal(frame: &mut Frame, app: &TuiApp) {
     frame.render_widget(label, inner[0]);
 
     let input = Paragraph::new(Line::from(vec![
-        Span::styled("> ", Style::default().fg(Color::Green)),
+        Span::styled("> ", Style::default().fg(pal::SUCCESS)),
         Span::styled(
             sanitize_cell(&app.explorer_search_buffer),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("█", Style::default().fg(Color::Green)),
+        Span::styled("█", Style::default().fg(pal::SUCCESS)),
     ]))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::White)),
+            .border_style(Style::default().fg(pal::TEXT)),
     );
     frame.render_widget(input, inner[1]);
 
     let help = Paragraph::new(help_text)
         .alignment(Alignment::Center)
-        .style(Style::default().fg(Color::Gray));
+        .style(Style::default().fg(pal::MUTED));
     frame.render_widget(help, inner[2]);
 }
 
@@ -1915,9 +1846,9 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
     frame.render_widget(Clear, area);
 
     let (title, border_color) = if app.update_in_progress {
-        (" Installing Update… ", Color::Yellow)
+        (" Installing Update… ", pal::WARNING)
     } else {
-        (" Update Available ", Color::Green)
+        (" Update Available ", pal::SUCCESS)
     };
     let modal_block = Block::default()
         .title(title)
@@ -1943,16 +1874,16 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
             Line::from(Span::styled(
                 "Downloading, verifying, and installing…",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(pal::WARNING)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
                 "Watch the status line for the result. The running TUI",
-                Style::default().fg(Color::Gray),
+                Style::default().fg(pal::MUTED),
             )),
             Line::from(Span::styled(
                 "keeps the old version until you quit and relaunch.",
-                Style::default().fg(Color::Gray),
+                Style::default().fg(pal::MUTED),
             )),
         ]
     } else {
@@ -1961,18 +1892,16 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
                 Span::raw("A new CipherVault release is ready: "),
                 Span::styled(
                     format!("v{} → {latest}", env!("CARGO_PKG_VERSION")),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(Span::styled(
                 "The release archive is checksum-verified before install.",
-                Style::default().fg(Color::Gray),
+                Style::default().fg(pal::MUTED),
             )),
             Line::from(Span::styled(
                 "Updating replaces this binary; relaunch afterwards to use it.",
-                Style::default().fg(Color::Gray),
+                Style::default().fg(pal::MUTED),
             )),
         ]
     };
@@ -1985,55 +1914,47 @@ fn render_update_modal(frame: &mut Frame, app: &TuiApp) {
     };
     let help = Paragraph::new(keys)
         .alignment(Alignment::Center)
-        .style(Style::default().fg(Color::Gray));
+        .style(Style::default().fg(pal::MUTED));
     frame.render_widget(help, inner[1]);
 }
 
 fn render_footer(frame: &mut Frame, app: &TuiApp, area: Rect) {
-    let footer_layout = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
+    render_rule(frame, rows[0], 0, false);
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(rows[1]);
 
     let level_color = if use_color() {
         match app.status_level {
-            StatusLevel::Info => Color::Cyan,
-            StatusLevel::Success => Color::Green,
-            StatusLevel::Warning => Color::Yellow,
-            StatusLevel::Error => Color::Red,
+            StatusLevel::Info => pal::ACCENT,
+            StatusLevel::Success => pal::SUCCESS,
+            StatusLevel::Warning => pal::WARNING,
+            StatusLevel::Error => pal::DANGER,
         }
     } else {
         Color::Reset
     };
-
-    let status_p = Paragraph::new(Line::from(vec![
-        Span::styled(" Status: ", fg(Color::DarkGray)),
+    let status = Paragraph::new(Line::from(vec![
+        Span::styled("● ", fg(level_color).add_modifier(Modifier::BOLD)),
         Span::styled(sanitize_cell(&app.status_message), fg(level_color)),
-    ]))
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
-    frame.render_widget(status_p, footer_layout[0]);
+    ]));
+    frame.render_widget(status, cols[0]);
 
     // Narrow terminals get keys-only hints so Quit and Help stay visible
     // instead of being cut off.
-    let roomy = footer_layout[1].width.saturating_sub(2) as usize >= FOOTER_HINTS_FULL_WIDTH;
-    let hints = Paragraph::new(Line::from(footer_hint_spans(roomy)))
-        .alignment(if roomy {
-            Alignment::Right
-        } else {
-            Alignment::Center
-        })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
-    frame.render_widget(hints, footer_layout[1]);
+    let roomy = cols[1].width as usize >= FOOTER_HINTS_FULL_WIDTH;
+    let hints = Paragraph::new(Line::from(footer_hint_spans(roomy))).alignment(if roomy {
+        Alignment::Right
+    } else {
+        Alignment::Center
+    });
+    frame.render_widget(hints, cols[1]);
 }
 
 /// Minimum-size fallback: names the required and actual geometry plus the
@@ -2043,7 +1964,7 @@ fn render_too_small(frame: &mut Frame, app: &TuiApp, area: Rect) {
         Line::from(Span::styled(
             "Terminal too small",
             Style::default()
-                .fg(Color::Red)
+                .fg(pal::DANGER)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(format!(
@@ -2059,7 +1980,7 @@ fn render_too_small(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 .title(" CipherVault ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Red)),
+                .border_style(Style::default().fg(pal::DANGER)),
         ),
         area,
     );
@@ -2082,7 +2003,7 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                 Line::from("Anchor the active head commitment to CipherChain?"),
                 Line::from(Span::styled(
                     "Zero-gas sovereign ledger; quorum-signed and Merkle-proven.",
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2092,7 +2013,7 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                 Line::from("Download the latest operator snapshot into working files?"),
                 Line::from(Span::styled(
                     "Tracked files are updated to match; local modifications abort the pull (use CLI `pull --force` to override).",
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2102,7 +2023,7 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                 Line::from("Revoke the local account session on this device?"),
                 Line::from(Span::styled(
                     "Vault data stays intact; sign back in with [l].",
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2114,14 +2035,14 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                     Span::styled(
                         sanitize_cell(path),
                         Style::default()
-                            .fg(Color::Yellow)
+                            .fg(pal::WARNING)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(" ?"),
                 ]),
                 Line::from(Span::styled(
                     "Existing snapshots keep their chunks; future snapshots skip it.",
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2133,18 +2054,18 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
                     Span::styled(
                         hex_head(snapshot_id_hex, 12).to_string(),
                         Style::default()
-                            .fg(Color::Yellow)
+                            .fg(pal::WARNING)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(" into the working directory?"),
                 ]),
                 Line::from(Span::styled(
                     "Tracked files that differ will be OVERWRITTEN.",
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(pal::DANGER),
                 )),
                 Line::from(Span::styled(
                     "Push first to keep uncommitted work.",
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(pal::MUTED),
                 )),
             ],
         ),
@@ -2161,14 +2082,14 @@ fn render_confirm_modal(frame: &mut Frame, app: &TuiApp) {
             .title(title)
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(Color::Yellow)),
+            .border_style(Style::default().fg(pal::WARNING)),
         area,
     );
     frame.render_widget(Paragraph::new(detail).wrap(Wrap { trim: true }), inner[0]);
     frame.render_widget(
         Paragraph::new("[y]/[Enter] Confirm    [n]/[Esc] Cancel")
             .alignment(Alignment::Center)
-            .style(Style::default().fg(Color::Gray)),
+            .style(Style::default().fg(pal::MUTED)),
         inner[1],
     );
 }
@@ -2181,7 +2102,7 @@ fn render_track_modal(frame: &mut Frame, app: &TuiApp) {
         .title(" Track New Confidential File ")
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(Style::default().fg(pal::WARNING));
 
     let inner = Layout::default()
         .direction(Direction::Vertical)
@@ -2199,25 +2120,23 @@ fn render_track_modal(frame: &mut Frame, app: &TuiApp) {
     frame.render_widget(label, inner[0]);
 
     let input = Paragraph::new(Line::from(vec![
-        Span::styled("> ", Style::default().fg(Color::Yellow)),
+        Span::styled("> ", Style::default().fg(pal::WARNING)),
         Span::styled(
             sanitize_cell(&app.track_input_buffer),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("█", Style::default().fg(Color::Yellow)),
+        Span::styled("█", Style::default().fg(pal::WARNING)),
     ]))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::White)),
+            .border_style(Style::default().fg(pal::TEXT)),
     );
     frame.render_widget(input, inner[1]);
 
     let help = Paragraph::new("[Enter] Confirm Tracking    [Esc] Cancel")
         .alignment(Alignment::Center)
-        .style(Style::default().fg(Color::Gray));
+        .style(Style::default().fg(pal::MUTED));
     frame.render_widget(help, inner[2]);
 }
 
@@ -2230,102 +2149,102 @@ fn render_help_modal(frame: &mut Frame) {
         Line::from(Span::styled(
             "CipherVault TUI Keyboard Shortcuts",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(pal::ACCENT)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled("1 - 7      ", Style::default().fg(Color::Yellow)),
+            Span::styled("1 - 7      ", Style::default().fg(pal::WARNING)),
             Span::raw("Switch directly to tabs 1 through 7"),
         ]),
         Line::from(vec![
-            Span::styled("Tab        ", Style::default().fg(Color::Yellow)),
+            Span::styled("Tab        ", Style::default().fg(pal::WARNING)),
             Span::raw("Cycle to the next tab"),
         ]),
         Line::from(vec![
-            Span::styled("BackTab    ", Style::default().fg(Color::Yellow)),
+            Span::styled("BackTab    ", Style::default().fg(pal::WARNING)),
             Span::raw("Cycle to the previous tab"),
         ]),
         Line::from(vec![
-            Span::styled("p          ", Style::default().fg(Color::Yellow)),
+            Span::styled("p          ", Style::default().fg(pal::WARNING)),
             Span::raw("Push new encrypted snapshot across storage operators"),
         ]),
         Line::from(vec![
-            Span::styled("d / D      ", Style::default().fg(Color::Yellow)),
+            Span::styled("d / D      ", Style::default().fg(pal::WARNING)),
             Span::raw("Pull dry-run check (safe) / stage real pull ([y] confirms, aborts on dirty files)"),
         ]),
         Line::from(vec![
-            Span::styled("a          ", Style::default().fg(Color::Yellow)),
+            Span::styled("a          ", Style::default().fg(pal::WARNING)),
             Span::raw("Stage CipherChain anchor confirmation (sovereign, zero-gas; [y] confirms)"),
         ]),
         Line::from(vec![
-            Span::styled("y / Enter  ", Style::default().fg(Color::Yellow)),
+            Span::styled("y / Enter  ", Style::default().fg(pal::WARNING)),
             Span::raw("Confirm the staged anchor / untrack / pull / restore / sign-out action"),
         ]),
         Line::from(vec![
-            Span::styled("n          ", Style::default().fg(Color::Yellow)),
+            Span::styled("n          ", Style::default().fg(pal::WARNING)),
             Span::raw("Cancel the staged action (Esc also cancels; never quits)"),
         ]),
         Line::from(vec![
-            Span::styled("t          ", Style::default().fg(Color::Yellow)),
+            Span::styled("t          ", Style::default().fg(pal::WARNING)),
             Span::raw("Open modal to track a new confidential file"),
         ]),
         Line::from(vec![
-            Span::styled("r          ", Style::default().fg(Color::Yellow)),
+            Span::styled("r          ", Style::default().fg(pal::WARNING)),
             Span::raw("Force immediate refresh of local state & operator pings"),
         ]),
         Line::from(vec![
-            Span::styled("/          ", Style::default().fg(Color::Yellow)),
+            Span::styled("/          ", Style::default().fg(pal::WARNING)),
             Span::raw("Open the explorer object lookup (64-hex CID, presence-only)"),
         ]),
         Line::from(vec![
-            Span::styled("u          ", Style::default().fg(Color::Yellow)),
+            Span::styled("u          ", Style::default().fg(pal::WARNING)),
             Span::raw("Check for CipherVault updates (popup when one is ready)"),
         ]),
         Line::from(vec![
-            Span::styled("l          ", Style::default().fg(Color::Yellow)),
+            Span::styled("l          ", Style::default().fg(pal::WARNING)),
             Span::raw("Sign in to the local account with the OS-protected account key"),
         ]),
         Line::from(vec![
-            Span::styled("o          ", Style::default().fg(Color::Yellow)),
+            Span::styled("o          ", Style::default().fg(pal::WARNING)),
             Span::raw("Stage sign-out confirmation (revokes local session; [y] confirms)"),
         ]),
         Line::from(vec![
-            Span::styled("Up / Down  ", Style::default().fg(Color::Yellow)),
+            Span::styled("Up / Down  ", Style::default().fg(pal::WARNING)),
             Span::raw("Select previous / next row in tables (j / k work too)"),
         ]),
         Line::from(vec![
-            Span::styled("PgUp/PgDn  ", Style::default().fg(Color::Yellow)),
+            Span::styled("PgUp/PgDn  ", Style::default().fg(pal::WARNING)),
             Span::raw("Page tables up / down by one screen"),
         ]),
         Line::from(vec![
-            Span::styled("Home/End   ", Style::default().fg(Color::Yellow)),
+            Span::styled("Home/End   ", Style::default().fg(pal::WARNING)),
             Span::raw("Jump to the first / last table row"),
         ]),
         Line::from(vec![
-            Span::styled("Enter      ", Style::default().fg(Color::Yellow)),
+            Span::styled("Enter      ", Style::default().fg(pal::WARNING)),
             Span::raw("Inspect snapshot · Files tab jumps to its chunks"),
         ]),
         Line::from(vec![
-            Span::styled("R / F        ", Style::default().fg(Color::Yellow)),
+            Span::styled("R / F        ", Style::default().fg(pal::WARNING)),
             Span::raw("Restore selected snapshot ([y] confirms; overwrites) / masked diff (vs head; head vs working tree)"),
         ]),
         Line::from(vec![
-            Span::styled("x          ", Style::default().fg(Color::Yellow)),
+            Span::styled("x          ", Style::default().fg(pal::WARNING)),
             Span::raw("Stage untrack confirmation (snapshots keep chunks; [y] confirms)"),
         ]),
         Line::from(vec![
-            Span::styled("?          ", Style::default().fg(Color::Yellow)),
+            Span::styled("?          ", Style::default().fg(pal::WARNING)),
             Span::raw("Toggle this help overlay"),
         ]),
         Line::from(vec![
-            Span::styled("q          ", Style::default().fg(Color::Red)),
+            Span::styled("q          ", Style::default().fg(pal::DANGER)),
             Span::raw("Quit TUI and restore terminal cleanly (guarded while push/pull/restore/track/anchor/update runs; Esc never quits)"),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             "Network, token, and inspection work runs in the background; input never blocks on it.\nHosted authenticator sign-in is available in the web dashboard; it does not unlock vault keys in the TUI.\nTrack, push, pull, restore, and diff run as background tasks; diff values stay masked and their results land on the status line.\nPress [Esc] or [?] to close this help overlay",
-            Style::default().fg(Color::Gray),
+            Style::default().fg(pal::MUTED),
         )),
     ];
 
@@ -2334,7 +2253,7 @@ fn render_help_modal(frame: &mut Frame) {
             .title(" Help & Keyboard Reference ")
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(pal::ACCENT)),
     );
     frame.render_widget(p, area);
 }
@@ -2352,7 +2271,7 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
                 .title(" Snapshot Inspector ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(pal::ACCENT)),
         );
         frame.render_widget(empty, area);
         return;
@@ -2360,44 +2279,44 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
 
     let detail = vec![
         Line::from(vec![
-            Span::styled("Snapshot:  ", Style::default().fg(Color::Gray)),
+            Span::styled("Snapshot:  ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 snapshot.snapshot_id_hex.clone(),
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(pal::ACCENT)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Parent:    ", Style::default().fg(Color::Gray)),
+            Span::styled("Parent:    ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 snapshot.parent_id_hex.clone(),
-                Style::default().fg(Color::White),
+                Style::default().fg(pal::TEXT),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Message:   ", Style::default().fg(Color::Gray)),
-            Span::styled(snapshot.message.clone(), Style::default().fg(Color::White)),
+            Span::styled("Message:   ", Style::default().fg(pal::MUTED)),
+            Span::styled(snapshot.message.clone(), Style::default().fg(pal::TEXT)),
         ]),
         Line::from(vec![
-            Span::styled("Timestamp: ", Style::default().fg(Color::Gray)),
+            Span::styled("Timestamp: ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 snapshot.timestamp_rfc3339.clone(),
-                Style::default().fg(Color::White),
+                Style::default().fg(pal::TEXT),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Files:     ", Style::default().fg(Color::Gray)),
+            Span::styled("Files:     ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 match snapshot.files_count {
                     Some(c) => format!("{c} sealed file{}", if c == 1 { "" } else { "s" }),
                     None => "sealed files (encrypted manifest)".to_string(),
                 },
-                Style::default().fg(Color::White),
+                Style::default().fg(pal::TEXT),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Head:      ", Style::default().fg(Color::Gray)),
+            Span::styled("Head:      ", Style::default().fg(pal::MUTED)),
             Span::styled(
                 if snapshot.is_head {
                     "yes — this commit is the active vault head"
@@ -2405,16 +2324,16 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
                     "no"
                 },
                 Style::default().fg(if snapshot.is_head {
-                    Color::Green
+                    pal::SUCCESS
                 } else {
-                    Color::Gray
+                    pal::MUTED
                 }),
             ),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             "Press [R] restore (confirm) · [F] diff vs head · [Esc]/[Enter] close",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(pal::FAINT),
         )),
     ];
 
@@ -2423,7 +2342,7 @@ fn render_snapshot_modal(frame: &mut Frame, app: &TuiApp) {
             .title(" Snapshot Inspector ")
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(pal::ACCENT)),
     );
     frame.render_widget(modal, area);
 }
@@ -2462,7 +2381,7 @@ fn render_diff_modal(frame: &mut Frame, app: &mut TuiApp) {
             .title_bottom("[↑↓/j/k] Scroll · [PgUp/PgDn] Page · [Home/End] Jump · [Esc] Close")
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(pal::ACCENT)),
     );
     frame.render_widget(modal, area);
 }
@@ -2478,18 +2397,16 @@ fn diff_line_style(level: DiffLineLevel) -> Style {
     }
     match level {
         DiffLineLevel::Header => Style::default()
-            .fg(Color::Cyan)
+            .fg(pal::ACCENT)
             .add_modifier(Modifier::BOLD),
         DiffLineLevel::FileHeader => Style::default()
-            .fg(Color::Magenta)
+            .fg(pal::VIOLET)
             .add_modifier(Modifier::BOLD),
-        DiffLineLevel::Added => Style::default().fg(Color::Green),
-        DiffLineLevel::Removed => Style::default().fg(Color::Red),
-        DiffLineLevel::Modified => Style::default().fg(Color::Yellow),
-        DiffLineLevel::Summary => Style::default()
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-        DiffLineLevel::Note => Style::default().fg(Color::DarkGray),
+        DiffLineLevel::Added => Style::default().fg(pal::SUCCESS),
+        DiffLineLevel::Removed => Style::default().fg(pal::DANGER),
+        DiffLineLevel::Modified => Style::default().fg(pal::WARNING),
+        DiffLineLevel::Summary => Style::default().fg(pal::TEXT).add_modifier(Modifier::BOLD),
+        DiffLineLevel::Note => Style::default().fg(pal::FAINT),
     }
 }
 
@@ -2518,9 +2435,9 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 const FOOTER_HINTS_FULL_WIDTH: usize = 115;
 
 fn footer_hint_spans(roomy: bool) -> Vec<Span<'static>> {
-    let key = fg(Color::Cyan).add_modifier(Modifier::BOLD);
-    let quit = fg(Color::Red).add_modifier(Modifier::BOLD);
-    let label = fg(Color::Gray);
+    let key = fg(pal::ACCENT).add_modifier(Modifier::BOLD);
+    let quit = fg(pal::DANGER).add_modifier(Modifier::BOLD);
+    let label = fg(pal::MUTED);
     let mut spans = Vec::new();
     // Bracketed keys stay readable without separators, so keys-only mode
     // omits them: at 80 columns the footer pane fits all eleven actions.
@@ -2556,11 +2473,16 @@ fn footer_hint_spans(roomy: bool) -> Vec<Span<'static>> {
 }
 
 /// Builds the header tab strip for `inner_width` columns. When every title
-/// fits, all seven render separated by │ exactly like before; on narrow
-/// terminals the strip windows around the selected tab with ◀ ▶ overflow
-/// markers so the active tab is never cut off.
+/// fits, all seven render separated by │; on narrow terminals the strip
+/// windows around the selected tab with ◀ ▶ overflow markers so the active
+/// tab is never cut off. The active label breathes; the geometry does not.
+#[allow(dead_code)]
 fn tab_strip_spans(selected: usize, inner_width: usize) -> Vec<Span<'static>> {
-    const SEP: &str = " │ ";
+    tab_strip_spans_at(selected, inner_width, 0)
+}
+
+fn tab_strip_spans_at(selected: usize, inner_width: usize, tick: u64) -> Vec<Span<'static>> {
+    const SEP: &str = " · ";
     // Display columns, not bytes: │ and ◀ are multibyte but one column each,
     // while every title is ASCII so byte length equals column width.
     const SEP_COLS: usize = 3;
@@ -2620,16 +2542,11 @@ fn tab_strip_spans(selected: usize, inner_width: usize) -> Vec<Span<'static>> {
         }
     }
 
-    let plain = fg(Color::Gray);
-    let active = if use_color() {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-    };
-    let dim = fg(Color::DarkGray);
+    let plain = fg(pal::MUTED);
+    let active = Style::default()
+        .fg(pulse_color(pal::ACCENT, tick))
+        .add_modifier(Modifier::BOLD);
+    let dim = fg(pal::FAINT);
     let mut spans = vec![Span::raw(" ")];
     if start > 0 {
         spans.push(Span::styled("◀ ", dim));
@@ -2696,10 +2613,10 @@ fn boundary_color(boundary: BoundaryKind) -> Color {
         return Color::Reset;
     }
     match boundary {
-        BoundaryKind::MaskS => Color::Cyan,
-        BoundaryKind::MaskL => Color::Blue,
-        BoundaryKind::ForcedMax => Color::Yellow,
-        BoundaryKind::Tail => Color::DarkGray,
+        BoundaryKind::MaskS => pal::ACCENT,
+        BoundaryKind::MaskL => pal::ACCENT_DIM,
+        BoundaryKind::ForcedMax => pal::WARNING,
+        BoundaryKind::Tail => pal::FAINT,
     }
 }
 
@@ -2759,7 +2676,7 @@ fn fg(color: Color) -> Style {
 fn selection_style() -> Style {
     if use_color() {
         Style::default()
-            .bg(Color::Rgb(30, 58, 138))
+            .bg(pal::SURFACE)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -2929,7 +2846,7 @@ mod tests {
         app.file_scroll = 20;
         let text = drawn_text(&mut app, 120, 16);
         assert!(text.contains("tracked-file-25"), "selected row visible");
-        assert!(text.contains("rows 21–26 of 30"), "window label shown");
+        assert!(text.contains("rows 21–27 of 30"), "window label shown");
         assert!(!text.contains("tracked-file-00"), "off-window rows hidden");
         assert!(!text.contains("tracked-file-29"), "trailing rows hidden");
     }
