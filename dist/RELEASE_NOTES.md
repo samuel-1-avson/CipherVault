@@ -1,4 +1,4 @@
-# CipherVault 1.0.41 (in preparation)
+# CipherVault 1.0.41
 
 Terminal-UI posture release. `ciphervault tui` now shows the vault's
 cryptographic suite and each operator's build and receipt suite, and replaces
@@ -22,6 +22,8 @@ Additive UI only: no protocol, format, receipt, operator or CLI JSON change;
 - **Compatibility.** Same wire format and CLI JSON as 1.0.40. A 1.0.40 plugin
   or script keeps working; the new UI only consumes data 1.0.40 already
   exposes.
+- **Hermes plugin.** Plugin 0.8.9 pins 1.0.41, keeps the 0.8.8 pane, and has
+  no tool, hook, permission, or dashboard behavior change.
 - **Verified locally** (hosted CI is billing-locked; every job runs 0 steps,
   so nothing here was validated by CI). Rust workspace on this tree
   (Windows): `cargo fmt --all -- --check` and
@@ -35,7 +37,7 @@ Additive UI only: no protocol, format, receipt, operator or CLI JSON change;
   `connect_authenticates_before_enrollment_and_keeps_bound_browser_handoff`,
   `required_mfa_with_null_stdin_exits_without_prompt_or_enrollment` and
   `cli_exports_pinned_inventory_consumable_after_restart`. The TUI suite adds
-  four tests (64 TUI tests, 333 CLI library tests). Hermes plugin 282 passed
+  four tests (64 TUI tests, 333 CLI library tests). Hermes plugin 0.8.9: 282 passed
   (8 skipped; one is the opt-in live-fleet test), MCP 14 passed, Hermes
   Desktop 12/12, dashboard audit passed, version check in sync. Linux and
   macOS are cross-built and were not run on real hosts. The release assets
