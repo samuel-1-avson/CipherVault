@@ -1,4 +1,5 @@
 use super::app::{BoundaryKind, ConfirmAction, DiffLineLevel, StatusLevel, TuiApp, TuiTab};
+use ciphervault_format::Suite;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -6,6 +7,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, HighlightSpacing, Paragraph, Row, Table, Wrap},
     Frame,
 };
+use std::collections::BTreeMap;
 
 pub fn draw(frame: &mut Frame, app: &mut TuiApp) {
     let size = frame.area();
@@ -216,6 +218,11 @@ fn render_header(frame: &mut Frame, app: &TuiApp, area: Rect) {
 }
 
 fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let (suite_label, suite_detail, suite_color) = match app.vault_suite {
+        Some(Suite::Pq1) => ("CV-PQ-1", "CV-PQ-1 (hybrid)", Color::Green),
+        Some(Suite::Legacy) => ("Legacy", "Legacy (not post-quantum)", Color::Yellow),
+        None => ("Unknown", "Unknown (genesis unavailable)", Color::DarkGray),
+    };
     let main_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(10), Constraint::Min(8)])
@@ -261,6 +268,15 @@ fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         Line::from(vec![
             Span::styled("Store Mode:      ", Style::default().fg(Color::Gray)),
             Span::styled(store_mode_label(), Style::default().fg(Color::LightGreen)),
+        ]),
+        Line::from(vec![
+            Span::styled("Vault Suite:     ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                suite_label,
+                Style::default()
+                    .fg(suite_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]),
     ];
     let (backup_label, drill_label) = app
@@ -384,37 +400,125 @@ fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     );
     frame.render_widget(health_block, top_cards[1]);
 
-    // Bottom Section: Core Security Axioms & Operational Guidelines
-    let axioms = vec![
+    // Bottom Section: live post-quantum posture, not static slogans. This is
+    // where the 1.0.40 suite and operator build metadata become actionable.
+    let online_operators: Vec<&super::app::OperatorHealthItem> =
+        app.operators.iter().filter(|op| op.online).collect();
+    let mut legacy = 0usize;
+    let mut hybrid = 0usize;
+    let mut unknown = 0usize;
+    for op in &online_operators {
+        match op.receipt_suite.as_deref() {
+            Some("legacy") => legacy += 1,
+            Some("hybrid") => hybrid += 1,
+            _ => unknown += 1,
+        }
+    }
+    let mut versions: BTreeMap<String, usize> = BTreeMap::new();
+    for op in &online_operators {
+        if let Some(version) = op.binary_version.as_deref() {
+            *versions.entry(version.to_string()).or_default() += 1;
+        }
+    }
+    let version_text = if versions.is_empty() {
+        "not reported".to_string()
+    } else {
+        versions
+            .iter()
+            .map(|(version, count)| format!("{version} ×{count}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let mut warnings: Vec<String> = Vec::new();
+    if online_operators.is_empty() {
+        warnings.push("No operator has answered yet; suite/build checks are incomplete.".into());
+    }
+    if legacy > 0 && hybrid > 0 {
+        warnings.push(
+            "Mixed receipt suites: legacy and hybrid. A push verifies each replica against its own suite."
+                .into(),
+        );
+    }
+    if unknown > 0 && !online_operators.is_empty() {
+        warnings.push(format!(
+            "{unknown} online operator(s) do not report receipt_suite (pre-1.0.39)."
+        ));
+    }
+    if versions.len() > 1 {
+        warnings.push(format!(
+            "Mixed operator versions: {}.",
+            versions.keys().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let consistent = warnings.is_empty();
+    let suite_counts = if online_operators.is_empty() {
+        "not polled yet".to_string()
+    } else {
+        format!("{legacy} legacy · {hybrid} hybrid · {unknown} unknown")
+    };
+    let mut posture = vec![
         Line::from(vec![
-            Span::styled("• Zero Plaintext At Rest: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw(format!(
-                "Device keys and epoch secrets are locked via {} and never stored unencrypted.",
-                os_keyring_label()
-            )),
+            Span::styled("Vault suite:     ", Style::default().fg(Color::Gray)),
+            Span::styled(suite_detail, fg(suite_color).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
-            Span::styled("• Zero-Disk Recovery Kit: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("Master secret R is wiped from RAM immediately upon vault initialization with zero plain disk footprint."),
+            Span::styled("Operator suites: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                suite_counts,
+                fg(if unknown > 0 || (legacy > 0 && hybrid > 0) {
+                    Color::Yellow
+                } else {
+                    Color::White
+                }),
+            ),
         ]),
         Line::from(vec![
-            Span::styled("• FastCDC Content Deduplication: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("Dual-mask Gear rolling hash slices files; unchanged chunks are skipped using 461-byte PoS challenges."),
-        ]),
-        Line::from(vec![
-            Span::styled("• CipherChain Settlement: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("Head commitments are anchored to the sovereign PoA ledger with quorum signatures and Merkle proofs."),
+            Span::styled("Operator builds: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                version_text,
+                fg(if versions.len() > 1 {
+                    Color::Yellow
+                } else {
+                    Color::White
+                }),
+            ),
         ]),
     ];
-
-    let bottom_block = Paragraph::new(axioms).wrap(Wrap { trim: true }).block(
+    if consistent {
+        posture.push(Line::from(Span::styled(
+            "Fleet posture consistent: one suite and one build across responding operators.",
+            fg(Color::Green),
+        )));
+    } else {
+        for warning in &warnings {
+            posture.push(Line::from(vec![
+                Span::styled("⚠ ", fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(warning.as_str(), fg(Color::Yellow)),
+            ]));
+        }
+    }
+    posture.push(Line::from(Span::styled(
+        if app.vault_suite == Some(Suite::Legacy) {
+            "PQ path: upgrade every operator to 1.0.39+, run ciphervault_pq_preflight, then migrate pq with the offline kit."
+        } else if app.vault_suite == Some(Suite::Pq1) {
+            "PQ path: CV-PQ-1 is active; keep the v2 recovery kit offline and re-drill after operator changes."
+        } else {
+            "PQ path: suite unavailable; verify the vault genesis before planning a migration."
+        },
+        fg(Color::DarkGray),
+    )));
+    let posture_block = Paragraph::new(posture).wrap(Wrap { trim: true }).block(
         Block::default()
-            .title(" Zero-Knowledge System Invariants ")
+            .title(" Post-Quantum Posture ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
+            .border_style(fg(if app.vault_suite == Some(Suite::Pq1) && consistent {
+                Color::Green
+            } else {
+                Color::Cyan
+            })),
     );
-    frame.render_widget(bottom_block, main_layout[1]);
+    frame.render_widget(posture_block, main_layout[1]);
 }
 
 fn render_files_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
@@ -616,10 +720,20 @@ fn render_snapshots_tab(frame: &mut Frame, app: &mut TuiApp, area: Rect) {
     frame.render_widget(table, area);
 }
 
+fn operator_suite_label(suite: Option<&str>) -> (&'static str, Color) {
+    match suite {
+        Some("legacy") => ("legacy", Color::Yellow),
+        Some("hybrid") => ("hybrid", Color::Green),
+        Some("pq") => ("pq", Color::Green),
+        Some(_) => ("other", Color::Gray),
+        None => ("unknown", Color::DarkGray),
+    }
+}
+
 fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let panes = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(8), Constraint::Length(7)])
+        .constraints([Constraint::Min(8), Constraint::Length(9)])
         .split(area);
 
     let rows: Vec<Row> = app
@@ -627,6 +741,18 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, op)| {
+            let (suite_label, suite_color) = operator_suite_label(op.receipt_suite.as_deref());
+            let version = op
+                .binary_version
+                .as_deref()
+                .map(|value| {
+                    if value.starts_with('v') {
+                        value.to_string()
+                    } else {
+                        format!("v{value}")
+                    }
+                })
+                .unwrap_or_else(|| "--".to_string());
             let (status_span, latency_span) = if op.online {
                 // Latency tiers keep their millisecond text without color;
                 // the number itself is the signal, color is decoration.
@@ -684,6 +810,8 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 ),
                 status_span,
                 latency_span,
+                Span::styled(version, Style::default().fg(Color::Gray)),
+                Span::styled(suite_label, fg(suite_color)),
                 Span::styled(
                     sanitize_cell(op.retention_policy.as_deref().unwrap_or("Not observed")),
                     Style::default().fg(Color::Gray),
@@ -695,11 +823,13 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
 
     let widths = [
         Constraint::Length(4),
-        Constraint::Length(14),
-        Constraint::Length(30),
         Constraint::Length(12),
-        Constraint::Length(12),
-        Constraint::Min(20),
+        Constraint::Length(24),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(10),
+        Constraint::Length(8),
+        Constraint::Min(14),
     ];
 
     let table = Table::new(rows, widths)
@@ -710,6 +840,8 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 "Endpoint URI",
                 "Status",
                 "Latency",
+                "Version",
+                "Suite",
                 "Retention Policy",
             ])
             .style(
@@ -740,6 +872,18 @@ fn render_operator_detail(frame: &mut Frame, app: &TuiApp, area: Rect) {
             Style::default().fg(Color::DarkGray),
         ))],
         Some(op) => {
+            let (suite_label, suite_color) = operator_suite_label(op.receipt_suite.as_deref());
+            let build = match (op.binary_version.as_deref(), op.build_sha.as_deref()) {
+                (Some(version), Some(sha)) => format!(
+                    "v{} · {}",
+                    version.trim_start_matches('v'),
+                    sha.chars().take(12).collect::<String>()
+                ),
+                (Some(version), None) => {
+                    format!("v{} · build not reported", version.trim_start_matches('v'))
+                }
+                (None, _) => "not reported".to_string(),
+            };
             let samples = if op.latency_window.is_empty() {
                 "no samples yet".to_string()
             } else {
@@ -773,6 +917,14 @@ fn render_operator_detail(frame: &mut Frame, app: &TuiApp, area: Rect) {
                         ),
                         Style::default().fg(Color::White),
                     ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Build:     ", Style::default().fg(Color::Gray)),
+                    Span::styled(build, Style::default().fg(Color::White)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Receipts:  ", Style::default().fg(Color::Gray)),
+                    Span::styled(suite_label, fg(suite_color)),
                 ]),
                 Line::from(vec![
                     Span::styled("Samples:   ", Style::default().fg(Color::Gray)),
@@ -2570,21 +2722,6 @@ fn store_mode_label() -> &'static str {
     }
 }
 
-fn os_keyring_label() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "Windows DPAPI"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "macOS Keychain"
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        "the OS keyring"
-    }
-}
-
 /// Minimum terminal size: 3 header + 10 content + 3 footer rows, and enough
 /// columns for the tab strip plus the durability badge.
 const MIN_TERM_HEIGHT: u16 = 16;
@@ -2986,6 +3123,9 @@ mod tests {
             latency_window: VecDeque::new(),
             last_error: None,
             retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
         }];
         assert_eq!(app.polls_completed, 0);
         let text = drawn_text(&mut app, 140, 44);
@@ -3010,6 +3150,9 @@ mod tests {
             latency_window: VecDeque::from([41, 43, 1200]),
             last_error: Some("connection refused".into()),
             retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
         }];
         let text = drawn_text(&mut app, 140, 44);
         assert!(text.contains("OFFLINE"));
@@ -3053,6 +3196,86 @@ mod tests {
     }
 
     #[test]
+    fn overview_shows_vault_suite_and_fleet_posture() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.is_initialized = true;
+        app.vault_suite = Some(Suite::Legacy);
+        app.polls_completed = 1;
+        app.operators = ["op1", "op2"]
+            .iter()
+            .map(|id| OperatorHealthItem {
+                endpoint: format!("https://{id}.example"),
+                operator_id: id.to_string(),
+                online: true,
+                latency_ms: 12,
+                latency_window: VecDeque::from([12]),
+                last_error: None,
+                retention_policy: None,
+                binary_version: Some("1.0.38".into()),
+                build_sha: Some("fa94580".into()),
+                receipt_suite: None,
+            })
+            .collect();
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(text.contains("Legacy (not post-quantum)"), "{text}");
+        assert!(text.contains("Post-Quantum Posture"), "{text}");
+        assert!(text.contains("0 legacy · 0 hybrid · 2 unknown"), "{text}");
+        assert!(text.contains("1.0.38 ×2"), "{text}");
+        assert!(text.contains("do not report receipt_suite"), "{text}");
+    }
+
+    #[test]
+    fn overview_warns_on_mixed_receipt_suites() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.is_initialized = true;
+        app.vault_suite = Some(Suite::Legacy);
+        app.polls_completed = 1;
+        app.operators = ["legacy", "hybrid"]
+            .iter()
+            .map(|suite| OperatorHealthItem {
+                endpoint: format!("https://{suite}.example"),
+                operator_id: suite.to_string(),
+                online: true,
+                latency_ms: 12,
+                latency_window: VecDeque::from([12]),
+                last_error: None,
+                retention_policy: None,
+                binary_version: Some("1.0.40".into()),
+                build_sha: Some("aa1dc3bff0e1".into()),
+                receipt_suite: Some((*suite).into()),
+            })
+            .collect();
+        let text = drawn_text(&mut app, 120, 32);
+        assert!(text.contains("Mixed receipt suites"), "{text}");
+        assert!(text.contains("1 legacy · 1 hybrid"), "{text}");
+    }
+
+    #[test]
+    fn operator_table_reports_build_and_receipt_suite() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.switch_tab(TuiTab::Operators);
+        app.polls_completed = 1;
+        app.operators = vec![OperatorHealthItem {
+            endpoint: "https://op1.example".into(),
+            operator_id: "op1".into(),
+            online: true,
+            latency_ms: 12,
+            latency_window: VecDeque::from([12]),
+            last_error: None,
+            retention_policy: None,
+            binary_version: Some("1.0.40".into()),
+            build_sha: Some("aa1dc3bff0e1".into()),
+            receipt_suite: Some("hybrid".into()),
+        }];
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(text.contains("v1.0.40"), "{text}");
+        assert!(text.contains("hybrid"), "{text}");
+        assert!(text.contains("Build:"), "{text}");
+        assert!(text.contains("Receipts:"), "{text}");
+        assert!(text.contains("aa1dc3bff0e1"), "{text}");
+    }
+
+    #[test]
     fn overview_reports_unpolled_operators_as_polling() {
         let mut app = TuiApp::new(std::time::Duration::from_secs(30));
         app.is_initialized = true; // simulate a loaded vault (else onboarding shows)
@@ -3065,6 +3288,9 @@ mod tests {
             latency_window: VecDeque::new(),
             last_error: None,
             retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
         }];
         let text = drawn_text(&mut app, 140, 44);
         assert!(text.contains("Polling 1 operators"));
