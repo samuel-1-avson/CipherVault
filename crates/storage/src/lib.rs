@@ -8,6 +8,7 @@ pub mod client;
 pub mod error;
 pub mod invites;
 pub mod pool;
+pub mod topology;
 pub mod transport;
 pub mod types;
 pub mod vouchers;
@@ -20,6 +21,7 @@ pub use chain::{SovereignAnchorClient, SovereignAnchorReport};
 pub use client::OperatorClient;
 pub use error::StorageError;
 pub use pool::MultiOperatorPool;
+pub use topology::{OperatorTier, OperatorTopology};
 pub use transport::{HttpTransport, MemoryTransport, OperatorTransport};
 pub use types::{
     ApiErrorBody, LeaseReceipt, OperatorInfo, PeerDescriptor, PosChallengeRequest,

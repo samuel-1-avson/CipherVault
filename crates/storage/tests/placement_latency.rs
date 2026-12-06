@@ -1,0 +1,434 @@
+// Copyright (c) 2026 CipherVault
+// SPDX-License-Identifier: Apache-2.0
+
+//! # Placement and latency model (no sockets)
+//!
+//! Pins the two rules `docs/LOW_LATENCY_DECISION.md` builds on:
+//!
+//! 1. **Placement.** Under a declared topology a same-host operator is never
+//!    an independent replica, and one failure domain counts once. Without a
+//!    declared topology the historical count is unchanged.
+//! 2. **Round trips.** Every wire call in a push is a sequential network
+//!    round trip per operator, and today's push waits for the slowest
+//!    operator. A [`DelayTransport`] charges a fixed one-way-trip cost per
+//!    call on tokio's paused clock, so elapsed virtual time divided by the
+//!    per-call cost is the critical-path round-trip count. These are model
+//!    numbers, not network measurements: the measured RTTs live in the
+//!    decision document.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ciphervault_crypto::generate_signing_key;
+use ciphervault_format::{compute_digest, to_canonical_cbor, GenesisRecord, PROTOCOL_VERSION};
+use ciphervault_storage::invites::{JoinInvite, JoinRefreshResponse, JoinResponse};
+use ciphervault_storage::transport::BoxFuture;
+use ciphervault_storage::types::{
+    ChallengeRequest, ChallengeResponse, LeaseListResponse, PendingApprovalChallenge,
+    SessionRequest, SessionResponse,
+};
+use ciphervault_storage::vouchers::WriteVoucher;
+use ciphervault_storage::{
+    LeaseReceipt, MemoryTransport, MultiOperatorPool, OperatorClient, OperatorInfo,
+    OperatorTopology, OperatorTransport, PeerDescriptor, ProofOfStorageReceipt, StorageError,
+};
+use ed25519_dalek::SigningKey;
+
+/// Wraps a [`MemoryTransport`] and charges `rtt` of virtual time before
+/// every pipeline call, like a network round trip to that operator.
+#[derive(Clone)]
+struct DelayTransport {
+    inner: MemoryTransport,
+    rtt: Duration,
+}
+
+impl DelayTransport {
+    async fn trip(&self) {
+        tokio::time::sleep(self.rtt).await;
+    }
+}
+
+impl OperatorTransport for DelayTransport {
+    fn request_challenge<'a>(
+        &'a self,
+        req: ChallengeRequest,
+    ) -> BoxFuture<'a, Result<ChallengeResponse, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.request_challenge(req).await
+        })
+    }
+    fn redeem_session<'a>(
+        &'a self,
+        req: SessionRequest,
+    ) -> BoxFuture<'a, Result<SessionResponse, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.redeem_session(req).await
+        })
+    }
+    fn revoke_session<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.revoke_session(token).await
+        })
+    }
+    fn fetch_info<'a>(&'a self) -> BoxFuture<'a, Result<OperatorInfo, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.fetch_info().await
+        })
+    }
+    fn put_object<'a>(
+        &'a self,
+        token: &'a str,
+        cid: &'a [u8; 32],
+        data: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.put_object(token, cid, data).await
+        })
+    }
+    fn fetch_object_bytes<'a>(
+        &'a self,
+        token: &'a str,
+        cid: &'a [u8; 32],
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.fetch_object_bytes(token, cid).await
+        })
+    }
+    fn challenge_object_pos<'a>(
+        &'a self,
+        token: &'a str,
+        cid: &'a [u8; 32],
+        nonce: &'a [u8; 32],
+    ) -> BoxFuture<'a, Result<ProofOfStorageReceipt, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.challenge_object_pos(token, cid, nonce).await
+        })
+    }
+    fn commit_lease<'a>(
+        &'a self,
+        token: &'a str,
+        closure_digest: &'a [u8; 32],
+        byte_count: u64,
+        term_days: u32,
+    ) -> BoxFuture<'a, Result<LeaseReceipt, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner
+                .commit_lease(token, closure_digest, byte_count, term_days)
+                .await
+        })
+    }
+    fn renew_lease<'a>(
+        &'a self,
+        token: &'a str,
+        lease_id: &'a str,
+        additional_days: u32,
+        byte_count: u64,
+    ) -> BoxFuture<'a, Result<LeaseReceipt, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner
+                .renew_lease(token, lease_id, additional_days, byte_count)
+                .await
+        })
+    }
+    fn list_leases<'a>(
+        &'a self,
+        token: &'a str,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<LeaseListResponse, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.list_leases(token, limit).await
+        })
+    }
+    fn append_recovery_record<'a>(
+        &'a self,
+        token: &'a str,
+        locator: &'a [u8; 32],
+        record_bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<u64, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner
+                .append_recovery_record(token, locator, record_bytes)
+                .await
+        })
+    }
+    fn get_recovery_records<'a>(
+        &'a self,
+        locator: &'a [u8; 32],
+    ) -> BoxFuture<'a, Result<Vec<Vec<u8>>, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.get_recovery_records(locator).await
+        })
+    }
+    fn expire_recovery<'a>(
+        &'a self,
+        locator: &'a [u8; 32],
+        commitment_bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Vec<u8>, StorageError>> {
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.expire_recovery(locator, commitment_bytes).await
+        })
+    }
+    fn announce_peer<'a>(
+        &'a self,
+        descriptor: &'a PeerDescriptor,
+    ) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.inner.announce_peer(descriptor)
+    }
+    fn get_peers<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PeerDescriptor>, StorageError>> {
+        self.inner.get_peers()
+    }
+    fn join_with_invite<'a>(
+        &'a self,
+        descriptor: &'a PeerDescriptor,
+        invite: &'a JoinInvite,
+    ) -> BoxFuture<'a, Result<JoinResponse, StorageError>> {
+        self.inner.join_with_invite(descriptor, invite)
+    }
+    fn refresh_join<'a>(
+        &'a self,
+        descriptor: &'a PeerDescriptor,
+    ) -> BoxFuture<'a, Result<JoinRefreshResponse, StorageError>> {
+        self.inner.refresh_join(descriptor)
+    }
+    fn get_pending_approvals<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<Vec<PendingApprovalChallenge>, StorageError>> {
+        self.inner.get_pending_approvals()
+    }
+    fn issue_voucher<'a>(
+        &'a self,
+        holder_pk_hex: &'a str,
+        quota_bytes: u64,
+        ttl_secs: u64,
+    ) -> BoxFuture<'a, Result<WriteVoucher, StorageError>> {
+        OperatorTransport::issue_voucher(&self.inner, holder_pk_hex, quota_bytes, ttl_secs)
+    }
+    fn set_write_voucher(&self, voucher: Option<WriteVoucher>) {
+        OperatorTransport::set_write_voucher(&self.inner, voucher);
+    }
+}
+
+fn delayed_client(endpoint: &str, rtt_ms: u64) -> (OperatorClient, MemoryTransport) {
+    let inner = MemoryTransport::new(endpoint.rsplit('/').next().unwrap_or(endpoint));
+    let transport = DelayTransport {
+        inner: inner.clone(),
+        rtt: Duration::from_millis(rtt_ms),
+    };
+    let client = OperatorClient::with_transport(
+        endpoint.to_string(),
+        Arc::new(transport) as Arc<dyn OperatorTransport>,
+    );
+    (client, inner)
+}
+
+fn genesis_bytes(vault_id: &[u8; 32], recovery_key: &SigningKey) -> Vec<u8> {
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.to_vec(),
+        recovery_signing_pk: recovery_key.verifying_key().as_bytes().to_vec(),
+        recovery_encryption_pk: vec![7u8; 32],
+        policy_digest: vec![0u8; 32],
+        created_at_utc: chrono::Utc::now().timestamp().max(0) as u64,
+        creation_nonce: vec![9u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign(recovery_key).expect("genesis signs");
+    to_canonical_cbor(&genesis).expect("genesis encodes")
+}
+
+/// One push of a single new object plus the genesis bootstrap record.
+async fn push_one_object(
+    pool: &MultiOperatorPool,
+    required: usize,
+) -> Result<Vec<(String, LeaseReceipt)>, StorageError> {
+    let vault_id: [u8; 32] = rand::random();
+    let recovery_key = generate_signing_key();
+    let bytes = format!("placement fixture {}", hex::encode(vault_id)).into_bytes();
+    let cid = compute_digest(&bytes);
+    let closure_digest: [u8; 32] = rand::random();
+    let locator: [u8; 32] = rand::random();
+    let genesis = genesis_bytes(&vault_id, &recovery_key);
+    pool.replicate_and_verify_with_endpoints(
+        &vault_id,
+        &recovery_key,
+        &[(cid, bytes.clone())],
+        &closure_digest,
+        bytes.len() as u64,
+        30,
+        &locator,
+        &genesis,
+        std::slice::from_ref(&genesis),
+        required,
+    )
+    .await
+}
+
+const TOPOLOGY: &str = "local=memory://op-local;regional@metro-a=memory://op-near-a;regional@metro-b=memory://op-near-b;us-central1=memory://op1,memory://op2;us-east1=memory://op3";
+
+fn topology_pool(endpoints: &[(&str, u64)]) -> (MultiOperatorPool, Vec<MemoryTransport>) {
+    let mut clients = Vec::new();
+    let mut inners = Vec::new();
+    for (endpoint, rtt) in endpoints {
+        let (client, inner) = delayed_client(endpoint, *rtt);
+        clients.push(client);
+        inners.push(inner);
+    }
+    let pool =
+        MultiOperatorPool::from_clients(clients).with_topology(OperatorTopology::parse(TOPOLOGY));
+    (pool, inners)
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_object_push_costs_ten_sequential_round_trips_per_operator() {
+    // auth challenge + session, info, dedup challenge, put, lease, readback
+    // challenge, genesis append, head append, discovery readback.
+    let (client, _) = delayed_client("memory://op1", 100);
+    let pool = MultiOperatorPool::from_clients(vec![client]);
+    let started = tokio::time::Instant::now();
+    push_one_object(&pool, 1).await.expect("single replica");
+    assert_eq!(started.elapsed(), Duration::from_millis(10 * 100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn todays_push_waits_for_the_slowest_operator_even_with_near_replicas() {
+    // Near replicas alone would satisfy a quorum of two, but the pool waits
+    // for every authenticated operator, so the far one sets the latency.
+    let (pool, _) = topology_pool(&[
+        ("memory://op-near-a", 5),
+        ("memory://op-near-b", 8),
+        ("memory://op3", 240),
+    ]);
+    let started = tokio::time::Instant::now();
+    let issued = push_one_object(&pool, 2).await.expect("quorum");
+    assert_eq!(issued.len(), 3);
+    assert_eq!(started.elapsed(), Duration::from_millis(10 * 240));
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_host_operator_is_not_an_independent_replica() {
+    let (pool, _) = topology_pool(&[("memory://op-local", 1), ("memory://op3", 240)]);
+    match push_one_object(&pool, 2).await {
+        Err(StorageError::PlacementDeficit {
+            required,
+            verified,
+            independent,
+        }) => {
+            assert_eq!((required, verified, independent), (2, 2, 1));
+        }
+        other => panic!("expected a placement deficit, got {other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_failure_domain_counts_once() {
+    let (pool, _) = topology_pool(&[("memory://op1", 230), ("memory://op2", 230)]);
+    assert!(matches!(
+        push_one_object(&pool, 2).await,
+        Err(StorageError::PlacementDeficit { independent: 1, .. })
+    ));
+
+    let (pool, _) = topology_pool(&[
+        ("memory://op1", 230),
+        ("memory://op2", 230),
+        ("memory://op3", 240),
+    ]);
+    let issued = push_one_object(&pool, 2).await.expect("two regions");
+    assert_eq!(issued.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn regional_pair_in_distinct_domains_meets_a_quorum_of_two() {
+    let (pool, _) = topology_pool(&[
+        ("memory://op-local", 1),
+        ("memory://op-near-a", 5),
+        ("memory://op-near-b", 8),
+    ]);
+    let issued = push_one_object(&pool, 2).await.expect("two metro domains");
+    assert_eq!(issued.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn undeclared_topology_keeps_the_historical_count() {
+    // Loopback-style endpoints with no declared topology: every verified
+    // operator still counts, so local drills and docker-compose fleets work.
+    let mut clients = Vec::new();
+    for port in [8201, 8202] {
+        let (client, _) = delayed_client(&format!("http://127.0.0.1:{port}"), 1);
+        clients.push(client);
+    }
+    let pool = MultiOperatorPool::from_clients(clients);
+    assert!(!pool.topology().is_explicit());
+    let issued = push_one_object(&pool, 2).await.expect("historical rule");
+    assert_eq!(issued.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reads_are_served_by_the_nearest_tier_holding_the_object() {
+    let (pool, inners) = topology_pool(&[
+        ("memory://op-local", 1),
+        ("memory://op-near-a", 5),
+        ("memory://op3", 240),
+    ]);
+    let bytes = b"near read fixture".to_vec();
+    let cid = compute_digest(&bytes);
+    // Seed every replica directly, without charging delay: the memory
+    // backend needs a session for writes.
+    for inner in &inners {
+        let key = generate_signing_key();
+        let public_key_hex = hex::encode(key.verifying_key().as_bytes());
+        let challenge = inner
+            .request_challenge(ChallengeRequest {
+                vault_id_hex: hex::encode([1u8; 32]),
+                public_key_hex: public_key_hex.clone(),
+                account_id: None,
+                device_id_hex: None,
+            })
+            .await
+            .unwrap();
+        let nonce = hex::decode(&challenge.nonce_hex).unwrap();
+        let signature =
+            ciphervault_crypto::signatures::sign_with_domain(&key, b"operator_challenge", &nonce);
+        let session = inner
+            .redeem_session(SessionRequest {
+                challenge_id: challenge.challenge_id,
+                public_key_hex,
+                signature_hex: hex::encode(signature),
+            })
+            .await
+            .unwrap();
+        inner
+            .put_object(&session.token, &cid, bytes.clone())
+            .await
+            .unwrap();
+    }
+
+    let started = tokio::time::Instant::now();
+    assert_eq!(pool.fetch_object_from_any(&cid).await.unwrap(), bytes);
+    // The local tier answers in one local round trip.
+    assert_eq!(started.elapsed(), Duration::from_millis(1));
+
+    // Without the local copy the regional tier answers next.
+    inners[0].set_offline(true);
+    let started = tokio::time::Instant::now();
+    assert_eq!(pool.fetch_object_from_any(&cid).await.unwrap(), bytes);
+    assert_eq!(started.elapsed(), Duration::from_millis(5));
+
+    // With no nearby copy the read falls back to the far fleet.
+    inners[1].set_offline(true);
+    let started = tokio::time::Instant::now();
+    assert_eq!(pool.fetch_object_from_any(&cid).await.unwrap(), bytes);
+    assert_eq!(started.elapsed(), Duration::from_millis(5 + 240));
+}

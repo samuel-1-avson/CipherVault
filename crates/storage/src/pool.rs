@@ -2,6 +2,7 @@ use ed25519_dalek::SigningKey;
 
 use crate::client::OperatorClient;
 use crate::error::StorageError;
+use crate::topology::OperatorTopology;
 use crate::types::LeaseReceipt;
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -59,64 +60,6 @@ fn verify_lease_receipt(receipt: &LeaseReceipt, info: &crate::types::OperatorInf
     }
 }
 
-fn is_local_operator_endpoint(endpoint: &str) -> bool {
-    let authority = endpoint
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(endpoint)
-        .split('/')
-        .next()
-        .unwrap_or_default();
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .map(|ip| match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-            std::net::IpAddr::V6(v6) => v6.is_loopback(),
-        })
-        .unwrap_or(false)
-}
-
-/// Endpoints explicitly labelled `local`/`regional`/`nearby` in
-/// `CIPHERVAULT_OPERATOR_REGIONS` are read-preferred alongside loopback and
-/// private addresses. Writes still replicate across every configured
-/// operator, so this cannot weaken quorum durability.
-fn configured_read_preferred_endpoints() -> std::collections::HashSet<String> {
-    std::env::var("CIPHERVAULT_OPERATOR_REGIONS")
-        .map(|raw| read_preferred_endpoints_from(&raw))
-        .unwrap_or_default()
-}
-
-fn read_preferred_endpoints_from(raw: &str) -> std::collections::HashSet<String> {
-    let mut preferred = std::collections::HashSet::new();
-    for entry in raw.split(';') {
-        let Some((region, endpoints)) = entry.split_once('=') else {
-            continue;
-        };
-        let region = region.trim().to_ascii_lowercase();
-        if !matches!(
-            region.as_str(),
-            "local" | "lan" | "regional" | "region" | "nearby"
-        ) {
-            continue;
-        }
-        for endpoint in endpoints
-            .split([',', ' '])
-            .map(str::trim)
-            .filter(|endpoint| !endpoint.is_empty())
-        {
-            preferred.insert(endpoint.trim_end_matches('/').to_string());
-        }
-    }
-    preferred
-}
-
 fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
     if sequence < RECOVERY_LOG_WARN_AT || RECOVERY_LOG_CAPACITY_WARNED.swap(true, Ordering::Relaxed)
     {
@@ -132,6 +75,9 @@ fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
 pub struct MultiOperatorPool {
     clients: Vec<OperatorClient>,
     object_concurrency: AtomicUsize,
+    /// Read preference and independent-replica accounting. See
+    /// [`OperatorTopology`] and `docs/LOW_LATENCY_DECISION.md`.
+    topology: OperatorTopology,
 }
 
 impl MultiOperatorPool {
@@ -173,18 +119,32 @@ impl MultiOperatorPool {
         Self {
             clients,
             object_concurrency: AtomicUsize::new(DEFAULT_OBJECT_CONCURRENCY),
+            topology: OperatorTopology::from_env(),
         }
     }
 
     /// Builds a pool from pre-constructed clients (loopback memory, future
     /// P2P transports). Endpoints are sorted and deduplicated like [`Self::new`].
+    /// The topology starts implicit; see [`Self::with_topology`].
     pub fn from_clients(mut clients: Vec<OperatorClient>) -> Self {
         clients.sort_by(|a, b| a.endpoint().cmp(b.endpoint()));
         clients.dedup_by(|a, b| a.endpoint() == b.endpoint());
         Self {
             clients,
             object_concurrency: AtomicUsize::new(DEFAULT_OBJECT_CONCURRENCY),
+            topology: OperatorTopology::default(),
         }
+    }
+
+    /// Replaces the placement used for read preference and quorum
+    /// accounting ([`Self::new`] reads `CIPHERVAULT_OPERATOR_REGIONS`).
+    pub fn with_topology(mut self, topology: OperatorTopology) -> Self {
+        self.topology = topology;
+        self
+    }
+
+    pub fn topology(&self) -> &OperatorTopology {
+        &self.topology
     }
 
     pub fn clients(&self) -> &[OperatorClient] {
@@ -664,6 +624,24 @@ impl MultiOperatorPool {
             });
         }
 
+        // A declared topology also demands placement: replicas on the
+        // client's own host never count, and one failure domain counts once.
+        // Undeclared topologies keep the historical count above unchanged.
+        if self.topology.is_explicit() {
+            let independent = self.topology.independent_replicas(
+                verified_receipts
+                    .iter()
+                    .map(|(endpoint, _)| endpoint.as_str()),
+            );
+            if independent < required_replicas {
+                return Err(StorageError::PlacementDeficit {
+                    required: required_replicas,
+                    verified: verified_receipts.len(),
+                    independent,
+                });
+            }
+        }
+
         Ok(verified_receipts)
     }
 
@@ -687,18 +665,15 @@ impl MultiOperatorPool {
 
     /// Fetches an object by CID from any available operator in the pool.
     ///
-    /// Local/private endpoints are tried first (the local-operator path),
-    /// then the full fleet. Writes still replicate across every configured
-    /// operator; this preference only changes which copy satisfies a read.
+    /// Nearby tiers (local, LAN, regional; see [`OperatorTopology`]) are
+    /// tried first, then the full fleet. Writes still replicate across every
+    /// configured operator; this preference only changes which copy
+    /// satisfies a read, and every copy is digest-checked against its CID.
     pub async fn fetch_object_from_any(&self, cid: &[u8; 32]) -> Result<Vec<u8>, StorageError> {
-        let preferred_endpoints = configured_read_preferred_endpoints();
         let local_clients: Vec<OperatorClient> = self
             .clients
             .iter()
-            .filter(|client| {
-                is_local_operator_endpoint(client.endpoint())
-                    || preferred_endpoints.contains(client.endpoint().trim_end_matches('/'))
-            })
+            .filter(|client| self.topology.is_read_preferred(client.endpoint()))
             .cloned()
             .collect();
         if !local_clients.is_empty() {
@@ -766,27 +741,6 @@ mod tests {
             operator_hybrid_key_signature_hex: String::new(),
             receipt_suite: String::new(),
         }
-    }
-
-    #[test]
-    fn local_operator_endpoints_are_recognised() {
-        assert!(is_local_operator_endpoint("http://127.0.0.1:8201"));
-        assert!(is_local_operator_endpoint("http://localhost:8201"));
-        assert!(is_local_operator_endpoint("https://[::1]:8201"));
-        assert!(is_local_operator_endpoint("http://192.168.1.12:8201"));
-        assert!(!is_local_operator_endpoint("https://op1.cipherv.online"));
-        assert!(!is_local_operator_endpoint("https://10.example.com:8201"));
-    }
-
-    #[test]
-    fn regional_endpoint_preferences_are_parsed() {
-        let preferred = read_preferred_endpoints_from(
-            "local=http://127.0.0.1:8201/;regional=https://near.example,https://near2.example;offsite=https://far.example",
-        );
-        assert!(preferred.contains("http://127.0.0.1:8201"));
-        assert!(preferred.contains("https://near.example"));
-        assert!(preferred.contains("https://near2.example"));
-        assert!(!preferred.contains("https://far.example"));
     }
 
     #[test]
