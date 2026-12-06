@@ -625,6 +625,44 @@ fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     } else {
         format!("{legacy} legacy · {hybrid} hybrid · {unknown} unknown")
     };
+    let now = chrono::Utc::now().timestamp();
+    let (repl_state, repl_color) = if app.replication.failed > 0 {
+        ("DEGRADED", pal::DANGER)
+    } else if app.replication.pending > 0 {
+        ("BEHIND", pal::WARNING)
+    } else if app.replication.last_ok_at_utc.is_some() {
+        ("CURRENT", pal::SUCCESS)
+    } else {
+        ("NEVER REPLICATED", pal::DANGER)
+    };
+    let last_repl = match (
+        app.replication.last_ok_at_utc,
+        app.replication.last_ok_kind.as_deref(),
+    ) {
+        (Some(at), Some(kind)) => format!("{kind} {}", age_label(now.saturating_sub(at))),
+        (Some(at), None) => format!("{} ago", age_label(now.saturating_sub(at))),
+        _ => "no confirmed remote snapshot".to_string(),
+    };
+    let backlog = match (
+        app.replication.pending,
+        app.replication.oldest_pending_at_utc,
+    ) {
+        (0, _) => "0 pending".to_string(),
+        (pending, Some(oldest)) => format!(
+            "{pending} pending · oldest {}",
+            age_label(now.saturating_sub(oldest))
+        ),
+        (pending, None) => format!("{pending} pending"),
+    };
+    let repl_endpoints = if app.operators.is_empty() {
+        "no endpoints".to_string()
+    } else {
+        format!(
+            "{}/{} current",
+            app.replication.current_endpoints.len(),
+            app.operators.len()
+        )
+    };
     let mut posture = vec![
         Line::from(vec![
             Span::styled("▌ ", fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
@@ -668,6 +706,18 @@ fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                     pal::TEXT
                 }),
             ),
+        ]),
+        Line::from(vec![
+            Span::styled("Replication ", fg(pal::FAINT)),
+            Span::styled(repl_state, fg(repl_color).add_modifier(Modifier::BOLD)),
+            Span::styled("   ·   ", fg(pal::FAINT)),
+            Span::styled(last_repl, fg(pal::MUTED)),
+        ]),
+        Line::from(vec![
+            Span::styled("Backlog     ", fg(pal::FAINT)),
+            Span::styled(backlog, fg(pal::TEXT)),
+            Span::styled("   ·   ", fg(pal::FAINT)),
+            Span::styled(repl_endpoints, fg(pal::MUTED)),
         ]),
     ];
     if consistent {
@@ -1439,6 +1489,7 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let configured = app.operators.len();
     let hint = format!("{configured} nodes   ·   [j/k] select   ·   [r] re-poll");
     let body = section_header(frame, area, "FLEET", Some(&hint), pal::ACCENT);
+    let preferred_index = app.preferred_operator_index();
     let table_height = (app.operators.len() as u16)
         .saturating_add(3)
         .clamp(6, 15)
@@ -1447,7 +1498,7 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(table_height),
-            Constraint::Length(8),
+            Constraint::Length(12),
             Constraint::Min(0),
         ])
         .split(body);
@@ -1495,9 +1546,17 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
             } else {
                 Style::default()
             };
+            let marker = if preferred_index == Some(i) {
+                "▸ "
+            } else {
+                "  "
+            };
             Row::new(vec![
                 Span::styled(format!("{:02}", i + 1), fg(pal::FAINT)),
-                Span::styled(sanitize_cell(&op.operator_id), fg(pal::TEXT)),
+                Span::styled(
+                    format!("{marker}{}", sanitize_cell(&op.operator_id)),
+                    fg(pal::TEXT),
+                ),
                 Span::styled(sanitize_cell(&op.endpoint), fg(pal::MUTED)),
                 status_span,
                 latency_span,
@@ -1528,6 +1587,33 @@ fn render_operators_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         .highlight_spacing(HighlightSpacing::Never);
     frame.render_widget(table, panes[0]);
     render_operator_detail_flat(frame, app, panes[1]);
+}
+
+fn age_label(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3_600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    }
+}
+
+fn replication_peer_label(app: &TuiApp, endpoint: &str) -> (String, Color) {
+    if app.replication.is_current(endpoint) {
+        return ("✓ current".to_string(), pal::SUCCESS);
+    }
+    let now = chrono::Utc::now().timestamp();
+    match app.replication.last_receipt_at(endpoint) {
+        Some(at) => (
+            format!("last receipt {} ago", age_label(now.saturating_sub(at))),
+            pal::WARNING,
+        ),
+        None => ("no receipt".to_string(), pal::FAINT),
+    }
 }
 
 fn render_operator_detail_flat(frame: &mut Frame, app: &TuiApp, area: Rect) {
@@ -1566,6 +1652,23 @@ fn render_operator_detail_flat(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 }
                 _ => "Last error: none.".to_string(),
             };
+            let scope = app.operator_scope(op);
+            let preferred = app.is_preferred_operator(app.operator_table_index);
+            let server_line = match app.operator_server_ms.get(&op.endpoint) {
+                Some(server_ms) if op.online => {
+                    let network_ms = (op.latency_ms as f64 - server_ms).max(0.0);
+                    format!(
+                        "server {server_ms:.1} ms · network {network_ms:.0} ms"
+                    )
+                }
+                _ => "not reported by this operator".to_string(),
+            };
+            let (repl_label, repl_color) = replication_peer_label(app, &op.endpoint);
+            let scope_detail = if preferred {
+                format!("{} · preferred read endpoint", scope.label())
+            } else {
+                format!("{} · read fallback", scope.label())
+            };
             vec![
                 Line::from(vec![
                     Span::styled("Endpoint  ", fg(pal::FAINT)),
@@ -1585,6 +1688,10 @@ fn render_operator_detail_flat(frame: &mut Frame, app: &TuiApp, area: Rect) {
                     ),
                 ]),
                 Line::from(vec![
+                    Span::styled("Scope     ", fg(pal::FAINT)),
+                    Span::styled(scope_detail, fg(pal::MUTED)),
+                ]),
+                Line::from(vec![
                     Span::styled("Build:    ", fg(pal::FAINT)),
                     Span::styled(build, fg(pal::TEXT)),
                 ]),
@@ -1596,6 +1703,14 @@ fn render_operator_detail_flat(frame: &mut Frame, app: &TuiApp, area: Rect) {
                         format!("median {} ms from [{}]", op.latency_ms, samples),
                         fg(pal::MUTED),
                     ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Timing:   ", fg(pal::FAINT)),
+                    Span::styled(server_line, fg(pal::MUTED)),
+                ]),
+                Line::from(vec![
+                    Span::styled("Replicated ", fg(pal::FAINT)),
+                    Span::styled(repl_label, fg(repl_color)),
                 ]),
                 Line::from(Span::styled(
                     "Latency: <100 ms excellent · <350 ms normal WAN · red >350 ms",
@@ -2936,11 +3051,15 @@ fn render_help_modal(frame: &mut Frame, app: &TuiApp) {
             fg(pal::MUTED),
         )),
         Line::from(Span::styled(
-            "Tabs: 1 Overview (health) · 2 Files (protected) · 3 History (restore/diff) · 4 Operators (storage) · 5 FastCDC (chunks) · 6 Token (hardware) · 7 Explorer (network) · 8 Activity (analytics)",
+            "Tabs: 1 Overview (health) · 2 Files (protected) · 3 History (restore/diff) · 4 Operators (latency + replication) · 5 FastCDC (chunks) · 6 Token (hardware) · 7 Explorer (network) · 8 Activity (analytics)",
             fg(pal::MUTED),
         )),
         Line::from(Span::styled(
             "Green = healthy · amber = attention · red = blocked. Theme: [T] or [c] cycles Quiet → Midnight → Paper → Ember.",
+            fg(pal::MUTED),
+        )),
+        Line::from(Span::styled(
+            "Operators: LOCAL/REGIONAL/OFFSITE is the read preference; Overview and Operators show pending replication lag and per-node receipts.",
             fg(pal::MUTED),
         )),
         Line::from(Span::styled(
@@ -3969,6 +4088,73 @@ mod tests {
         assert!(
             text.contains("POLLING"),
             "header badge must not claim 0/1 responding"
+        );
+    }
+
+    #[test]
+    fn overview_shows_replication_backlog_and_last_sync() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.is_initialized = true;
+        app.load_attempted = true;
+        let now = chrono::Utc::now().timestamp();
+        app.replication.pending = 2;
+        app.replication.oldest_pending_at_utc = Some(now - 90);
+        app.replication.last_ok_at_utc = Some(now - 360);
+        app.replication.last_ok_kind = Some("PUSH_OK".into());
+        app.replication.current_endpoints = vec!["https://op1.example".into()];
+        app.operators = vec![OperatorHealthItem {
+            endpoint: "https://op1.example".into(),
+            online: true,
+            latency_ms: 42,
+            latency_window: VecDeque::from([42]),
+            operator_id: "op1".into(),
+            retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
+            last_error: None,
+        }];
+        app.polls_completed = 1;
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(
+            text.contains("Replication"),
+            "replication section missing: {text}"
+        );
+        assert!(text.contains("BEHIND"), "backlog state missing: {text}");
+        assert!(text.contains("2 pending"), "pending count missing: {text}");
+        assert!(text.contains("PUSH_OK"), "last sync kind missing: {text}");
+    }
+
+    #[test]
+    fn operator_detail_shows_scope_timing_and_replication() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.polls_completed = 1;
+        app.operators = vec![OperatorHealthItem {
+            endpoint: "http://127.0.0.1:8201".into(),
+            online: true,
+            latency_ms: 238,
+            latency_window: VecDeque::from([238]),
+            operator_id: "op-local".into(),
+            retention_policy: None,
+            binary_version: Some("1.0.41".into()),
+            build_sha: Some("abc123".into()),
+            receipt_suite: Some("legacy".into()),
+            last_error: None,
+        }];
+        app.operator_server_ms
+            .insert("http://127.0.0.1:8201".into(), 12.5);
+        app.replication.current_endpoints = vec!["http://127.0.0.1:8201".into()];
+        app.switch_tab(TuiTab::Operators);
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(text.contains("LOCAL"), "scope missing: {text}");
+        assert!(text.contains("preferred read endpoint"));
+        assert!(
+            text.contains("server 12.5 ms"),
+            "server timing missing: {text}"
+        );
+        assert!(
+            text.contains("current"),
+            "replication state missing: {text}"
         );
     }
 

@@ -233,7 +233,7 @@ CipherVault is a modular Rust workspace with operating system cryptography, SQLi
 * **Capacitive Touch Presence**: Enforce physical finger touch on the security key before signing snapshot commits (`ciphervault push --touch`).
 
 ### 🖥️ Dual User Interfaces
-* **Interactive Terminal UI (TUI)**: Fast, full-screen terminal interface powered by Ratatui and Crossterm with 8 views: Overview, Files, History, Operators, FastCDC chunk distribution, Hardware Token telemetry, Network Explorer, and Activity analytics (`ciphervault tui`). The Overview now shows the vault cryptographic suite and a live post-quantum posture panel; Operators shows each node's build and receipt suite; Activity shows commit/push counts, a daily rhythm chart, and a local analytics report. Press `/` (or `Ctrl+F`) for global search and `:` (or `Ctrl+K`) for the command palette; `T`/`c` cycles four themes, and `?` opens the scrollable help guide.
+* **Interactive Terminal UI (TUI)**: Fast, full-screen terminal interface powered by Ratatui and Crossterm with 8 views: Overview, Files, History, Operators, FastCDC chunk distribution, Hardware Token telemetry, Network Explorer, and Activity analytics (`ciphervault tui`). The Overview now shows the vault cryptographic suite and a live post-quantum posture panel; Operators shows each node's build, receipt suite, local/regional/offsite scope, server-side timing, and replication lag; Activity shows commit/push counts, a daily rhythm chart, and a local analytics report. Press `/` (or `Ctrl+F`) for global search and `:` (or `Ctrl+K`) for the command palette; `T`/`c` cycles four themes, and `?` opens the scrollable help guide.
 * **Embedded Web Dashboard & Explorer**: Self-contained local web dashboard with zero tracking or external CDN dependencies for visually exploring chunk graphs, diffing secrets, and simulating Shamir ceremonies (`ciphervault ui`).
 
 ### ⏱️ Autonomous File Watcher Daemon (`ciphervault watch`)
@@ -482,11 +482,12 @@ ciphervault tui
 * **`[1] Overview`**: Active snapshot head, epoch age, tracked file count, storage quorum status, the vault's **Legacy / CV-PQ-1** suite, and a live **Post-Quantum Posture** panel with operator suite/build mix and warnings.
 * **`[2] Files`**: Browse tracked confidential files, byte sizes, and modification timestamps.
 * **`[3] History`**: Interactive snapshot DAG history with commit messages and CIDs.
-* **`[4] Operators`**: Real-time roundtrip latency gauges, healthy/degraded replica states, PoS status, and each operator's **binary version, build SHA, and receipt suite**.
+* **`[4] Operators`**: Real-time roundtrip latency gauges, local/regional/offsite scope, server-side timing, per-operator replication receipts, healthy/degraded replica states, PoS status, and each operator's **binary version, build SHA, and receipt suite**.
 * **`[5] FastCDC`**: Content-defined chunk distributions and deduplication efficiency graphs.
 * **`[6] Token`**: Hardware token reader presence, PIV slot status, and touch policies.
 * **`[7] Explorer`**: Public checkpoints, operator reachability, and object replica lookup. Press **`[/]`** to look up a CID or **`[b]`** to browse and search local CipherChain blocks.
 * **Hotkeys**: Press `[p]` to commit and push a new snapshot; press `[a]` to anchor to CipherChain; press `[q]` to quit.
+* **Endpoint scope**: The Operators tab labels endpoints as `LOCAL`, `REGIONAL`, or `OFFSITE`. Loopback/private endpoints are local; `CIPHERVAULT_OPERATOR_REGIONS` can name regions explicitly (`regional=…`, `local=…`), and sub-120 ms healthy paths are treated as regional. Reads prefer a local/private or explicitly local/regional copy first, then fall back to the full fleet; pushes still replicate to the configured quorum.
 
 ---
 

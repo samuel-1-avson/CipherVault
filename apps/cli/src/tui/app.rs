@@ -8,7 +8,7 @@ use ciphervault_crypto::hsm::{
 use ciphervault_format::Suite;
 use ciphervault_local_store::{AccountStore, ActivityEntry};
 use ciphervault_snapshot::fastcdc::{config_from_env, fastcdc_chunk, FastCdcConfig, GEAR_MATRIX};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -344,6 +344,78 @@ pub struct SnapshotItem {
 /// hundred milliseconds poll to poll (retransmits, TLS re-handshakes);
 /// the median of this window is what the table shows.
 pub const LATENCY_WINDOW: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorScope {
+    Local,
+    Regional,
+    Offsite,
+    Unknown,
+}
+
+impl OperatorScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            OperatorScope::Local => "LOCAL",
+            OperatorScope::Regional => "REGIONAL",
+            OperatorScope::Offsite => "OFFSITE",
+            OperatorScope::Unknown => "UNKNOWN",
+        }
+    }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            OperatorScope::Local => 0,
+            OperatorScope::Regional => 1,
+            OperatorScope::Offsite => 2,
+            OperatorScope::Unknown => 3,
+        }
+    }
+}
+
+/// Local replication health loaded from the same pending-upload and activity
+/// records the CLI status command uses. This is displayed as a lag/backlog
+/// signal; it never changes a push or recovery decision.
+#[derive(Debug, Clone, Default)]
+pub struct ReplicationHealth {
+    pub pending: u64,
+    pub failed: u64,
+    pub oldest_pending_at_utc: Option<i64>,
+    pub last_ok_at_utc: Option<i64>,
+    pub last_ok_kind: Option<String>,
+    pub last_ok_snapshot_hex: Option<String>,
+    pub last_error: Option<String>,
+    /// Endpoints that verified the current replicated snapshot, when the
+    /// activity record carries the endpoint list.
+    pub current_endpoints: Vec<String>,
+    /// Closure digest of the current replicated snapshot, used to match the
+    /// per-operator lease receipts.
+    pub current_closure_digest_hex: Option<String>,
+    /// Last local receipt time per operator endpoint.
+    pub last_receipt_at_by_endpoint: BTreeMap<String, i64>,
+}
+
+impl ReplicationHealth {
+    pub fn is_current(&self, endpoint: &str) -> bool {
+        self.current_endpoints
+            .iter()
+            .any(|candidate| candidate.trim_end_matches('/') == endpoint.trim_end_matches('/'))
+    }
+
+    pub fn last_receipt_at(&self, endpoint: &str) -> Option<i64> {
+        self.last_receipt_at_by_endpoint
+            .get(endpoint)
+            .copied()
+            .or_else(|| {
+                self.last_receipt_at_by_endpoint
+                    .iter()
+                    .find(|(candidate, _)| {
+                        candidate.trim_end_matches('/') == endpoint.trim_end_matches('/')
+                    })
+                    .map(|(_, at)| *at)
+            })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OperatorHealthItem {
@@ -788,6 +860,12 @@ pub struct TuiApp {
     pub activity: Vec<ActivityEntry>,
 
     pub operators: Vec<OperatorHealthItem>,
+    /// Region labels from `CIPHERVAULT_OPERATOR_REGIONS` (endpoint -> region).
+    pub operator_regions: BTreeMap<String, String>,
+    /// Latest server-reported processing time (`Server-Timing: app;dur=...`).
+    pub operator_server_ms: BTreeMap<String, f64>,
+    /// Local pending-upload backlog and last confirmed replication.
+    pub replication: ReplicationHealth,
     pub operator_table_index: usize,
     operator_http: reqwest::Client,
     /// Completed operator polls. Zero means no probe result has landed yet,
@@ -936,6 +1014,9 @@ impl TuiApp {
             activity: Vec::new(),
 
             operators: Vec::new(),
+            operator_regions: BTreeMap::new(),
+            operator_server_ms: BTreeMap::new(),
+            replication: ReplicationHealth::default(),
             operator_table_index: 0,
             operator_http: build_operator_http_client(),
             polls_completed: 0,
@@ -1421,11 +1502,13 @@ impl TuiApp {
                 if let Ok(entries) = store.list_activity(5000) {
                     self.activity = entries;
                 }
+                self.replication = load_replication_health(&store);
             }
             Err(_) => {
                 self.is_initialized = false;
                 self.vault_suite = None;
                 self.activity.clear();
+                self.replication = ReplicationHealth::default();
                 self.vault_id_hex = "Not Initialized (Run 'ciphervault init')".into();
             }
         }
@@ -1434,6 +1517,9 @@ impl TuiApp {
         // CIPHERVAULT_OPERATORS, the vault-local config, and the production
         // defaults in exactly the same order as push/audit/repair commands.
         let configured_ops = crate::get_configured_operators();
+        self.operator_regions = crate::get_configured_operator_regions()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
         let endpoints_changed = self.operators.len() != configured_ops.len()
             || self
                 .operators
@@ -1456,6 +1542,7 @@ impl TuiApp {
                     last_error: None,
                 })
                 .collect();
+            self.operator_server_ms.clear();
         }
         if self.operator_table_index >= self.operators.len() {
             self.operator_table_index = 0;
@@ -1469,6 +1556,48 @@ impl TuiApp {
         // Inspect the selected tracked file for FastCDC (cache-aware; the
         // chunking itself runs in a background task).
         self.request_inspection();
+    }
+
+    /// Classifies an operator for read-preference display. Explicit region
+    /// labels win; otherwise loopback/private endpoints are local and a
+    /// sub-120 ms public path is treated as regional.
+    pub fn operator_scope(&self, op: &OperatorHealthItem) -> OperatorScope {
+        let region = self
+            .operator_regions
+            .get(&op.endpoint)
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if is_local_operator_endpoint(&op.endpoint)
+            || matches!(region.as_str(), "local" | "lan" | "loopback")
+        {
+            return OperatorScope::Local;
+        }
+        if matches!(region.as_str(), "regional" | "region" | "nearby") {
+            return OperatorScope::Regional;
+        }
+        if op.online && op.latency_ms > 0 && op.latency_ms < 120 {
+            return OperatorScope::Regional;
+        }
+        if op.online {
+            OperatorScope::Offsite
+        } else {
+            OperatorScope::Unknown
+        }
+    }
+
+    /// Lowest-ranked healthy endpoint: local, then regional, then offsite.
+    /// Ties use the pooled median latency, then configured order.
+    pub fn preferred_operator_index(&self) -> Option<usize> {
+        self.operators
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.online)
+            .min_by_key(|(index, op)| (self.operator_scope(op).rank(), op.latency_ms, *index))
+            .map(|(index, _)| index)
+    }
+
+    pub fn is_preferred_operator(&self, index: usize) -> bool {
+        self.preferred_operator_index() == Some(index)
     }
 
     /// Clamps every navigable table index and scroll offset after the
@@ -2511,12 +2640,19 @@ impl TuiApp {
                             op.latency_window.pop_front();
                         }
                         op.latency_ms = median_latency(&op.latency_window);
+                        if let Some(server_ms) = probe.server_ms {
+                            self.operator_server_ms
+                                .insert(op.endpoint.clone(), server_ms);
+                        } else {
+                            self.operator_server_ms.remove(&op.endpoint);
+                        }
                         op.binary_version = probe.binary_version;
                         op.build_sha = probe.build_sha;
                         op.receipt_suite = probe.receipt_suite;
                     } else {
                         op.latency_window.clear();
                         op.latency_ms = probe.latency_ms;
+                        self.operator_server_ms.remove(&op.endpoint);
                         op.binary_version = None;
                         op.build_sha = None;
                         op.receipt_suite = None;
@@ -2976,6 +3112,7 @@ fn build_operator_http_client() -> reqwest::Client {
         .timeout(Duration::from_secs(3))
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(8)
+        .tcp_keepalive(Duration::from_secs(30))
         .build()
         .unwrap_or_default()
 }
@@ -2983,6 +3120,7 @@ fn build_operator_http_client() -> reqwest::Client {
 pub struct OperatorProbeResult {
     online: bool,
     latency_ms: u64,
+    server_ms: Option<f64>,
     operator_id: Option<String>,
     retention_policy: Option<String>,
     binary_version: Option<String>,
@@ -3007,6 +3145,7 @@ async fn probe_operator(client: reqwest::Client, endpoint: String) -> OperatorPr
             return OperatorProbeResult {
                 online: false,
                 latency_ms: 999,
+                server_ms: None,
                 operator_id: None,
                 retention_policy: None,
                 binary_version: None,
@@ -3018,10 +3157,16 @@ async fn probe_operator(client: reqwest::Client, endpoint: String) -> OperatorPr
     };
 
     let latency_ms = (start.elapsed().as_millis() as u64).max(1);
+    let server_ms = response
+        .headers()
+        .get("server-timing")
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_server_timing_ms);
     if !response.status().is_success() {
         return OperatorProbeResult {
             online: false,
             latency_ms: 999,
+            server_ms,
             operator_id: None,
             retention_policy: None,
             binary_version: None,
@@ -3062,6 +3207,7 @@ async fn probe_operator(client: reqwest::Client, endpoint: String) -> OperatorPr
     OperatorProbeResult {
         online: true,
         latency_ms,
+        server_ms,
         operator_id,
         retention_policy,
         binary_version,
@@ -3071,6 +3217,42 @@ async fn probe_operator(client: reqwest::Client, endpoint: String) -> OperatorPr
     }
 }
 
+fn parse_server_timing_ms(raw: &str) -> Option<f64> {
+    raw.split(',').find_map(|metric| {
+        let mut parts = metric.trim().split(';');
+        if !parts.next()?.trim().eq_ignore_ascii_case("app") {
+            return None;
+        }
+        parts
+            .find_map(|part| part.trim().strip_prefix("dur="))
+            .and_then(|value| value.parse::<f64>().ok())
+    })
+}
+
+fn is_local_operator_endpoint(endpoint: &str) -> bool {
+    let authority = endpoint
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(endpoint)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        })
+        .unwrap_or(false)
+}
+
 fn median_latency(window: &VecDeque<u64>) -> u64 {
     if window.is_empty() {
         return 0;
@@ -3078,6 +3260,89 @@ fn median_latency(window: &VecDeque<u64>) -> u64 {
     let mut sorted: Vec<u64> = window.iter().copied().collect();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
+}
+
+fn load_replication_health(store: &ciphervault_local_store::LocalVaultStore) -> ReplicationHealth {
+    let mut health = ReplicationHealth::default();
+    if let Ok(summary) = store.pending_upload_summary() {
+        health.pending = summary.count;
+        health.failed = summary.failed_count;
+        health.oldest_pending_at_utc = summary.oldest_created_at_utc;
+    }
+    if let Ok(Some(entry)) = store.latest_sync_success() {
+        health.last_ok_at_utc = Some(entry.created_at_utc);
+        health.last_ok_kind = Some(entry.event_type.clone());
+        if let Ok(details) = serde_json::from_str::<serde_json::Value>(&entry.details_json) {
+            health.last_ok_snapshot_hex = details
+                .get("snapshot_id")
+                .and_then(|value| value.as_str())
+                .map(ToOwned::to_owned);
+            health.current_endpoints = details
+                .get("endpoints")
+                .and_then(|value| value.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|value| value.as_str())
+                        .map(|value| value.trim_end_matches('/').to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            health.current_closure_digest_hex = details
+                .get("closure_digest_hex")
+                .and_then(|value| value.as_str())
+                .map(ToOwned::to_owned);
+        }
+    }
+    if let Ok(receipts) = store.list_lease_receipts() {
+        for receipt in receipts {
+            let endpoint = receipt.operator_endpoint.trim_end_matches('/').to_string();
+            let at = health
+                .last_receipt_at_by_endpoint
+                .get(&endpoint)
+                .copied()
+                .unwrap_or(i64::MIN);
+            if receipt.recorded_at_utc > at {
+                health
+                    .last_receipt_at_by_endpoint
+                    .insert(endpoint, receipt.recorded_at_utc);
+            }
+            if health.current_endpoints.is_empty()
+                && health.current_closure_digest_hex.as_deref()
+                    == Some(receipt.closure_digest_hex.as_str())
+            {
+                health
+                    .current_endpoints
+                    .push(receipt.operator_endpoint.trim_end_matches('/').to_string());
+            }
+        }
+    }
+    if health.current_endpoints.is_empty() {
+        // Older activity records predate the endpoint list. The current
+        // closure digest still identifies the last fully replicated set.
+        if let Some(digest) = health.current_closure_digest_hex.as_deref() {
+            if let Ok(receipts) = store.list_lease_receipts() {
+                for receipt in receipts {
+                    if receipt.closure_digest_hex == digest {
+                        health
+                            .current_endpoints
+                            .push(receipt.operator_endpoint.trim_end_matches('/').to_string());
+                    }
+                }
+            }
+        }
+        health.current_endpoints.sort();
+        health.current_endpoints.dedup();
+    }
+    if let Ok(pending) = store.list_pending_uploads() {
+        health.last_error = pending
+            .into_iter()
+            .find(|upload| upload.attempts > 0)
+            .and_then(|upload| upload.last_error);
+    }
+    health.current_endpoints.sort();
+    health.current_endpoints.dedup();
+    health
 }
 
 fn compute_entropy(data: &[u8]) -> f64 {
@@ -3429,6 +3694,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_timing_header_parses_app_duration() {
+        assert_eq!(parse_server_timing_ms("app;dur=12.345"), Some(12.345));
+        assert_eq!(
+            parse_server_timing_ms("cache;dur=1.0, app;dur=2.5"),
+            Some(2.5)
+        );
+        assert_eq!(parse_server_timing_ms("app;desc=one"), None);
+    }
+
+    #[test]
+    fn replication_health_reads_endpoints_and_receipts() {
+        let store = ciphervault_local_store::LocalVaultStore::open(":memory:").unwrap();
+        store
+            .record_activity(
+                "PUSH_OK",
+                "snapshot",
+                &serde_json::json!({
+                    "snapshot_id": "aa".repeat(32),
+                    "replicas": 2,
+                    "required_replicas": 2,
+                    "closure_digest_hex": "bb".repeat(32),
+                    "endpoints": ["https://op1.example", "https://op2.example"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        store
+            .record_lease_receipt(
+                "lease-1",
+                "https://op1.example",
+                &"bb".repeat(32),
+                90,
+                1024,
+                100,
+                200,
+                "cc",
+            )
+            .unwrap();
+        let health = load_replication_health(&store);
+        assert_eq!(health.last_ok_kind.as_deref(), Some("PUSH_OK"));
+        assert_eq!(health.current_endpoints.len(), 2);
+        assert!(health.is_current("https://op1.example/"));
+        assert!(health.last_receipt_at("https://op1.example").is_some());
+    }
+
+    #[test]
     fn search_finds_and_opens_a_tracked_file() {
         let mut app = TuiApp::new(Duration::from_secs(30));
         app.tracked_files = vec![TrackedFileItem {
@@ -3746,6 +4057,7 @@ mod tests {
             probes: vec![OperatorProbeResult {
                 online: true,
                 latency_ms: 5,
+                server_ms: None,
                 operator_id: Some("op-b".into()),
                 retention_policy: None,
                 binary_version: None,
@@ -3766,6 +4078,7 @@ mod tests {
             probes: vec![OperatorProbeResult {
                 online,
                 latency_ms,
+                server_ms: None,
                 operator_id: Some("op-a".into()),
                 retention_policy: None,
                 binary_version: None,
@@ -3813,6 +4126,7 @@ mod tests {
             probes: vec![OperatorProbeResult {
                 online: true,
                 latency_ms: 5,
+                server_ms: None,
                 operator_id: Some("op-a".into()),
                 retention_policy: None,
                 binary_version: Some("1.0.40".into()),
