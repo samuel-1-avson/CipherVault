@@ -422,6 +422,11 @@ pub(crate) async fn cmd_push(
                     "snapshot_id": snapshot_hex,
                     "replicas": issued.len(),
                     "required_replicas": required_replicas,
+                    "closure_digest_hex": hex::encode(closure_digest),
+                    "endpoints": issued
+                        .iter()
+                        .map(|(endpoint, _)| endpoint.clone())
+                        .collect::<Vec<_>>(),
                 })
                 .to_string(),
             );

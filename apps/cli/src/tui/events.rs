@@ -10,10 +10,64 @@ pub async fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
     if key.kind == KeyEventKind::Release {
         return;
     }
-    // If Help modal is open, Esc / ? / Enter closes it (other keys ignored).
+    // If Help modal is open, Esc / ? / Enter closes it; scroll keys move the
+    // reference so every shortcut remains reachable on short terminals.
     if app.show_help {
-        if let KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter = key.code {
-            app.show_help = false;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => {
+                app.show_help = false;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.help_scroll = app.help_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.help_scroll = app.help_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                app.help_scroll = app.help_scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                app.help_scroll = app.help_scroll.saturating_add(8);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Global finder: searches files, history, operators, and activity.
+    if app.show_search {
+        match key.code {
+            KeyCode::Esc => app.close_search(),
+            KeyCode::Enter => app.apply_search_hit(),
+            KeyCode::Up | KeyCode::Char('k') => app.search_step(false),
+            KeyCode::Down | KeyCode::Char('j') => app.search_step(true),
+            KeyCode::PageUp => {
+                for _ in 0..8 {
+                    app.search_step(false);
+                }
+            }
+            KeyCode::PageDown => {
+                for _ in 0..8 {
+                    app.search_step(true);
+                }
+            }
+            KeyCode::Backspace => app.search_backspace(),
+            KeyCode::Char(character) => app.search_input(character),
+            _ => {}
+        }
+        return;
+    }
+
+    // Command palette: descriptions first, shortcuts second.
+    if app.show_command_palette {
+        match key.code {
+            KeyCode::Esc => app.close_command_palette(),
+            KeyCode::Enter => app.run_selected_command(),
+            KeyCode::Up | KeyCode::Char('k') => app.command_step(false),
+            KeyCode::Down | KeyCode::Char('j') => app.command_step(true),
+            KeyCode::Backspace => app.command_backspace(),
+            KeyCode::Char(character) => app.command_input(character),
+            _ => {}
         }
         return;
     }
@@ -187,8 +241,24 @@ pub async fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
 
         // Help
         KeyCode::Char('?') => {
+            app.help_scroll = 0;
             app.show_help = true;
         }
+
+        // Palette cycling: [T] is deliberately Shift+t so it never collides
+        // with [t] Track. The choice is visual only and never touches vault
+        // data or security decisions.
+        KeyCode::Char('T') => app.cycle_theme(),
+        KeyCode::Char('c') => app.cycle_theme(),
+
+        // Global finder and command palette. Ctrl+F works from every tab
+        // (Explorer's [/] keeps its CID lookup); [:] is a familiar terminal
+        // entry point for non-technical users.
+        KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => app.open_search(),
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_command_palette()
+        }
+        KeyCode::Char(':') => app.open_command_palette(),
 
         // Tabs direct jump
         KeyCode::Char('1') => app.switch_tab(TuiTab::Overview),
@@ -204,17 +274,23 @@ pub async fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
             app.switch_tab(TuiTab::Explorer);
             app.spawn_explorer_refresh();
         }
+        KeyCode::Char('8') => app.switch_tab(TuiTab::Activity),
         KeyCode::Char('b') if app.active_tab == TuiTab::Explorer => {
             app.show_chain_explorer = true;
             app.spawn_chain_explorer(None);
         }
 
-        // Explorer object lookup
+        // Slash is context-sensitive: on Explorer it keeps the CID lookup;
+        // everywhere else it opens the global finder.
         KeyCode::Char('/') => {
-            app.switch_tab(TuiTab::Explorer);
-            app.spawn_explorer_refresh();
-            app.show_explorer_search_modal = true;
-            app.explorer_search_buffer.clear();
+            if app.active_tab == TuiTab::Explorer {
+                app.switch_tab(TuiTab::Explorer);
+                app.spawn_explorer_refresh();
+                app.show_explorer_search_modal = true;
+                app.explorer_search_buffer.clear();
+            } else {
+                app.open_search();
+            }
         }
 
         // Tab cycling
@@ -362,5 +438,43 @@ pub async fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
         KeyCode::Char('a') => app.request_anchor_confirm(),
 
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::TuiApp;
+    use std::time::Duration;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[tokio::test]
+    async fn slash_opens_global_search_and_typing_stays_in_its_buffer() {
+        let mut app = TuiApp::new(Duration::from_secs(30));
+        handle_key_event(&mut app, key(KeyCode::Char('/'))).await;
+        assert!(app.show_search);
+        for character in "env".chars() {
+            handle_key_event(&mut app, key(KeyCode::Char(character))).await;
+        }
+        assert_eq!(app.search_buffer, "env");
+        assert!(app.show_search, "typing must not fall through to actions");
+    }
+
+    #[tokio::test]
+    async fn colon_opens_command_palette_and_filters_actions() {
+        let mut app = TuiApp::new(Duration::from_secs(30));
+        handle_key_event(&mut app, key(KeyCode::Char(':'))).await;
+        assert!(app.show_command_palette);
+        for character in "push".chars() {
+            handle_key_event(&mut app, key(KeyCode::Char(character))).await;
+        }
+        assert_eq!(app.command_buffer, "push");
+        assert!(app
+            .command_items()
+            .iter()
+            .any(|item| item.title == "Push snapshot"));
     }
 }

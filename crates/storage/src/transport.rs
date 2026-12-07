@@ -184,6 +184,10 @@ impl HttpTransport {
     pub fn new(endpoint: String) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(16)
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self::with_shared(
@@ -209,6 +213,10 @@ impl HttpTransport {
             http,
             control_http: Client::builder()
                 .timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(5))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(16)
+                .tcp_keepalive(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("Cannot construct redirect-disabled operator control client"),

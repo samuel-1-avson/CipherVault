@@ -193,7 +193,9 @@ ciphervault pull                                 # fetch + decrypt latest on ano
 ciphervault watch --sync                         # daemon: snapshot on every save
 ciphervault tui                                  # live overview: suite/PQ posture,
                                                  # files, snapshots, operators,
-                                                 # FastCDC stats, token (1-7 tabs, ? help, q quit)
+                                                 # local/regional scope, replication lag,
+                                                 # FastCDC stats, token, analytics
+                                                 # (1-8 tabs, ? help, q quit)
 ciphervault ui                                   # production web dashboard (or --local inspector)
 ```
 

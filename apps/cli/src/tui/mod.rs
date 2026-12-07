@@ -80,6 +80,7 @@ where
 
         if last_tick.elapsed() >= tick_rate {
             last_tick = Instant::now();
+            app.anim_tick = app.anim_tick.wrapping_add(1);
         }
 
         // Apply finished background tasks. This never blocks: input stays
