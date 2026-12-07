@@ -68,7 +68,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 axum = "0.8"
 tower = "0.5"
 tower-http = { version = "0.7", features = ["cors", "trace", "catch-panic", "limit"] }
-notify = "6.1"
+notify = "9.0"
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 # DON Phase 2 P2P stack (D2): rust-libp2p, pinned. Dual-stack QUIC+TCP, Noise,
 # Yamux, identify, Kademlia, Gossipsub, request-response/CBOR, mDNS (LAN),
