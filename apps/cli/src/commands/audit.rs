@@ -40,7 +40,7 @@ pub(crate) async fn cmd_audit(
         export_inventory.is_some() || operator_pins.is_empty(),
         "--operator-pin requires --recovery-drill or --export-inventory"
     );
-    let report = if let Some(path) = export_inventory {
+    let mut report = if let Some(path) = export_inventory {
         let inventory =
             super::fleet_cli::export_maintenance_inventory(&path, custom_operators, operator_pins)
                 .await?;
@@ -60,10 +60,36 @@ pub(crate) async fn cmd_audit(
     } else {
         super::fleet_cli::audit_current(custom_operators).await?
     };
+    let independent = apply_placement_rule(
+        &mut report,
+        &ciphervault_storage::OperatorTopology::from_env(),
+    );
     println!("{}", serde_json::to_string_pretty(&report)?);
-    ensure!(report.healthy, "Ciphertext recovery set is not durable: {} complete replicas, {} lost objects, {} missing discovery logs",
-        report.recoverable_operators.len(), report.objects.lost_count, report.discovery_missing.len());
+    ensure!(report.healthy, "Ciphertext recovery set is not durable: {} complete replicas{}, {} lost objects, {} missing discovery logs",
+        report.recoverable_operators.len(),
+        independent.map(|n| format!(" ({n} in distinct off-host failure domains)")).unwrap_or_default(),
+        report.objects.lost_count, report.discovery_missing.len());
     Ok(())
+}
+
+/// Under a declared topology (`CIPHERVAULT_OPERATOR_REGIONS`) a complete
+/// replica on the client's own host never counts and one failure domain
+/// counts once, so the audit is only healthy when enough complete replicas
+/// sit in distinct off-host domains. Returns that count, or `None` (and
+/// leaves the report untouched) without a declared topology.
+fn apply_placement_rule(
+    report: &mut ciphervault_maintenance::engine::RecoveryAudit,
+    topology: &ciphervault_storage::OperatorTopology,
+) -> Option<usize> {
+    if !topology.is_explicit() {
+        return None;
+    }
+    let independent =
+        topology.independent_replicas(report.recoverable_operators.iter().map(String::as_str));
+    if independent < report.required_replicas {
+        report.healthy = false;
+    }
+    Some(independent)
 }
 
 fn merge_pins(pins: &mut BTreeMap<String, [u8; 32]>, supplied: &[String]) -> Result<()> {

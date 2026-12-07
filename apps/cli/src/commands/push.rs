@@ -18,6 +18,33 @@ use crate::util::{
     resolve_required_replicas,
 };
 
+/// When `push` reports a snapshot durable (`--ack`; WP5 in
+/// `docs/LOW_LATENCY_DECISION.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum PushAck {
+    /// Wait until every configured operator verified its replica (the
+    /// historical behaviour).
+    #[default]
+    All,
+    /// Return once the required replicas sit in distinct off-host failure
+    /// domains of the declared topology (`CIPHERVAULT_OPERATOR_REGIONS`).
+    /// Operators that have not finished are queued in the offsite outbox,
+    /// which the watcher agent drains.
+    Quorum,
+}
+
+impl PushAck {
+    fn as_str(self) -> &'static str {
+        match self {
+            PushAck::All => "all",
+            PushAck::Quorum => "quorum",
+        }
+    }
+}
+
+/// `push` with the historical wait-for-every-operator acknowledgement.
+/// The TUI and dashboard call this; the CLI passes `--ack` through
+/// [`cmd_push_with_ack`].
 #[allow(
     clippy::too_many_arguments,
     reason = "One arg per push flag; matches the existing CLI plumbing style"
@@ -32,6 +59,37 @@ pub(crate) async fn cmd_push(
     concurrency: Option<usize>,
     replicas: Option<usize>,
     shred: bool,
+) -> Result<()> {
+    cmd_push_with_ack(
+        message,
+        touch,
+        local,
+        anchor,
+        reader,
+        pin,
+        concurrency,
+        replicas,
+        shred,
+        PushAck::All,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One arg per push flag; matches the existing CLI plumbing style"
+)]
+pub(crate) async fn cmd_push_with_ack(
+    message: Option<String>,
+    touch: bool,
+    local: bool,
+    anchor: bool,
+    reader: Option<String>,
+    pin: Option<String>,
+    concurrency: Option<usize>,
+    replicas: Option<usize>,
+    shred: bool,
+    ack: PushAck,
 ) -> Result<()> {
     let store = get_vault_store()?;
     let shred = resolve_push_shred(shred, &crate::util::get_vault_directory())?;
@@ -364,6 +422,16 @@ pub(crate) async fn cmd_push(
         Some((pool, warmup)) => (pool, Some(warmup)),
         None => (configured_operator_pool(operators.clone()), None),
     };
+    if ack == PushAck::Quorum && !pool.topology().is_explicit() {
+        if let Some(warmup) = warmup {
+            warmup.abort();
+        }
+        bail!(
+            "--ack quorum needs a declared operator topology: set CIPHERVAULT_OPERATOR_REGIONS \
+             (for example 'regional@metro-a=https://ra.example;us-east1=https://op3.example'); \
+             the snapshot is committed locally and stays queued for replication"
+        );
+    }
     let trace_id = ciphervault_storage::client::OperatorClient::new_trace_id();
     pool.set_trace_id(&trace_id);
     if let Some(requested) = concurrency {
@@ -380,20 +448,40 @@ pub(crate) async fn cmd_push(
     let head_cbor = to_canonical_cbor(&head)?;
     let closure_digest = recovery_set.closure.compute_base_closure_digest()?;
     let replication_started = std::time::Instant::now();
-    let rep_result = pool
-        .replicate_and_verify_with_endpoints(
-            &vault_id,
-            &device_sk,
-            &wire_objects,
-            &closure_digest,
-            output.closure.total_bytes,
-            90, // 90-day retention
-            &recovery_set.locator,
-            &head_cbor,
-            &recovery_set.records,
-            required_replicas,
-        )
-        .await;
+    // `issued` holds every verified receipt; `offsite_pending` the endpoints
+    // a quorum-first acknowledgement left for the offsite outbox.
+    let rep_result = match ack {
+        PushAck::All => pool
+            .replicate_and_verify_with_endpoints(
+                &vault_id,
+                &device_sk,
+                &wire_objects,
+                &closure_digest,
+                output.closure.total_bytes,
+                90, // 90-day retention
+                &recovery_set.locator,
+                &head_cbor,
+                &recovery_set.records,
+                required_replicas,
+            )
+            .await
+            .map(|issued| (issued, Vec::new())),
+        PushAck::Quorum => pool
+            .replicate_until_durable(
+                &vault_id,
+                &device_sk,
+                &wire_objects,
+                &closure_digest,
+                output.closure.total_bytes,
+                90, // 90-day retention
+                &recovery_set.locator,
+                &head_cbor,
+                &recovery_set.records,
+                required_replicas,
+            )
+            .await
+            .map(|durable| (durable.receipts, durable.pending)),
+    };
     // Replication only: the audit anchor below is not part of it.
     let replication_elapsed = replication_started.elapsed();
     // Normally long finished; stop a warm-up still retrying a dead operator.
@@ -402,7 +490,7 @@ pub(crate) async fn cmd_push(
     }
 
     match rep_result {
-        Ok(issued) => {
+        Ok((issued, offsite_pending)) => {
             record_replication_receipts(&store, &issued);
             let snapshot_id: [u8; 32] = output
                 .record
@@ -410,7 +498,26 @@ pub(crate) async fn cmd_push(
                 .as_slice()
                 .try_into()
                 .context("Snapshot ID must be 32 bytes")?;
-            match finish_remote_push(&store, &snapshot_id, issued.len(), required_replicas) {
+            let finished = match ack {
+                // The outbox rows and the completed upload land in one
+                // transaction, before anything below reports "durable".
+                PushAck::Quorum => {
+                    finish_quorum_push(&store, &snapshot_id, &record_cid, &offsite_pending)
+                        .map(Some)
+                }
+                PushAck::All => {
+                    finish_remote_push(&store, &snapshot_id, issued.len(), required_replicas)
+                }
+            };
+            // Each operator that now holds this head no longer owes the
+            // offsite outbox its ancestors (a later `push --ack all` is the
+            // manual catch-up path).
+            for (endpoint, _) in &issued {
+                if let Err(e) = store.supersede_offsite_ancestors(&snapshot_id, endpoint) {
+                    eprintln!("warning: could not update the offsite outbox for {endpoint}: {e}");
+                }
+            }
+            match finished {
                 Ok(Some(0)) => {}
                 Ok(Some(cleared)) => {
                     println!(
@@ -439,17 +546,27 @@ pub(crate) async fn cmd_push(
             // they carry this push's trace ID: the anchor is part of the
             // command, and each operator already sees it come from the
             // same vault and device key moments after the push.
-            match crate::commands::anchor_agent_audit_with_pool(&pool).await {
-                Ok((confirmed, _cid, entries, head)) => {
-                    println!(
-                        "  Audit anchor:   {} entries, head {}… confirmed by {} operator(s)",
-                        entries,
-                        &head[..head.len().min(8)],
-                        confirmed
-                    );
-                }
-                Err(e) => {
-                    println!("  Audit anchor:   skipped ({e})");
+            //
+            // A quorum-first push skips it: the anchor waits on every
+            // operator, far ones included, which would give back the
+            // latency the early acknowledgement just saved.
+            if ack == PushAck::Quorum {
+                println!(
+                    "  Audit anchor:   deferred (quorum-first push; run 'ciphervault agent-log anchor' or a 'push --ack all')"
+                );
+            } else {
+                match crate::commands::anchor_agent_audit_with_pool(&pool).await {
+                    Ok((confirmed, _cid, entries, head)) => {
+                        println!(
+                            "  Audit anchor:   {} entries, head {}… confirmed by {} operator(s)",
+                            entries,
+                            &head[..head.len().min(8)],
+                            confirmed
+                        );
+                    }
+                    Err(e) => {
+                        println!("  Audit anchor:   skipped ({e})");
+                    }
                 }
             }
             let snapshot_hex = hex::encode(&output.record.snapshot_id);
@@ -467,10 +584,37 @@ pub(crate) async fn cmd_push(
                         .collect::<Vec<_>>(),
                     "replication_ms": u64::try_from(replication_elapsed.as_millis())
                         .unwrap_or(u64::MAX),
+                    "ack": ack.as_str(),
+                    "independent_replicas": pool.topology().is_explicit().then(|| {
+                        pool.topology()
+                            .independent_replicas(issued.iter().map(|(e, _)| e.as_str()))
+                    }),
+                    "offsite_pending": offsite_pending,
                 })
                 .to_string(),
             );
-            if issued.len() >= required_replicas {
+            if ack == PushAck::Quorum {
+                let independent = pool
+                    .topology()
+                    .independent_replicas(issued.iter().map(|(e, _)| e.as_str()));
+                println!(
+                    "  Durability:     {} ({independent}/{required_replicas} independent replicas in distinct failure domains, verified and read back; quorum-first)",
+                    "RemoteDurable".green().bold(),
+                );
+                if offsite_pending.is_empty() {
+                    println!(
+                        "  Offsite:        all {} operators caught up",
+                        operators.len()
+                    );
+                } else {
+                    println!(
+                        "  Offsite:        {} of {} operator(s) queued in the offsite outbox; the watcher agent ('ciphervault watch') replicates them, and the TUI shows the lag",
+                        offsite_pending.len(),
+                        operators.len()
+                    );
+                }
+                println!("  Recovery checkpoint: {}", hex::encode(record_cid));
+            } else if issued.len() >= required_replicas {
                 println!(
                     "  Durability:     {} ({}/{} independent replicas verified and read back)",
                     "RemoteDurable".green().bold(),
@@ -608,6 +752,20 @@ fn finish_remote_push(
     }
     store.mark_upload_completed(snapshot_id)?;
     Ok(Some(store.supersede_pending_ancestors(snapshot_id)?))
+}
+
+/// Completes a quorum-first push: queues `offsite_pending` in the offsite
+/// outbox and marks the upload completed in one transaction, then clears
+/// superseded queued ancestors. Returns how many queued uploads it cleared.
+/// The pool already guaranteed the placement quorum before returning.
+fn finish_quorum_push(
+    store: &ciphervault_local_store::LocalVaultStore,
+    snapshot_id: &[u8; 32],
+    record_cid: &[u8; 32],
+    offsite_pending: &[String],
+) -> Result<usize> {
+    store.record_durable_ack(snapshot_id, record_cid, offsite_pending)?;
+    Ok(store.supersede_pending_ancestors(snapshot_id)?)
 }
 
 /// Files replication receipts (push, repair) into the local lease receipt

@@ -217,9 +217,10 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
             pin,
             concurrency,
             replicas,
+            ack,
             shred,
         } => {
-            cmd_push(
+            cmd_push_with_ack(
                 message,
                 touch,
                 local,
@@ -229,6 +230,7 @@ pub(crate) async fn run_command(command: crate::Commands) -> anyhow::Result<()> 
                 concurrency,
                 replicas,
                 shred,
+                ack,
             )
             .await
         }

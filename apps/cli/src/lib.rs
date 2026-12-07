@@ -310,6 +310,14 @@ enum Commands {
 
         #[arg(
             long,
+            value_enum,
+            default_value_t = PushAck::All,
+            help = "When to report durable: 'all' waits for every operator; 'quorum' returns once --replicas copies sit in distinct off-host failure domains of CIPHERVAULT_OPERATOR_REGIONS and queues the rest for the watcher agent"
+        )]
+        ack: PushAck,
+
+        #[arg(
+            long,
             visible_alias = "seal",
             help = "Overwrite and remove tracked plaintext files from the working directory after sealing the snapshot in the vault"
         )]

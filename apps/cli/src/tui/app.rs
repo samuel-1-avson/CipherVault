@@ -393,9 +393,31 @@ pub struct ReplicationHealth {
     pub current_closure_digest_hex: Option<String>,
     /// Last local receipt time per operator endpoint.
     pub last_receipt_at_by_endpoint: BTreeMap<String, i64>,
+    /// Offsite outbox (WP5): (snapshot, endpoint) replicas that quorum-first
+    /// pushes still owe, rows whose last drain attempt failed, and when the
+    /// oldest row was queued.
+    pub offsite_owed: u64,
+    pub offsite_failed: u64,
+    pub offsite_oldest_at_utc: Option<i64>,
 }
 
+/// Offsite lag that turns the TUI line amber (decision-record SLO: warn at
+/// 15 minutes).
+pub const OFFSITE_LAG_WARN_SECS: i64 = 15 * 60;
+/// Offsite lag that turns it red (alarm at 1 hour).
+pub const OFFSITE_LAG_ALARM_SECS: i64 = 60 * 60;
+
 impl ReplicationHealth {
+    /// Seconds the oldest owed offsite replica has waited, or `None` when
+    /// nothing is owed.
+    pub fn offsite_lag_secs(&self, now_utc: i64) -> Option<i64> {
+        (self.offsite_owed > 0).then(|| {
+            self.offsite_oldest_at_utc
+                .map(|at| now_utc.saturating_sub(at).max(0))
+                .unwrap_or(0)
+        })
+    }
+
     pub fn is_current(&self, endpoint: &str) -> bool {
         self.current_endpoints
             .iter()
@@ -3237,6 +3259,11 @@ fn load_replication_health(store: &ciphervault_local_store::LocalVaultStore) -> 
         health.pending = summary.count;
         health.failed = summary.failed_count;
         health.oldest_pending_at_utc = summary.oldest_created_at_utc;
+    }
+    if let Ok(summary) = store.offsite_outbox_summary() {
+        health.offsite_owed = summary.entries;
+        health.offsite_failed = summary.failed_entries;
+        health.offsite_oldest_at_utc = summary.oldest_created_at_utc;
     }
     if let Ok(Some(entry)) = store.latest_sync_success() {
         health.last_ok_at_utc = Some(entry.created_at_utc);

@@ -578,10 +578,12 @@ security impact, and what must be deployed before the next one.
   - `crates/storage/tests/placement_latency.rs`: placement deficits, historical count unchanged without a topology, tiered reads (local 1 ms → regional 5 ms → offsite 245 ms on the paused clock), the round-trip model.
   - TUI test `operator_scope_matches_the_pool_read_preference`.
 - **Security:** tightens quorum (opt-in).
-- **Not covered yet:** other replica counters still count operators, not
-  failure domains: `recovery-key backup` (`apps/cli/src/commands/recovery_key.rs`),
-  `audit` (`audit.rs`), and dashboard finality (`dashboard/finality.rs`).
-  They must adopt `OperatorTopology::independent_replicas` before WP5 ships.
+- **Other replica counters (closed on `feat/wp5-quorum-ack`):** `recovery-key
+  backup` (`apps/cli/src/commands/recovery_key.rs`), `audit` (`audit.rs`,
+  `apply_placement_rule`) and dashboard finality (`dashboard/finality.rs`,
+  `present_and_independent`, which adds an `independent` field) now count
+  failure domains with `OperatorTopology::independent_replicas` under a
+  declared topology. Without one they behave exactly as before.
 - **Rollback:** unset `CIPHERVAULT_OPERATOR_REGIONS` or revert the commit.
 - **Deploy:** nothing (client only).
 
@@ -671,6 +673,74 @@ verified locally only. Results in §4.2.
   - Rollback via `--ack all`.
 - **Security:** the durability window becomes explicit and visible. The placement rules from WP1 are mandatory.
 - **Deploy:** WP3 live.
+- **As built on `feat/wp5-quorum-ack`** (verified locally only):
+  - **Pool:** `MultiOperatorPool::replicate_until_durable` returns a
+    `DurableReplication { receipts, independent, pending }`.
+    - Every operator's whole pipeline runs independently, authentication
+      included. A slow far operator's handshake no longer gates the near
+      ones, as `authenticate_all` does for wait-for-all.
+    - It returns at the first moment `required` verified, read-back
+      receipts sit in distinct off-host failure domains. In-flight
+      pipelines are then dropped and listed in `pending`.
+    - Without a declared topology it refuses with
+      `StorageError::QuorumAckNeedsTopology`.
+    - If the configured operators can never reach `required` domains, it
+      fails before sending anything (`PlacementDeficit`). It also fails as
+      soon as failures make the quorum unreachable, rather than waiting for
+      the last operator.
+  - **Replay safety:** draining replays the full pipeline. Objects pass the
+    proof-of-storage dedup, and the operator treats an exact-duplicate
+    recovery append, head included, as a no-op
+    (`services/operator/src/state/methods_recovery.rs`). Recovery selects the
+    head by ancestry, not log order (`crates/recovery/src/trust.rs`
+    `select_head`), so late offsite heads are harmless. The cost is one extra
+    lease per replay.
+  - **Outbox:** the `offsite_outbox` table (`crates/local-store/src/db/outbox.rs`),
+    created on open with no schema-version bump.
+    - `record_durable_ack` writes the rows and marks the upload completed in
+      one transaction, before `push` prints anything about durability.
+    - Rows protect their snapshot from `prune`.
+    - `supersede_offsite_ancestors` clears an endpoint's older rows once it
+      holds a newer head, mirroring `supersede_pending_ancestors`.
+  - **Push:** `ciphervault push --ack quorum` (default `--ack all`). It bails
+    after the local commit when no topology is declared; the snapshot stays
+    queued.
+    - It prints `RemoteDurable (k/k independent replicas … quorum-first)` and
+      an `Offsite:` line, and records `ack`, `independent_replicas` and
+      `offsite_pending` on `PUSH_OK`.
+    - The audit anchor is **deferred** in this mode, because anchoring waits
+      on every operator. It is still available through
+      `ciphervault agent-log anchor` or any `push --ack all`.
+    - A `push --ack all` also clears superseded outbox rows, so it doubles as
+      the manual catch-up.
+  - **Agent:** `VaultWatcher::drain_offsite_outbox` runs on the existing
+    30 s retry cadence, after `retry_pending_uploads`.
+    - It replays each row to its endpoint alone (a one-operator pool,
+      wait-for-all, no placement rule) and handles at most
+      `OFFSITE_DRAIN_BATCH` = 8 rows per pass.
+    - It logs `OFFSITE_SYNC_OK` with `lag_secs`, and `OFFSITE_DROPPED` for
+      rows whose endpoint is no longer configured.
+  - **TUI:** an `Offsite` line on the overview (`N owed · oldest …`,
+    `retrying` count), amber from 15 minutes and red from 1 hour, shown only
+    while something is owed.
+  - **Tests:** `crates/storage/tests/placement_latency.rs`:
+    - the ack lands at the second-fastest independent domain (80 ms, against
+      2.4 s for wait-for-all, on the paused clock)
+    - one regional down; both regional down
+    - up-front and early placement or quorum deficits
+    - refusal without a topology
+    - an outbox-style replay that completes the pending operator
+
+    Local-store tests cover the atomic ack, survival across a reopen
+    (crash), the prune guard and per-endpoint supersession. There are also a
+    TUI render test and a finality placement test.
+- **Not done or not proven:**
+  - No end-to-end test drives `push --ack quorum` against real operators; it
+    is covered at the pool and store layers.
+  - The agent's own captures still use wait-for-all. Only the drain is new.
+  - The durability window is only as short as the agent's uptime: with no
+    agent running, rows wait for the next agent or a `push --ack all`.
+  - WAN numbers need WP3.
 
 **WP6: Protocol v2, fewer round trips.** Operator plus client. 1–2 weeks.
 - **Files:** `services/operator/src/{lib.rs,handlers.rs,state/*}`; `crates/storage/src/{transport.rs,client.rs,pool.rs}`; `MemoryTransport`; `services/operator/src/swarm/transport.rs` (P2P leg).

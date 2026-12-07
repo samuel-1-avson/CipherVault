@@ -720,6 +720,36 @@ fn render_overview_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
             Span::styled(repl_endpoints, fg(pal::MUTED)),
         ]),
     ];
+    // Offsite replicas a quorum-first push still owes (WP5). Shown only
+    // while something is owed; the lag is never hidden.
+    if let Some(lag) = app.replication.offsite_lag_secs(now) {
+        let color = if lag >= super::app::OFFSITE_LAG_ALARM_SECS {
+            pal::DANGER
+        } else if lag >= super::app::OFFSITE_LAG_WARN_SECS || app.replication.offsite_failed > 0 {
+            pal::WARNING
+        } else {
+            pal::TEXT
+        };
+        let mut spans = vec![
+            Span::styled("Offsite     ", fg(pal::FAINT)),
+            Span::styled(
+                format!(
+                    "{} owed · oldest {}",
+                    app.replication.offsite_owed,
+                    age_label(lag)
+                ),
+                fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if app.replication.offsite_failed > 0 {
+            spans.push(Span::styled("   ·   ", fg(pal::FAINT)));
+            spans.push(Span::styled(
+                format!("{} retrying", app.replication.offsite_failed),
+                fg(pal::WARNING),
+            ));
+        }
+        posture.push(Line::from(spans));
+    }
     if consistent {
         posture.push(Line::from(Span::styled(
             "✓  Fleet posture is consistent across responding operators.",
@@ -4123,6 +4153,32 @@ mod tests {
         assert!(text.contains("BEHIND"), "backlog state missing: {text}");
         assert!(text.contains("2 pending"), "pending count missing: {text}");
         assert!(text.contains("PUSH_OK"), "last sync kind missing: {text}");
+        assert!(
+            !text.contains("Offsite"),
+            "no offsite line while nothing is owed: {text}"
+        );
+    }
+
+    #[test]
+    fn overview_shows_offsite_outbox_lag() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.is_initialized = true;
+        app.load_attempted = true;
+        let now = chrono::Utc::now().timestamp();
+        app.replication.last_ok_at_utc = Some(now - 60);
+        app.replication.last_ok_kind = Some("PUSH_OK".into());
+        app.replication.offsite_owed = 3;
+        app.replication.offsite_failed = 1;
+        app.replication.offsite_oldest_at_utc = Some(now - 20 * 60);
+        assert_eq!(
+            app.replication.offsite_lag_secs(now),
+            Some(20 * 60),
+            "lag counts from the oldest queued row"
+        );
+        let text = drawn_text(&mut app, 140, 44);
+        assert!(text.contains("Offsite"), "offsite line missing: {text}");
+        assert!(text.contains("3 owed"), "owed count missing: {text}");
+        assert!(text.contains("1 retrying"), "failed rows missing: {text}");
     }
 
     #[test]
