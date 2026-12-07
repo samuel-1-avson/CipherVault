@@ -886,6 +886,17 @@ security impact, and what must be deployed before the next one.
 - **Acceptance:** two sites in distinct failure domains (different providers, or same provider in distinct metros). **Threshold re-derived by WP10 (§4.5) — an input for the owner's provider and budget decision:** r p95 ≤ ~7 ms keeps the 100 ms resident-ack SLO reachable; r p95 ≤ 25 ms (the previous figure) only supports the interim 400 ms SLO (CLI cold path needs ≤ ~18 ms for that). State which SLO the chosen sites are being bought for when accepting them.
 - **Needs from the owner:** choice of providers and budget. Temporary endpoints need cloud credentials, which this session does not have.
 - **Deploy:** throwaway test endpoints only.
+- **Measured 2026-12-07 (temporary GCP e2-micro endpoints running the
+  pinned operator binary, created and deleted the same day):** warm
+  RTT from this workstation was Madrid 141 ms (p95 161, ping avg 136),
+  Johannesburg 136/231 (ping 131, jittery), Paris 151/177, London
+  159/183, Frankfurt 162/190. **No GCP region comes close to either
+  acceptance threshold from here** — a GCP-only regional pair would
+  put the resident quorum ack at roughly 0.85–1.0 s, beating today's
+  ack-all but missing both the 400 ms interim and the 100 ms SLO.
+  Meeting either threshold needs non-GCP hosting near the user (local
+  or regional providers) or accepting the higher latency as the
+  interim. Owner decision pending; no endpoints were kept.
 
 **WP3: Regional operator pair.** Infrastructure. 2–3 days.
 - **Files:** `scripts/gcp/deploy-operators.sh` (or the chosen provider's equivalent) plus R5c rollout, a Caddy config with ACME, `scripts/gcp/mesh-node.sh`, `scripts/gcp/set-operator-flags.py` (witness), `docs/OPERATOR_PLAYBOOKS.md`.
