@@ -77,7 +77,7 @@ libp2p = { version = "0.57", default-features = false, features = ["tokio", "tcp
 # Ratatui 0.30 resolves a patched lru release. Keep optional features minimal;
 # its 0.28 backend matches the CLI's existing event API.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_28"] }
-crossterm = { version = "0.28", features = ["event-stream"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
 
 # Internal workspace crates
 ciphervault-crypto = { path = "crates/crypto" }
