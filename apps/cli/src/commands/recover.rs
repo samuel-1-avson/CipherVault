@@ -18,6 +18,7 @@ use ciphervault_local_store::LocalVaultStore;
 use ciphervault_recovery::{ApprovalChallenge, OfflineRecoveryKit, SignedApprovalReceipt};
 use ciphervault_snapshot::restore_snapshot;
 use ciphervault_storage::invites::{InviteApproval, InviteRequest, JoinInvite};
+use ciphervault_storage::pool::DEFAULT_FETCH_CONCURRENCY;
 use ciphervault_storage::{MultiOperatorPool, OperatorClient, StorageError};
 
 use crate::util::{
@@ -504,8 +505,10 @@ pub(crate) async fn cmd_recover(request: RecoveryRequest) -> Result<()> {
         manifest.files.len()
     );
 
-    // Download required chunk objects from surviving operators
-    let mut all_chunks = Vec::new();
+    // Download required chunk objects from surviving operators, several at
+    // once (WP7). Any chunk that no operator serves with a matching digest
+    // fails the recovery; a chunk shared by several files is fetched once.
+    let mut chunk_cids = Vec::new();
     for file in &manifest.files {
         if file.is_deleted {
             continue;
@@ -513,10 +516,16 @@ pub(crate) async fn cmd_recover(request: RecoveryRequest) -> Result<()> {
         for cid_bytes in &file.chunk_cids {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(cid_bytes);
-            let chunk_bytes = pool.fetch_object_from_any(&arr).await?;
-            let chunk: ChunkWireObject = from_canonical_cbor(&chunk_bytes)?;
-            all_chunks.push(chunk);
+            chunk_cids.push(arr);
         }
+    }
+    let mut all_chunks = Vec::with_capacity(chunk_cids.len());
+    for (_, chunk_bytes) in pool
+        .fetch_objects_from_any(&chunk_cids, DEFAULT_FETCH_CONCURRENCY)
+        .await?
+    {
+        let chunk: ChunkWireObject = from_canonical_cbor(&chunk_bytes)?;
+        all_chunks.push(chunk);
     }
 
     println!(

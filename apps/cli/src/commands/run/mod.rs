@@ -16,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 use ciphervault_format::{from_canonical_cbor, ChunkWireObject, SnapshotManifest};
 use ciphervault_local_store::LocalVaultStore;
 use ciphervault_snapshot::{decrypt_snapshot, DecryptedFile};
+use ciphervault_storage::pool::DEFAULT_FETCH_CONCURRENCY;
 
 use super::scope::{
     api_get, checked_json, echo_scope, http_client, resolve_endpoint, resolve_scope, resolve_token,
@@ -606,8 +607,13 @@ pub(crate) async fn load_snapshot_bundle(
         let operators = get_configured_operators();
         if !operators.is_empty() {
             let pool = configured_operator_pool(operators);
-            for cid in &missing_cids {
-                if let Ok(bytes) = pool.fetch_object_from_any(cid).await {
+            // Fetched concurrently (WP7). Misses are tolerated here only so
+            // the error below can report how many chunks are still missing.
+            for (_, fetched) in pool
+                .fetch_each_object_from_any(&missing_cids, DEFAULT_FETCH_CONCURRENCY)
+                .await
+            {
+                if let Ok(bytes) = fetched {
                     if let Ok(chunk) = from_canonical_cbor::<ChunkWireObject>(&bytes) {
                         chunks.push(chunk);
                     }

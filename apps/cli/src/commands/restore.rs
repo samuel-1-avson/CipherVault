@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use ciphervault_format::{from_canonical_cbor, ChunkWireObject, SnapshotManifest, SnapshotRecord};
 use ciphervault_snapshot::{decrypt_snapshot, restore_snapshot};
+use ciphervault_storage::pool::DEFAULT_FETCH_CONCURRENCY;
 
 use crate::util::{
     configured_operator_pool, get_configured_operators, get_vault_store, resolve_hardware_token,
@@ -816,14 +817,30 @@ pub(crate) async fn cmd_pull(dry_run: bool, force: bool) -> Result<()> {
         .filter_map(|c| c.compute_cid().ok().map(|cid| (cid, c)))
         .collect();
 
+    // Fetch the chunks this store lacks concurrently (WP7); one chunk that
+    // no operator serves with a matching digest fails the whole pull.
+    let remote_cids: Vec<[u8; 32]> = missing_cids
+        .iter()
+        .filter(|cid| !local_chunk_map.contains_key(*cid))
+        .copied()
+        .collect();
+    let mut remote_chunks = std::collections::HashMap::with_capacity(remote_cids.len());
+    for (cid, chunk_bytes) in pool
+        .fetch_objects_from_any(&remote_cids, DEFAULT_FETCH_CONCURRENCY)
+        .await?
+    {
+        let chunk: ChunkWireObject = from_canonical_cbor(&chunk_bytes)?;
+        remote_chunks.insert(cid, chunk);
+    }
+
     for cid in &missing_cids {
-        if let Some(local_c) = local_chunk_map.get(cid) {
-            all_chunks.push(local_c.clone());
-        } else {
-            let chunk_bytes = pool.fetch_object_from_any(cid).await?;
-            let chunk: ChunkWireObject = from_canonical_cbor(&chunk_bytes)?;
-            all_chunks.push(chunk);
-        }
+        let chunk = match local_chunk_map.get(cid) {
+            Some(local_c) => local_c.clone(),
+            None => remote_chunks
+                .remove(cid)
+                .with_context(|| format!("Chunk {} was not fetched", hex::encode(cid)))?,
+        };
+        all_chunks.push(chunk);
     }
 
     // Atomically restore the updated files into the current workspace

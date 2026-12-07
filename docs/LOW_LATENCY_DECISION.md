@@ -34,7 +34,9 @@
    a declared topology, a same-host replica never counts and one failure domain
    counts once. Without a declared topology, behaviour is unchanged. It is not
    a latency win by itself. It is the safety prerequisite for quorum-first
-   acknowledgement (WP5), which is the change that cuts write latency.
+   acknowledgement (WP5), which is the change that cuts write latency. The
+   branch also fetches missing chunks for `pull`, `recover` and `run` eight
+   at a time instead of one at a time (WP7).
 5. **The prompt's example SLO "push ack p95 < 100 ms" is revised.** A real
    3-replica push between operators on this machine's loopback already
    takes 56 ms at p50 and 72 ms at p95 in a release build (§4.1). That cost
@@ -247,9 +249,10 @@ v2 counts; loopback timings are in §4.3. No WAN push was run.
     all 3 loopback operators.
   - **Not measured** over the WAN.
 - **`pull`/`restore`/`recover`/`run`.** Serve chunks from the local store
-  first. A missing chunk is fetched one CID at a time (`restore.rs` 819–827,
-  `run/mod.rs` 609–615), so N missing chunks cost N round trips. Each fetch
-  races every operator, so egress is three times the data.
+  first. A missing chunk was fetched one CID at a time (`cmd_pull` in
+  `restore.rs`, `recover.rs`, `run/mod.rs`), so N missing chunks cost N
+  round trips. WP7 (this branch) fetches them eight at a time: ⌈N/8⌉. Each
+  fetch still races every operator, so egress is three times the data.
 - **The primary workstation's own reads do not touch operators.**
   `ciphervault run` decrypts from the local store when the chunks are present.
   The remote read path matters for status, for a second device, and for
@@ -1237,12 +1240,34 @@ verified locally only. Measurements in §4.5.
   fallback tests. This suite is the acceptance run to point at real
   WP3 endpoints before any default flips (§10).
 
-**WP7: Parallel chunk fetch for `pull`/`restore`/`recover`/`run`.** Client. 1 day.
-- **Files:** `apps/cli/src/commands/{restore.rs,recover.rs,run/mod.rs}` (bounded `FuturesUnordered`).
-- **Effect:** N to ⌈N/c⌉ round trips for missing chunks.
-- **Tests:** `DelayTransport` paused-clock test; a digest mismatch still fails the restore.
-- **Security:** none. Every chunk stays digest-verified.
-- **Deploy:** nothing.
+**WP7: Parallel chunk fetch for `pull`/`recover`/`run`.** Client. **Done in this branch.**
+- **Files and APIs:**
+  - `crates/storage/src/pool.rs`:
+    - `MultiOperatorPool::fetch_objects_from_any(cids, concurrency)` is all or nothing.
+    - `fetch_each_object_from_any` returns one outcome per CID.
+    - Both run a bounded `FuturesUnordered` window. `DEFAULT_FETCH_CONCURRENCY` is 8, clamped to 1–32.
+    - Each object still goes through `fetch_object_from_any`, so the nearby-tier preference and the per-copy digest check are unchanged.
+    - Results come back once per distinct CID, in request order, whatever order the reads finish in.
+  - `apps/cli/src/commands/restore.rs` (`cmd_pull`) and `recover.rs` use `fetch_objects_from_any`. One chunk that no operator serves with a matching digest still fails the whole pull or recovery. `restore` reads only the local store and is unchanged.
+  - `apps/cli/src/commands/run/mod.rs` uses `fetch_each_object_from_any`, so `run` still reports how many chunks are missing.
+- **Effect:** N missing chunks cost ⌈N/8⌉ round trips instead of N. For example, 40 chunks at 240 ms drop from 9.6 s to 1.2 s (model). `recover` now fetches a chunk shared by several files once instead of once per file.
+- **Tests** (`crates/storage/tests/placement_latency.rs`, paused clock):
+  - `missing_chunks_cost_ceil_n_over_c_round_trips`: 40 chunks at 240 ms take exactly 40, 14, 5 and 2 round trips at concurrency 1, 3, 8 and 32. Concurrency 0 acts as 1 and 64 as 32. Repeated CIDs are fetched once.
+  - `batch_fetch_keeps_nearby_reads_and_request_order`: chunks with a local copy finish in 1 ms. A mixed batch returns in request order even though its reads finish out of order.
+  - `one_missing_or_corrupted_chunk_fails_the_whole_fetch`:
+    - A corrupted only copy fails the batch in its first window, and the error names the CID.
+    - A missing chunk fails the batch the same way.
+    - A good copy on another operator still wins over a corrupted one.
+    - The tolerant variant reports exactly the bad CID.
+  - Unit test `batch_fetch_order_is_first_appearance_without_duplicates` in `pool.rs`.
+- **Security:** nothing new. Every copy is still digest-checked, and a partial pull or recovery is still impossible.
+- **Not covered: operator rate limits.**
+  - The operator's per-client flood guard defaults to 600 requests a minute (`CIPHERVAULT_HTTP_RATE_LIMIT_PER_MIN`, `services/operator/src/lib.rs`), and every fetch races every operator.
+  - At 240 ms the old loop made at most about 250 object reads a minute. Eight at a time can reach about 2,000.
+  - So a pull or recovery with more than about 600 missing chunks can get 429 responses within a minute. The GET retry (3 attempts, 100 + 200 ms backoff) does not wait out the window, so such a batch fails as a whole where the slow loop finished.
+  - Before large restores rely on this, lower the concurrency or pace by `Retry-After`.
+- **Not measured:** WAN wall time. The CLI's reqwest client has no `http2` feature, so the first window opens up to 8 new connections per operator, a one-time cost of about 2 extra round trips (TCP and TLS). WP4's HTTP/2 removes that.
+- **Deploy:** nothing (client only).
 
 **WP8: Operational hygiene.** Infra and docs. Half a day.
 - Reconcile the deployed Caddyfile with the repository.
