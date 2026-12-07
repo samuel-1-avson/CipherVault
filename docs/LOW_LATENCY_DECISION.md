@@ -678,10 +678,15 @@ So WP2's "r p95 ≤ 25 ms" acceptance is consistent with the interim
 about 7 ms and a resident (agent) push path; a cold CLI process
 cannot meet 100 ms at any r on this hardware. §5 and §9 WP2 are
 updated accordingly; choosing between those thresholds is the
-owner's provider/budget decision. The Linux matrix was not run:
-the container route needs package downloads (`apt`) that WP10's
-constraints reserve for owner approval, and the shared-semaphore
-artefact above is process topology, not platform.
+owner's provider/budget decision. A later Linux run of the same
+matrix (Docker-on-WSL2, with the owner's approval for the container
+package downloads) agrees where it is clean — resident ack-all flat
+(1473–1552 ms), resident v2 quorum at RTT 2–5 ms p50 73–85 ms — and
+shows the same quorum-tail contamination, confirming it as process
+topology, not platform; its CLI floors are container-bound and not
+representative. It also caught a real harness portability bug: the
+in-process drain silently relied on a host-provisioned keystore,
+absent in a clean container (fixed on top of WP10).
 
 ## 5. Decision: topology and SLOs
 
@@ -1235,9 +1240,11 @@ verified locally only. Measurements in §4.5.
   acceptance is split accordingly (§9 WP2, §5).
 - **Not proven:** everything is emulated — no TLS, DNS, loss,
   congestion, strict-auth or e2-micro measurement; the Linux matrix
-  was not run (container route needs package downloads, an owner OK);
-  mixed v1/v2 operators under latency (case (g)) rely on the existing
-  fallback tests. This suite is the acceptance run to point at real
+  ran once in Docker-on-WSL2 after WP10 (correctness green after a
+  keystore-provisioning fix to the harness; matrix consistent with
+  Windows where clean, CLI floors container-bound); mixed v1/v2
+  operators under latency (case (g)) rely on the existing fallback
+  tests. This suite is the acceptance run to point at real
   WP3 endpoints before any default flips (§10).
 
 **WP7: Parallel chunk fetch for `pull`/`recover`/`run`.** Client. **Done in this branch.**
