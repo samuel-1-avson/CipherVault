@@ -39,7 +39,7 @@ ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "ze
 ml-kem = { version = "0.3.4", default-features = false, features = ["alloc", "zeroize"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 blake2 = "0.11"
-sha2 = "0.10"
+sha2 = "0.11"
 hkdf = "0.12"
 argon2 = "0.5"
 rand = "0.8"
