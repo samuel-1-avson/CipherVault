@@ -225,7 +225,7 @@ async fn test_proof_of_storage_readback_bandwidth_reduction() {
 
     // 2. Proof-of-Storage Challenge (Bandwidth-Optimized Readback)
     let mut nonce = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut nonce);
     let expected_proof = ciphervault_storage::compute_pos_proof(&cid, &nonce, &chunk_bytes);
 
     let start_pos = Instant::now();

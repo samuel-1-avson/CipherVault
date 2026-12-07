@@ -1,5 +1,5 @@
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
-use rand::RngCore;
+use rand::Rng;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -19,7 +19,7 @@ impl RecoverySecret {
     /// Generates a fresh random 32-byte recovery secret from the OS CSPRNG.
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         Self(bytes)
     }
 
@@ -93,7 +93,7 @@ pub struct VaultEpochKey([u8; 32]);
 impl VaultEpochKey {
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         Self(bytes)
     }
 
@@ -134,7 +134,7 @@ pub struct FileVersionKey([u8; 32]);
 impl FileVersionKey {
     pub fn generate() -> Self {
         let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         Self(bytes)
     }
 

@@ -13,7 +13,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use colored::Colorize;
-use rand::RngCore;
+use rand::Rng;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ use crate::util::{DB_FILE, VAULT_DIR};
 
 fn random_32() -> [u8; 32] {
     let mut out = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut out);
+    rand::rng().fill_bytes(&mut out);
     out
 }
 

@@ -6,7 +6,7 @@
 //! open failure — wrong passphrase, tampering, truncation, unknown version —
 //! surfaces identically so callers cannot oracle one cause from another.
 
-use rand::RngCore;
+use rand::Rng;
 use zeroize::Zeroizing;
 
 use crate::aead::{decrypt_with_nonce, encrypt_with_nonce, NONCE_SIZE, TAG_SIZE};
@@ -32,7 +32,7 @@ pub fn seal_passphrase_backup(passphrase: &[u8], plaintext: &[u8]) -> Result<Vec
     }
     let salt = generate_salt();
     let mut nonce = [0u8; NONCE_SIZE];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let key = Zeroizing::new(derive_key_from_password(passphrase, &salt)?);
     let mut header = Vec::with_capacity(BACKUP_HEADER_LEN);
     header.extend_from_slice(BACKUP_MAGIC);

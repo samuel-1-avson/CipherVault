@@ -6,7 +6,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use colored::Colorize;
-use rand::RngCore;
+use rand::Rng;
 
 use crate::util::get_vault_store;
 
@@ -758,7 +758,7 @@ fn fresh_anchor_salt(
                 "warning".yellow()
             );
             let mut s = [0u8; 32];
-            rand::thread_rng().fill_bytes(&mut s);
+            rand::rng().fill_bytes(&mut s);
             s
         }
     }

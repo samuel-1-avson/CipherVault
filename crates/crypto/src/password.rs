@@ -1,5 +1,5 @@
 use argon2::{Algorithm, Argon2, Params, Version};
-use rand::RngCore;
+use rand::Rng;
 
 use crate::error::CryptoError;
 
@@ -28,7 +28,7 @@ pub fn derive_key_from_password(
 /// Generates a fresh random salt for Argon2id.
 pub fn generate_salt() -> [u8; ARGON2_SALT_LEN] {
     let mut salt = [0u8; ARGON2_SALT_LEN];
-    rand::thread_rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut salt);
     salt
 }
 

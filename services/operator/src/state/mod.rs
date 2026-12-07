@@ -1,6 +1,6 @@
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};

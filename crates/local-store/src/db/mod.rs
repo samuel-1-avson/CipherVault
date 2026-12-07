@@ -1,5 +1,5 @@
 use ed25519_dalek::SigningKey;
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -547,7 +547,7 @@ impl LocalVaultStore {
         let qp_signing = if genesis.version == ciphervault_format::PROTOCOL_VERSION_PQ {
             let seed = device_pq_seed.unwrap_or_else(|| {
                 let mut seed = [0u8; 32];
-                rand::thread_rng().fill_bytes(&mut seed);
+                rand::rng().fill_bytes(&mut seed);
                 seed
             });
             let protected_seed = Zeroizing::new(crate::keyring::protect_secret(&seed)?);
@@ -909,7 +909,7 @@ impl LocalVaultStore {
         }
 
         let mut file_id = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut file_id);
+        rand::rng().fill_bytes(&mut file_id);
 
         self.conn.execute(
             "INSERT INTO tracked_files (relative_path, file_id) VALUES (?1, ?2)",

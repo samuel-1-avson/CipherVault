@@ -38,7 +38,7 @@ use ciphervault_translog::note::{Ed25519NoteVerifier, MAX_NOTE_SIZE};
 use ciphervault_translog::witness::{
     encode_cosignatures, AddCheckpointRequest, WitnessError, WitnessedTree, MAX_PROOF_LINES,
 };
-use rand::RngCore as _;
+use rand::Rng as _;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -198,7 +198,7 @@ fn load_or_create_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>, WitnessStoreE
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut seed = Zeroizing::new([0u8; 32]);
-            rand::rngs::OsRng.fill_bytes(seed.as_mut());
+            rand::rng().fill_bytes(seed.as_mut());
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]

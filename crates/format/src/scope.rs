@@ -7,7 +7,7 @@
 //! UUIDv7-layout values; human handles (slugs, secret names) are validated
 //! display keys with zero authorization authority.
 
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
@@ -47,7 +47,7 @@ fn new_v7_id() -> [u8; 16] {
         })
         .unwrap_or(0);
     let mut out = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut out);
+    rand::rng().fill_bytes(&mut out);
     out[0..6].copy_from_slice(&unix_ms.to_be_bytes()[2..8]);
     out[6] = (out[6] & 0x0f) | 0x70;
     out[8] = (out[8] & 0x3f) | 0x80;

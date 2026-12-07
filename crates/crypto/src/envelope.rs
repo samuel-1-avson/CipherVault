@@ -8,7 +8,7 @@
 //! development and small deployments; KMS/HSM providers plug in here once
 //! provider dependencies are available).
 
-use rand::RngCore;
+use rand::Rng;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::aead::{decrypt_with_nonce, encrypt_with_nonce, KEY_SIZE, NONCE_SIZE, TAG_SIZE};
@@ -47,7 +47,7 @@ impl DataEncryptionKey {
     /// Generates a fresh random DEK from the OS CSPRNG.
     pub fn generate() -> Self {
         let mut bytes = [0u8; KEY_SIZE];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        rand::rng().fill_bytes(&mut bytes);
         Self(bytes)
     }
 
@@ -76,7 +76,7 @@ pub fn seal_secret_value(
     aad: &[u8],
 ) -> Result<SealedSecret, CryptoError> {
     let mut nonce = [0u8; NONCE_SIZE];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let ciphertext = encrypt_with_nonce(dek.as_bytes(), &nonce, plaintext, aad)?;
     Ok(SealedSecret { nonce, ciphertext })
 }
@@ -137,7 +137,7 @@ impl LocalKekService {
 impl KeyWrappingService for LocalKekService {
     fn wrap_dek(&self, dek: &DataEncryptionKey) -> Result<WrappedDek, CryptoError> {
         let mut nonce = [0u8; NONCE_SIZE];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let blob = encrypt_with_nonce(&self.kek, &nonce, dek.as_bytes(), &self.wrap_aad())?;
         Ok(WrappedDek {
             kek_id: self.kek_id.clone(),

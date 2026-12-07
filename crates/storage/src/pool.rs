@@ -697,7 +697,7 @@ impl MultiOperatorPool {
                 let info = info.clone();
                 async move {
                     let mut challenge_nonce = [0u8; 32];
-                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut challenge_nonce);
+                    rand::Rng::fill_bytes(&mut rand::rng(), &mut challenge_nonce);
                     let expected_proof = crate::compute_pos_proof(cid, &challenge_nonce, data);
 
                     let already_present = match client
@@ -757,7 +757,7 @@ impl MultiOperatorPool {
                 let info = info.clone();
                 async move {
                     let mut nonce = [0u8; 32];
-                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+                    rand::Rng::fill_bytes(&mut rand::rng(), &mut nonce);
                     let expected_proof = crate::compute_pos_proof(cid, &nonce, data);
 
                     let verified = match client.challenge_object_pos(token, cid, &nonce).await {

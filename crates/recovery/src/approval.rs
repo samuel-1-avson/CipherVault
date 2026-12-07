@@ -5,7 +5,7 @@
 
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RecoveryError;
@@ -42,8 +42,8 @@ impl ApprovalChallenge {
     ) -> Self {
         let mut id_bytes = [0u8; 16];
         let mut nonce_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut id_bytes);
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        rand::rng().fill_bytes(&mut id_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
 
         let now = Utc::now().timestamp() as u64;
         Self {

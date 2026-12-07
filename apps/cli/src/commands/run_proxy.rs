@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use base64::Engine as _;
 use futures_util::stream;
-use rand::RngCore;
+use rand::Rng;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -284,7 +284,7 @@ pub(crate) fn parse_proxy_upstream_spec(
 
 fn new_placeholder() -> String {
     let mut bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     format!("cv-proxy-{}", hex::encode(bytes))
 }
 

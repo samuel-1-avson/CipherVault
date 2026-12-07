@@ -2,13 +2,13 @@ use std::fs;
 use std::process::Command;
 
 use ciphervault_account::AccountState;
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{params, Connection};
 
 #[test]
 fn offline_commands_recover_an_isolated_copy_and_never_bind_http() {
     let mut nonce = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let root = std::env::temp_dir()
         .canonicalize()
         .unwrap()

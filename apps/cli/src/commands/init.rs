@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use colored::Colorize;
-use rand::RngCore;
+use rand::Rng;
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -93,7 +93,7 @@ pub(crate) async fn cmd_init(
     println!("{}", "Initializing new CipherVault...".bold().green());
 
     let mut vault_id = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut vault_id);
+    rand::rng().fill_bytes(&mut vault_id);
 
     let recovery_secret = RecoverySecret::generate();
     let recovery_sk = recovery_secret.derive_recovery_signing_key()?;
@@ -135,7 +135,7 @@ pub(crate) async fn cmd_init(
         created_at_utc: Utc::now().timestamp() as u64,
         creation_nonce: {
             let mut n = vec![0u8; 32];
-            rand::thread_rng().fill_bytes(&mut n);
+            rand::rng().fill_bytes(&mut n);
             n
         },
         signature: Vec::new(),
@@ -173,7 +173,7 @@ pub(crate) async fn cmd_init(
     };
 
     let mut device_id = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut device_id);
+    rand::rng().fill_bytes(&mut device_id);
 
     let initial_epoch_key = VaultEpochKey::generate();
 
@@ -213,7 +213,7 @@ pub(crate) async fn cmd_init(
         vault_id: vault_id.to_vec(),
         certificate_id: {
             let mut cid = vec![0u8; 32];
-            rand::thread_rng().fill_bytes(&mut cid);
+            rand::rng().fill_bytes(&mut cid);
             cid
         },
         device_signing_pk: device_pq

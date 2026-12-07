@@ -1,6 +1,6 @@
 //! Dashboard UI server mode, sessions, capabilities and context.
 
-use rand::RngCore;
+use rand::Rng;
 use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -56,7 +56,7 @@ pub(crate) fn set_private_ui_bootstrap_token(token: Option<String>) {
 
 pub(crate) fn init_private_ui_bootstrap_token() -> String {
     let mut token_bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+    rand::rng().fill_bytes(&mut token_bytes);
     let token = hex::encode(token_bytes);
     set_private_ui_bootstrap_token(Some(token.clone()));
     token
@@ -84,7 +84,7 @@ pub(crate) fn constant_time_str_eq(a: &str, b: &str) -> bool {
 
 pub(crate) fn new_private_ui_session(_vault_binding: Option<String>) -> PrivateUiSessionState {
     let mut token_bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+    rand::rng().fill_bytes(&mut token_bytes);
     PrivateUiSessionState {
         token: hex::encode(token_bytes),
         // This token protects the loopback browser session. Selected workspace

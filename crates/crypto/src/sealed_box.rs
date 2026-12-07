@@ -1,7 +1,7 @@
 use blake2::{Blake2b512, Digest};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use rand::Rng;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -36,7 +36,7 @@ fn derive_box_seal_key_and_nonce(
 /// Output: `[ephemeral_public_key (32 bytes) || ciphertext + tag]`.
 pub fn seal_box(recipient_pk: &X25519PublicKey, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let mut ephemeral_bytes = Zeroizing::new([0u8; 32]);
-    rand::thread_rng().fill_bytes(ephemeral_bytes.as_mut());
+    rand::rng().fill_bytes(ephemeral_bytes.as_mut());
     let ephemeral_sk = X25519StaticSecret::from(*ephemeral_bytes);
     let ephemeral_pk = X25519PublicKey::from(&ephemeral_sk);
 

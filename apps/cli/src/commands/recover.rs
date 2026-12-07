@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use colored::Colorize;
 use ed25519_dalek::SigningKey;
-use rand::RngCore;
+use rand::Rng;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -659,9 +659,9 @@ fn rebuild_store_after_recovery(
     }
 
     let mut device_id = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut device_id);
+    rand::rng().fill_bytes(&mut device_id);
     let mut certificate_id = vec![0u8; 32];
-    rand::thread_rng().fill_bytes(&mut certificate_id);
+    rand::rng().fill_bytes(&mut certificate_id);
     let device_sk = generate_signing_key();
     let store = LocalVaultStore::open(&db_path)?;
     let device_pq = store.init_vault_pq_at_epoch(

@@ -7,7 +7,7 @@
 use crate::keyring::{protect_secret, unprotect_secret};
 use ciphervault_crypto::signatures::sign_with_domain;
 use ed25519_dalek::SigningKey;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -181,7 +181,7 @@ impl AccountStore {
         }
 
         let mut seed = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(seed.as_mut());
+        rand::rng().fill_bytes(seed.as_mut());
         let signing_key = SigningKey::from_bytes(&seed);
         let public_key_hex = hex::encode(signing_key.verifying_key().as_bytes());
         let digest = Sha256::digest(signing_key.verifying_key().as_bytes());
@@ -439,7 +439,7 @@ impl AccountStore {
         }
         let now = now_utc();
         let mut token = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut token);
+        rand::rng().fill_bytes(&mut token);
         let token_hash_hex = hex::encode(Sha256::digest(token));
         let session = PersistedSession {
             account_id: self.record.account_id.clone(),

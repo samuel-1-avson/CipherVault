@@ -8,7 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use rand::RngCore;
+use rand::Rng;
 use ring::aead;
 use ring::hmac;
 use rusqlite::{params, OptionalExtension};
@@ -52,7 +52,7 @@ pub enum TotpError {
 
 pub fn generate_secret() -> Vec<u8> {
     let mut secret = vec![0u8; SECRET_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut secret);
+    rand::rng().fill_bytes(&mut secret);
     secret
 }
 
@@ -191,7 +191,7 @@ pub(crate) fn encrypt_totp_secret(secret: &[u8]) -> Result<String, AccountServic
         .map_err(|_| AccountServiceError::Invalid("unable to initialize TOTP key".into()))?;
     let key = aead::LessSafeKey::new(key);
     let mut nonce = [0u8; TOTP_NONCE_BYTES];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let mut payload = secret.to_vec();
     key.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),

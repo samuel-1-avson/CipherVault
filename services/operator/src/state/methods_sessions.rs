@@ -359,8 +359,8 @@ impl OperatorState {
         }
         let mut id_bytes = [0u8; 16];
         let mut nonce_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut id_bytes);
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        rand::rng().fill_bytes(&mut id_bytes);
+        rand::rng().fill_bytes(&mut nonce_bytes);
 
         let challenge_id = hex::encode(id_bytes);
         let nonce_hex = hex::encode(nonce_bytes);
@@ -501,7 +501,7 @@ impl OperatorState {
 
         // Generate session token
         let mut token_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut token_bytes);
+        rand::rng().fill_bytes(&mut token_bytes);
         let token = hex::encode(token_bytes);
         let token_exp = now + 3600; // 1 hour
 

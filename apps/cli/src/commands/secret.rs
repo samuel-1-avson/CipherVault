@@ -7,7 +7,7 @@
 //! `secret get`, which emits the bare value for piping.
 
 use anyhow::{bail, Context, Result};
-use rand::RngCore;
+use rand::Rng;
 use std::io::{IsTerminal, Read};
 use zeroize::Zeroizing;
 
@@ -87,7 +87,7 @@ fn secret_value(flag: Option<&str>, stdin: bool, what: &str) -> Result<Zeroizing
 
 fn random_idempotency_key() -> String {
     let mut bytes = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

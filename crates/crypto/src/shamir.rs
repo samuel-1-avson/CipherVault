@@ -6,7 +6,7 @@
 //! Any subset of M shares can reconstruct the original secret, while any subset of
 //! M - 1 or fewer shares reveals zero information about the secret.
 
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -148,7 +148,7 @@ pub fn split_secret(
     }
 
     let mut shares_data: Vec<[u8; 32]> = vec![[0u8; 32]; total_shares as usize];
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
 
     // For each byte position in the 32-byte secret:
     for byte_idx in 0..32 {
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn test_shamir_3_of_5_reconstruction() {
         let mut original_secret = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut original_secret);
+        rand::rng().fill_bytes(&mut original_secret);
 
         let shares = split_secret(&original_secret, 3, 5).unwrap();
         assert_eq!(shares.len(), 5);

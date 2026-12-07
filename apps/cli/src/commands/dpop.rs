@@ -20,7 +20,7 @@
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rand::RngCore;
+use rand::Rng;
 
 /// Environment variable carrying the DPoP seed (hex or `@path`).
 pub(crate) const DPOP_KEY_ENV: &str = "CIPHERVAULT_DPOP_KEY";
@@ -71,7 +71,7 @@ impl DpopSigner {
             .context("system clock before epoch")?
             .as_secs();
         let mut nonce = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let mut message = Vec::with_capacity(8 + nonce.len() + jti.len() + tenant_id.len());
         message.extend_from_slice(&now.to_be_bytes());
         message.extend_from_slice(&nonce);

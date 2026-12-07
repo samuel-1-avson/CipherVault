@@ -1,6 +1,6 @@
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
-use rand::RngCore;
+use rand::Rng;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -268,7 +268,7 @@ pub fn create_snapshot_with_signer_and_write_version(
     }
 
     let mut snapshot_id = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut snapshot_id);
+    rand::rng().fill_bytes(&mut snapshot_id);
 
     let manifest = SnapshotManifest {
         version: PROTOCOL_VERSION,

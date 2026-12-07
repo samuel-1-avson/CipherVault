@@ -1,6 +1,6 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use rand::Rng;
 
 use crate::error::CryptoError;
 
@@ -43,7 +43,7 @@ pub fn encrypt_chunk(
     aad: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let mut nonce = [0u8; NONCE_SIZE];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
 
     encrypt_chunk_with_nonce(key, &nonce, plaintext, aad)
 }
