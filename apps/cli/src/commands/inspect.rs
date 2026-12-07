@@ -176,6 +176,13 @@ struct WatcherSyncJson {
     oldest_pending_at_utc: Option<i64>,
     last_error: Option<String>,
     last_watcher_attempt: Option<WatcherSyncAttemptJson>,
+    /// Quorum-acked snapshots still owed to offsite operators (WP5
+    /// outbox rows). Zeros when no quorum ack is outstanding.
+    offsite_pending: u64,
+    offsite_snapshots: u64,
+    offsite_endpoints: u64,
+    offsite_failed: u64,
+    offsite_oldest_at_utc: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -358,12 +365,28 @@ fn build_watcher_health(
         last_change_detected_at_utc: trusted.as_ref().and_then(|r| r.last_change_detected_at_utc),
         last_capture,
         last_error,
-        sync: WatcherSyncJson {
-            pending: sync_health.pending,
-            failed: sync_health.failed,
-            oldest_pending_at_utc: sync_health.oldest_pending_at_utc,
-            last_error: sync_health.last_error.clone(),
-            last_watcher_attempt,
+        sync: {
+            let offsite = store.offsite_outbox_summary().unwrap_or(
+                ciphervault_local_store::OffsiteOutboxSummary {
+                    entries: 0,
+                    snapshots: 0,
+                    endpoints: 0,
+                    failed_entries: 0,
+                    oldest_created_at_utc: None,
+                },
+            );
+            WatcherSyncJson {
+                pending: sync_health.pending,
+                failed: sync_health.failed,
+                oldest_pending_at_utc: sync_health.oldest_pending_at_utc,
+                last_error: sync_health.last_error.clone(),
+                last_watcher_attempt,
+                offsite_pending: offsite.entries,
+                offsite_snapshots: offsite.snapshots,
+                offsite_endpoints: offsite.endpoints,
+                offsite_failed: offsite.failed_entries,
+                offsite_oldest_at_utc: offsite.oldest_created_at_utc,
+            }
         },
         remote_verification,
     })

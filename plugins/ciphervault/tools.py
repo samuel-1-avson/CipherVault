@@ -312,6 +312,13 @@ def _watcher_summary(health):
     sync = health["sync"]
     if sync["pending"] or sync["failed"]:
         lines.append(f"Upload queue: {sync['pending']} pending, {sync['failed']} failed.")
+    if sync.get("offsite_pending"):
+        lines.append(
+            f"Offsite outbox: {sync['offsite_pending']} replication(s) owed across "
+            f"{sync.get('offsite_endpoints') or 0} operator(s)"
+            + (f", {sync['offsite_failed']} last attempt(s) failed." if sync.get("offsite_failed") else ".")
+            + " The quorum ack already returned durable; the watcher drains the rest."
+        )
     attempt = sync["last_watcher_attempt"]
     if attempt:
         lines.append(f"Last watcher sync attempt: {attempt['outcome']} at {attempt['at']}.")
@@ -372,6 +379,13 @@ def _clean_watcher_health(raw):
             "oldest_pending_at_utc": _nonneg_int(sync_raw.get("oldest_pending_at_utc")) or None,
             "last_error": _scrubbed_text(sync_raw.get("last_error")),
             "last_watcher_attempt": _clean_event(sync_raw.get("last_watcher_attempt"), outcome=True),
+            # WP5 offsite outbox (newer CLIs only; older payloads omit
+            # these and they read as caught up).
+            "offsite_pending": _nonneg_int(sync_raw.get("offsite_pending")) or 0,
+            "offsite_snapshots": _nonneg_int(sync_raw.get("offsite_snapshots")) or 0,
+            "offsite_endpoints": _nonneg_int(sync_raw.get("offsite_endpoints")) or 0,
+            "offsite_failed": _nonneg_int(sync_raw.get("offsite_failed")) or 0,
+            "offsite_oldest_at_utc": _nonneg_int(sync_raw.get("offsite_oldest_at_utc")) or None,
         },
         "remote_verification": {
             "evidence": "recorded",
@@ -961,6 +975,29 @@ def _tool_run(params, **kwargs):
 def _tool_push(params, **kwargs):
     params = params or {}
     cwd = params.get("cwd")
+    ack = params.get("ack")
+    if ack is not None and ack not in ("all", "quorum"):
+        return json.dumps({
+            "success": False,
+            "error_code": "invalid_argument",
+            "error": "ack must be 'all' or 'quorum'",
+        })
+    replicas = params.get("replicas")
+    if replicas is not None and (type(replicas) is not int or not 1 <= replicas <= 16):
+        return json.dumps({
+            "success": False,
+            "error_code": "invalid_argument",
+            "error": "replicas must be an integer from 1 to 16",
+        })
+    local_only = params.get("local_only", True)
+    if (ack is not None or replicas is not None) and local_only:
+        return json.dumps({
+            "success": False,
+            "error_code": "invalid_argument",
+            "error": "ack and replicas apply to remote pushes; set local_only=false to use them",
+        })
+    if ack is not None and not _runtime.resolve(binary, "_cli_supports_push_ack")(cwd):
+        return json.dumps(_unsupported_cli("push ack", "a quorum-first push acknowledgement"))
     shred = params.get("shred_working_copy")
     if shred is None:
         pol, err = policy._load_policy_toml(cwd)
@@ -968,13 +1005,26 @@ def _tool_push(params, **kwargs):
             return json.dumps({"success": False, "error": err})
         shred = bool((pol.get("vault") or {}).get("sealed_mode", False))
     args = ["push", "-m", params.get("message", "Agent snapshot")]
-    if params.get("local_only", True):
+    if local_only:
         args.append("--local")
+    if ack is not None:
+        args += ["--ack", ack]
+    if replicas is not None:
+        args += ["--replicas", str(replicas)]
     if shred:
         args.append("--shred")
     res = _runtime.resolve(bridge, "_run_cli")(args, cwd, timeout=300)
     if res.get("success"):
         res["output"] = binary.scrub(res["output"])
+        # Surface the durability level structurally; the full text
+        # stays in `output`. RemoteDurable with an Offsite queue line
+        # is a quorum ack: durable at k domains, owed elsewhere.
+        for line in (res["output"] or "").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Durability:"):
+                res["durability"] = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("Offsite:"):
+                res["offsite"] = stripped.split(":", 1)[1].strip()
     return json.dumps(res)
 
 
@@ -2133,10 +2183,21 @@ _TOOLS = [
     (
         "ciphervault_push",
         _tool_push,
-        "Create an encrypted snapshot of tracked secret files (client-side sealed; operators store ciphertext only). Local by default; local_only=false replicates to configured operators.",
+        "Create an encrypted snapshot of tracked secret files (client-side sealed; operators store ciphertext only). Local by default; local_only=false replicates to configured operators. With ack='quorum' (WP5) a remote push is acknowledged durable once the snapshot is verified in `replicas` distinct off-host failure domains under the declared topology; operators still owed are queued in the durable offsite outbox for the watcher agent to drain. ack='all' (the CLI default) waits for every operator.",
         {
             "message": {"type": "string", "default": "Agent snapshot"},
             "local_only": {"type": "boolean", "default": True},
+            "ack": {
+                "type": "string",
+                "enum": ["all", "quorum"],
+                "description": "Remote acknowledgement level (remote pushes only; needs a declared topology and a CLI with push --ack)",
+            },
+            "replicas": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "description": "Verified replicas required (independent off-host domains under ack='quorum')",
+            },
             "shred_working_copy": {
                 "type": "boolean",
                 "description": "Zero-fill and remove tracked plaintext files from the working directory after sealing the snapshot (defaults to [vault].sealed_mode in policy.toml)",

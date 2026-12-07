@@ -445,7 +445,10 @@ fn holds_head(node: &OpNode, locator: &str, snapshot_hex: &str) -> bool {
 /// have (which a clean Linux container does not).
 fn use_vault_keystore(root: &Path) {
     std::env::set_var("CIPHERVAULT_ACCOUNT_DIR", root.join("isolated-account"));
-    std::env::set_var("CIPHERVAULT_KEYSTORE_PATH", root.join("isolated-master.key"));
+    std::env::set_var(
+        "CIPHERVAULT_KEYSTORE_PATH",
+        root.join("isolated-master.key"),
+    );
     std::env::set_var("CIPHERVAULT_MASTER_KEY", "66".repeat(32));
 }
 
