@@ -28,4 +28,4 @@ serde_json.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 x25519-dalek.workspace = true
-notify = "6.1"
+notify = "9.0"
