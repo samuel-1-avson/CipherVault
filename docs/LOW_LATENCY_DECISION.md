@@ -468,7 +468,11 @@ What this shows:
   45–60 ms wall time for three operators sharing one disk and CPU. That
   sum is arithmetic on the profile, not an end-to-end attribution.
   Cutting this floor means cheaper proofs and duplicate appends, not
-  fewer round trips.
+  fewer round trips. *(Correction, §4.4: this profile understated the
+  scan's growth — its new append went to an empty log and its duplicate
+  to a 1-record log — and both costs turned out to be a Windows
+  first-open-after-write penalty, not the parsing or verification
+  guessed here.)*
 - **The known stalls are still here.** Run 1's v1 case has one 10.07 s
   push, matching the 10 s signature in §4.2, and run 3's v1 case has a
   1.14 s maximum. Run 2 is inflated everywhere, the profile included,
@@ -480,6 +484,115 @@ What this shows:
   client, release build, and other load on the workstation not
   controlled. Nothing here measures strict-auth mode or an
   e2-micro-class node (§11).
+
+### 4.4 WP9 write path and stall (measured)
+
+WP9 set out to attribute the two costs §4.3 flagged (proof of storage and
+duplicate recovery appends at 8–10 ms) and the ~10 s loopback stall.
+Measured 2026-12-07 on `feat/wp9-write-path` (base `f87d3a2`, WP9 diff
+uncommitted at measurement time; this section is committed with it).
+The profile splits both operations by phase through the operators' own
+timed variants, at log lengths 1/16/64/256, 3 runs each, release builds,
+on this Windows desktop **and** on Linux (Docker `rust:bookworm` on
+Docker Desktop's WSL2 VM, source and data on Linux filesystems; rustc
+1.98.1 on Windows, 1.100.1 in the container). Ranges below are p50
+across the 3 runs unless stated.
+
+**Attribution: proof of storage is the file read — on Windows only.**
+
+| `generate_pos_proof` phase (4 KiB) | Windows p50 | Linux p50 |
+| --- | ---: | ---: |
+| Read stored bytes (`fs::read`) | 6.8–8.9 ms | 0.035–0.067 ms |
+| Hash with nonce | 0.005 ms | 0.004–0.005 ms |
+| Sign, legacy Ed25519 | 0.030–0.041 ms | 0.030–0.033 ms |
+| Sign, hybrid (`cvpq1:`) | 0.84–1.36 ms | 0.67–1.14 ms |
+| Whole proof (legacy) | 7.1–7.5 ms | 0.096–0.110 ms |
+
+**Attribution: the append scan is cheap; the first open after a write is not.**
+
+Decoding and verifying one record costs about 2–3 µs on both platforms:
+duplicate-append scans of a log that was not just written measure
+0.05/0.09–0.14/0.23–0.31/0.62–0.68 ms at 1/16/64/256 records on Windows
+and 0.01/0.04–0.05/0.12–0.16/0.5–0.6 ms on Linux. The 8–10 ms duplicate
+append in §4.3 was something else: on this Windows machine the **first
+open of a file after it was written costs about 7 ms**, whoever performs
+it. Scan a just-written log and the penalty lands in the scan; with a
+cache (below) it moves to the write open (0.8 → 7.7–9.1 ms) or to the
+next read (`get_recovery_records` 0.13 → 6.6–7.2 ms when it became the
+first open). Objects behave the same. That is the signature of
+antivirus scanning on open of recently modified files; which filter
+driver is responsible was not traced, and no system or AV setting was
+changed (hard constraint). On Linux there is no such penalty: whole
+proof 0.1 ms, duplicate append 0.07–0.08 ms, and new appends are
+dominated by the `sync_all` write (1.4–2.7 ms on this VM's disk).
+
+So §4.3's floor is a **Windows workstation artefact**, not operator
+cost on the fleet's platform. What *is* real on Linux:
+
+- **Durable writes.** `sync_all` inside the append, object PUT
+  (4.2–4.6 ms) and lease persist (4.0–4.8 ms) on the WSL2 disk. These
+  buy durability and are not safely removable.
+- **Hybrid signing.** About 0.7–1.1 ms per proof (p95 2.2–2.7 ms),
+  both platforms. A v2 presence batch signs one receipt per held
+  object, serially, so a hybrid operator pays roughly n ms there.
+  One signature over a batch of proofs would cut it, but that is a
+  protocol change needing design review (not built here).
+- **Scan growth.** Every append rescanned the whole log (0.6 ms at 256
+  records, extrapolating to about 25 ms at the 10 000-record cap on
+  this hardware, more on an e2-micro), once per recovery record —
+  B + 1 times per push. Fixed below.
+
+**The 10 s stall is the same Windows file-read penalty, to an extreme.**
+A 300-push stress run (`push_stall_hunt`, fresh pool each, per-push
+trace IDs) caught pushes of 10 062 ms and 5 279 ms; their operator
+spans attribute 10 032 ms and 5 227 ms to **one readback
+`pos_challenge` request** each, everything else in single-digit ms.
+At the state layer, with no HTTP at all, one `generate_pos_proof`
+read took 10.03 s in step 1, and read outliers of 0.4–1.1 s recur
+across profile runs. Ruled out: client timeouts and connect time
+(the server span accounts for the whole stall), `bounded_io`
+starvation (it is a `try_acquire` 503, not a queue, and the stall
+reproduces without HTTP), `sync_all` (write spans in the same pushes
+are 2–7 ms), `WITNESS_TIMEOUT` (also 10 s, but witnessing never runs
+in the bench) and the 503 retry loops (no 503 in the traces). On
+Linux, no read in 600 profiled proofs exceeded 0.4 ms. **No fix is
+possible server-side without weakening R04** — the read-back must
+happen — and none is needed on the operators' platform. On Windows
+loopback the stall will keep recurring occasionally; `push_stall_hunt`
+stays as the regression signal, and after-fix bench runs still
+show maxima of 2.26–2.98 s from the same tail.
+
+**Fix built: derived per-locator authorization cache (§9 WP9).**
+
+Appends now reuse the authorization state a full scan derived, while
+the log length still equals the cached committed offset; compaction,
+expiry, restores and any length mismatch fall back to a full scan.
+Phase timings at 256 records, p50 ranges over 3 runs:
+
+| New append, 256-record log | Before | After |
+| --- | ---: | ---: |
+| Scan/lookup, Windows | 8.0–8.7 ms | 0.04–0.06 ms |
+| Scan/lookup, Linux | 0.76–0.78 ms | 0.005–0.009 ms |
+| Total, Linux | 2.67–2.85 ms | 1.51–2.04 ms |
+| Duplicate total, Linux | 0.52–0.63 ms | 0.010–0.011 ms |
+| Duplicate total, Windows (256 records) | 0.69–0.77 ms | 0.09–0.12 ms |
+
+Two hedges. On Windows the new-append **total** is unchanged
+(8.1–9.4 ms): the write open becomes the first open and inherits the
+~7 ms penalty the scan used to pay. The cache removes opens (a
+duplicate append no longer opens the file at all: 7.4–8.0 → 0.16–0.19 ms
+in the §4.3-shaped case, which is where the B bootstrap re-appends on
+later pushes land) but cannot remove the platform penalty from the
+opens that remain. After-fix loopback push medians (33.5–38.2 ms v2
+fresh pool, 33.8–34.7 ms v1) sit below §4.3's, but run-to-run load
+variance on this machine is as large, so that direction is suggestive,
+not proven. On Linux the remaining append cost is the durable write
+itself (1.4–1.9 ms), which is the floor the §5 SLO row refers to.
+
+Caveats as §4.3, plus: "Linux" here is a Docker container on this
+desktop's WSL2 VM — same CPU and physical disk as the Windows runs,
+kernel and filesystem Linux, but **not** an e2-micro. Hybrid signing
+was profiled; strict-auth mode still was not.
 
 ## 5. Decision: topology and SLOs
 
@@ -522,7 +635,7 @@ CIPHERVAULT_OPERATOR_REGIONS="local=http://127.0.0.1:8201;regional@metro-a=https
 | Local status / read, warm | p95 < 10 ms | Measured 0.53 ms warm and 1.75 ms on a new connection (release loopback, §4.1). |
 | Regional read, warm | p95 < 50 ms | One RTT plus about 1 ms. Requires choosing a site with r p95 ≤ 40 ms (WP2). |
 | Durable push ack, today's protocol, k = 2 regional | p95 < 400 ms | About 19 × r (cold CLI) plus the measured write-path floor (72 ms p95 on this desktop; slower on small VMs). Achievable if r p95 ≤ ~15 ms. Interim target. |
-| Durable push ack after protocol v2 (WP6) | p95 < 100 ms | As built 4 + ⌈n/256⌉ + ⌈u/c⌉ warm RTT per operator (7 for a first minimal push, about 6 later; §2), plus 2 for a cold CLI setup, plus the write-path floor (§4.3). Needs r p95 ≤ ~10 ms. |
+| Durable push ack after protocol v2 (WP6) | p95 < 100 ms | As built 4 + ⌈n/256⌉ + ⌈u/c⌉ warm RTT per operator (7 for a first minimal push, about 6 later; §2), plus 2 for a cold CLI setup, plus the write-path floor: on Linux that floor is now the durable writes themselves (about 1.4–4.8 ms per state write on a WSL2 disk, §4.4), not §4.3's Windows-inflated 8–10 ms proofs/appends. Needs r p95 ≤ ~10 ms and low single-digit fsync latency on real operator disks. |
 | Offsite replication lag (online client) | p95 < 5 min; warn at 15 min; alarm at 1 h; never silent | The outbox drains on the agent's next tick. A WAN push is about 3–4 s, so minutes leave room for retries. |
 | Cold WAN status (unchanged path) | Reported as is, cold and warm labelled separately | Distance; not a target. |
 
@@ -929,6 +1042,79 @@ verified locally only. Results in §4.2.
   - **Not proven:** see §11 (no WAN measurement, no e2-micro write path,
     upload concurrency unchanged, strict-auth not benched).
 
+**WP9: Operator write-path floor and the 10 s stall.** Operator. (Out of
+numeric order: split off WP6's "not profiled" tail once §4.3 existed.)
+**Implemented on `feat/wp9-write-path`** (on `feat/wp6-protocol-v2`),
+verified locally only. Measurements and verdicts in §4.4.
+- **Attribution, in one line each.** Proof of storage on Windows is its
+  `fs::read` (hash 0.005 ms, legacy sign 0.03 ms); the duplicate-append
+  cost is the first open of a just-written log, not the scan (2–3 µs per
+  record). Both vanish on Linux. The stall is the same read penalty at
+  10 s scale, inside one readback request (§4.4).
+- **Files:**
+  - `services/operator/src/state/methods_ledger.rs`:
+    `generate_pos_proof_timed` and `PosProofTimings` (measurement only;
+    the proof is unchanged).
+  - `services/operator/src/state/methods_recovery.rs`:
+    `RecoveryAuthState::absorb`, `RecoveryAuthCache`,
+    `append_recovery_record_timed` and `RecoveryAppendTimings`; the
+    append path now consults the cache; `restore_interrupted_rewrite`
+    reports whether it restored.
+  - `services/operator/src/state/mod.rs`: the `recovery_auth_cache`
+    field and timing-type re-exports.
+  - `services/operator/src/state/methods_chain.rs`: cache init in the
+    constructor.
+  - `services/operator/tests/loopback_latency.rs`: phase splits,
+    log-length scaling (1/16/64/256), the hybrid suite, and
+    `push_stall_hunt` (300 fresh-pool v2 pushes, trace IDs).
+- **As built:** a per-locator cache of derived authorization state in
+  `OperatorState`, used only while the log's on-disk length equals the
+  cached committed offset. Successful appends fold the new record into
+  the cached state with the same derivation a scan uses. Compaction
+  and expiry invalidate on entry; restores of an interrupted rewrite
+  invalidate wherever they can happen (append, compaction, expiry,
+  and both read paths); the cache is memory-only, so a restart is a
+  full scan. Bounded at 64 locators, LRU-evicted, one record digest
+  per cached record.
+- **Security argument.** The cache is derived data, never a source of
+  truth. What is cached is exactly the tuple a full scan derives
+  (registered recovery key and suite, authorized device/certificate
+  keys, present-record digests, count, committed offset), built by one
+  shared fold. The scan that populates it folds **every** record,
+  including the one being duplicated — an early version skipped it,
+  cached an authorization-less state, and the equivalence test below
+  caught it. A hit requires the log length to still equal the cached
+  offset, checked under the locator stripe; duplicate detection by
+  digest can therefore skip only a record already in the log. Any
+  doubt — restored log, compaction, expiry, torn tail (length
+  mismatch), eviction, restart — rescans, and torn-tail repair on a
+  duplicate append still runs on that path. A second process rewriting
+  the same data directory concurrently was never supported and stays
+  out of scope.
+- **Not built, by design:** one scan per v2 batch as a separate
+  refactor (the cache gives the batch one scan plus O(1) hits without
+  holding a scan across the batch); any PoS change (on Linux the read
+  is 0.05 ms; R04 unchanged); batched proof signing for the hybrid
+  suite (about 0.7–1.1 ms/proof) — a protocol change: one signature
+  over a batch digest list, needing design review because receipts
+  are individually verifiable today; any stall "fix" — the cause is
+  the Windows filesystem, not code any timeout may hide.
+- **Tests:** `recovery_auth_cache_matches_full_scan_decisions`
+  (genesis absent, forged certificate, foreign head and caller, valid
+  repeats, duplicates), `recovery_auth_cache_rescans_on_torn_tail_restart_and_restore`,
+  `recovery_auth_cache_concurrent_appends_serialize`, plus the full
+  pre-existing authorization, compaction and expiry suites passing
+  with the cache active. `push_stall_hunt` is the stall's regression
+  bench case (ignored).
+- **Not proven:** the Linux numbers are Docker-on-WSL2 on this
+  desktop, not an e2-micro; which Windows component charges the
+  first-open penalty (and its 10 s extreme) was not traced, only
+  isolated to the file read; strict-auth mode is still unbenched;
+  nothing here has run against the public fleet.
+- **Deploy:** server-side only, effective per operator once it runs
+  this build (R5c, owner approval). Rollback: previous image; the
+  cache is memory-only and the log format is unchanged.
+
 **WP7: Parallel chunk fetch for `pull`/`restore`/`recover`/`run`.** Client. 1 day.
 - **Files:** `apps/cli/src/commands/{restore.rs,recover.rs,run/mod.rs}` (bounded `FuturesUnordered`).
 - **Effect:** N to ⌈N/c⌉ round trips for missing chunks.
@@ -995,13 +1181,19 @@ WP5, to reach the 100 ms target. WP8 at any time.
 - **WP4's WAN effect.** The savings in §4.2 are a model. Loopback cannot
   show them, and no push or sync ran against the public fleet. The
   `replication_ms` field exists to observe them.
-- **The loopback stalls of 7.7–10.1 s** (§4.2), on code before and after
-  WP4. Cause unknown.
+- **The loopback stalls of 7.7–10.1 s** (§4.2) are attributed in §4.4 to
+  a Windows file-read stall inside the readback proof (one request span
+  of 10 032 ms; a 10.03 s state-layer read with no HTTP). Which Windows
+  component charges it was not traced, it does not occur on Linux, and
+  it still recurs on this workstation.
 - **The loopback numbers** come from legacy security mode, with all three
   operators and the client sharing one desktop, one disk and one runtime.
-- **The per-request write cost** (about 5 ms on loopback) is profiled by
-  state operation on this desktop in §4.3, but it is not measured on
-  e2-micro-class hardware, and not under strict-auth mode.
+- **The per-request write cost** is attributed by phase on Windows and
+  on Docker-on-WSL2 Linux in §4.4, but it is not measured on
+  e2-micro-class hardware or real operator disks, and not under
+  strict-auth mode. Hybrid signing at about 0.7–1.1 ms per proof is the
+  largest remaining CPU cost WP9 found; batching it is an undesigned
+  protocol change.
 - **WP6 over the WAN.** No v1-versus-v2 push ran against any remote
   operator. The 1.4–1.7 s figure in §2 is the round-trip model at the
   measured 240 ms RTT, not an observation.

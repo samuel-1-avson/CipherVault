@@ -2807,3 +2807,230 @@ fn receipt_suite_hybrid_signs_lease_pos_and_voucher_with_cvpq1() {
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// WP9: the derived recovery-authorization cache must make exactly the
+// decisions a full log scan makes. Every append below after the first is
+// served from the cache unless the test forces a rescan.
+// ---------------------------------------------------------------------------
+
+fn cache_test_genesis(r_sk: &SigningKey, vault_id: &[u8]) -> Vec<u8> {
+    let mut genesis = GenesisRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.to_vec(),
+        recovery_signing_pk: r_sk.verifying_key().to_bytes().to_vec(),
+        recovery_encryption_pk: vec![7u8; 32],
+        policy_digest: vec![0u8; 32],
+        created_at_utc: 1000,
+        creation_nonce: vec![1u8; 32],
+        signature: Vec::new(),
+    };
+    genesis.sign(r_sk).unwrap();
+    ciphervault_format::to_canonical_cbor(&genesis).unwrap()
+}
+
+fn cache_test_cert(
+    r_sk: &SigningKey,
+    vault_id: &[u8],
+    dev_sk: &SigningKey,
+    certificate_id: u8,
+) -> Vec<u8> {
+    let mut cert = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.to_vec(),
+        certificate_id: vec![certificate_id; 32],
+        device_signing_pk: dev_sk.verifying_key().to_bytes().to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1001,
+        signature: Vec::new(),
+    };
+    cert.sign(r_sk).unwrap();
+    ciphervault_format::to_canonical_cbor(&cert).unwrap()
+}
+
+fn cache_test_head(dev_sk: &SigningKey, vault_id: &[u8], counter: u64) -> Vec<u8> {
+    let mut snapshot_id = [0xAAu8; 32];
+    snapshot_id[..8].copy_from_slice(&counter.to_be_bytes());
+    let mut head = HeadRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.to_vec(),
+        snapshot_id: snapshot_id.to_vec(),
+        parent_snapshot_ids: Vec::new(),
+        closure_digest: vec![0xBBu8; 32],
+        device_id: vec![0xCCu8; 32],
+        device_counter: counter,
+        authority_generation: None,
+        signature: Vec::new(),
+    };
+    head.sign(dev_sk).unwrap();
+    ciphervault_format::to_canonical_cbor(&head).unwrap()
+}
+
+#[test]
+fn recovery_auth_cache_matches_full_scan_decisions() {
+    let root = std::env::temp_dir().join(format!("cv-authcache-{}", rand::random::<u128>()));
+    let state = legacy_state(
+        "test".into(),
+        root.clone(),
+        ciphervault_crypto::generate_signing_key(),
+    );
+    let vault_id = vec![0x42u8; 32];
+    let locator_hex = "c".repeat(64);
+    let r_sk = ciphervault_crypto::generate_signing_key();
+    let dev_sk = ciphervault_crypto::generate_signing_key();
+    let rogue_sk = ciphervault_crypto::generate_signing_key();
+    let genesis = cache_test_genesis(&r_sk, &vault_id);
+    let cert = cache_test_cert(&r_sk, &vault_id, &dev_sk, 2);
+
+    // Genesis absent: a device certificate alone is not authorized.
+    assert!(state.append_recovery_record(&locator_hex, &cert).is_err());
+
+    // First append scans; the duplicate and the certificate then hit
+    // the cache.
+    assert_eq!(state.append_recovery_record(&locator_hex, &genesis), Ok(1));
+    assert_eq!(state.append_recovery_record(&locator_hex, &genesis), Ok(1));
+    assert_eq!(state.append_recovery_record(&locator_hex, &cert), Ok(2));
+
+    // Forged and foreign records stay rejected with a warm cache.
+    let forged_cert = cache_test_cert(&rogue_sk, &vault_id, &dev_sk, 3);
+    assert!(state
+        .append_recovery_record(&locator_hex, &forged_cert)
+        .is_err());
+    let foreign_head = cache_test_head(&rogue_sk, &vault_id, 1);
+    assert!(state
+        .append_recovery_record(&locator_hex, &foreign_head)
+        .is_err());
+
+    // Valid heads append repeatedly (cache folds each append in), and a
+    // duplicate reports the unchanged count.
+    let head1 = cache_test_head(&dev_sk, &vault_id, 1);
+    let head2 = cache_test_head(&dev_sk, &vault_id, 2);
+    assert_eq!(state.append_recovery_record(&locator_hex, &head1), Ok(3));
+    assert_eq!(state.append_recovery_record(&locator_hex, &head1), Ok(3));
+    assert_eq!(state.append_recovery_record(&locator_hex, &head2), Ok(4));
+
+    // The caller check also runs against cached authorization: a foreign
+    // caller is refused, the certified device is not.
+    let head3 = cache_test_head(&dev_sk, &vault_id, 3);
+    let rogue_pk = rogue_sk.verifying_key().to_bytes();
+    let dev_pk = dev_sk.verifying_key().to_bytes();
+    assert!(state
+        .append_authorized_recovery_record(&locator_hex, &head3, Some(&rogue_pk))
+        .is_err());
+    assert_eq!(
+        state.append_authorized_recovery_record(&locator_hex, &head3, Some(&dev_pk)),
+        Ok(5)
+    );
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 5);
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_auth_cache_rescans_on_torn_tail_restart_and_restore() {
+    let root = std::env::temp_dir().join(format!("cv-authcache2-{}", rand::random::<u128>()));
+    let op_key = ciphervault_crypto::generate_signing_key();
+    let state = legacy_state("test".into(), root.clone(), op_key.clone());
+    let vault_id = vec![0x43u8; 32];
+    let locator_hex = "d".repeat(64);
+    let r_sk = ciphervault_crypto::generate_signing_key();
+    let dev_sk = ciphervault_crypto::generate_signing_key();
+    let rogue_sk = ciphervault_crypto::generate_signing_key();
+    let genesis = cache_test_genesis(&r_sk, &vault_id);
+    let cert = cache_test_cert(&r_sk, &vault_id, &dev_sk, 2);
+    state
+        .append_recovery_record(&locator_hex, &genesis)
+        .unwrap();
+    state.append_recovery_record(&locator_hex, &cert).unwrap();
+    state
+        .append_recovery_record(&locator_hex, &cache_test_head(&dev_sk, &vault_id, 1))
+        .unwrap();
+
+    // Torn tail: a partial frame behind the committed records. The
+    // length mismatch forces a rescan, and the duplicate append repairs
+    // the tail instead of trusting the cache.
+    let log_path = root.join("recovery").join(format!("{locator_hex}.log"));
+    {
+        let mut file = OpenOptions::new().append(true).open(&log_path).unwrap();
+        file.write_all(&[0, 0, 0, 10, 1, 2, 3]).unwrap();
+        file.sync_all().unwrap();
+    }
+    assert_eq!(state.append_recovery_record(&locator_hex, &genesis), Ok(3));
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 3);
+    assert_eq!(
+        state.append_recovery_record(&locator_hex, &cache_test_head(&dev_sk, &vault_id, 2)),
+        Ok(4)
+    );
+
+    // Restart: an empty cache makes the same decisions.
+    drop(state);
+    let state = legacy_state("test".into(), root.clone(), op_key);
+    assert!(state
+        .append_recovery_record(&locator_hex, &cache_test_head(&rogue_sk, &vault_id, 3))
+        .is_err());
+    assert_eq!(
+        state.append_recovery_record(&locator_hex, &cache_test_head(&dev_sk, &vault_id, 3)),
+        Ok(5)
+    );
+
+    // Interrupted rewrite: the live log is gone and the pre-compact copy
+    // is restored. The warm cache from before the rename is dropped and
+    // appends continue on the restored log.
+    let copy_path = log_path.with_extension("pre-compact");
+    fs::rename(&log_path, &copy_path).unwrap();
+    assert_eq!(
+        state.append_recovery_record(&locator_hex, &cache_test_head(&dev_sk, &vault_id, 4)),
+        Ok(6)
+    );
+    let records = state.get_recovery_records(&locator_hex);
+    assert_eq!(records.len(), 6);
+    assert!(records.contains(&genesis));
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovery_auth_cache_concurrent_appends_serialize() {
+    let root = std::env::temp_dir().join(format!("cv-authcache3-{}", rand::random::<u128>()));
+    let state = std::sync::Arc::new(legacy_state(
+        "test".into(),
+        root.clone(),
+        ciphervault_crypto::generate_signing_key(),
+    ));
+    let vault_id = vec![0x44u8; 32];
+    let locator_hex = "e".repeat(64);
+    let r_sk = ciphervault_crypto::generate_signing_key();
+    let dev_sk = ciphervault_crypto::generate_signing_key();
+    state
+        .append_recovery_record(&locator_hex, &cache_test_genesis(&r_sk, &vault_id))
+        .unwrap();
+    state
+        .append_recovery_record(&locator_hex, &cache_test_cert(&r_sk, &vault_id, &dev_sk, 2))
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        for base in [100u64, 200] {
+            let state = &state;
+            let locator_hex = &locator_hex;
+            let vault_id = &vault_id;
+            let dev_sk = &dev_sk;
+            scope.spawn(move || {
+                for counter in base..base + 10 {
+                    state
+                        .append_recovery_record(
+                            locator_hex,
+                            &cache_test_head(dev_sk, vault_id, counter),
+                        )
+                        .unwrap();
+                }
+            });
+        }
+    });
+    assert_eq!(state.get_recovery_records(&locator_hex).len(), 22);
+
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}

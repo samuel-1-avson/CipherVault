@@ -24,7 +24,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ciphervault_crypto::generate_signing_key;
-use ciphervault_format::{compute_digest, to_canonical_cbor, GenesisRecord, PROTOCOL_VERSION};
+use ciphervault_format::{
+    compute_digest, to_canonical_cbor, DeviceCertificate, GenesisRecord, HeadRecord,
+    PROTOCOL_VERSION,
+};
 use ciphervault_operator::{create_router, OperatorState};
 use ciphervault_storage::{MultiOperatorPool, OperatorClient, OperatorConnectionCache};
 use ed25519_dalek::SigningKey;
@@ -98,6 +101,44 @@ fn genesis_bytes(vault_id: &[u8; 32], recovery_key: &SigningKey) -> Vec<u8> {
     };
     genesis.sign(recovery_key).expect("genesis signs");
     to_canonical_cbor(&genesis).expect("genesis encodes")
+}
+
+fn cert_bytes(
+    vault_id: &[u8; 32],
+    recovery_key: &SigningKey,
+    device_key: &SigningKey,
+    certificate_id: u8,
+) -> Vec<u8> {
+    let mut cert = DeviceCertificate {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.to_vec(),
+        certificate_id: vec![certificate_id; 32],
+        device_signing_pk: device_key.verifying_key().as_bytes().to_vec(),
+        permissions: 1,
+        authority_generation: 1,
+        issued_at_utc: 1001,
+        signature: Vec::new(),
+    };
+    cert.sign(recovery_key).expect("cert signs");
+    to_canonical_cbor(&cert).expect("cert encodes")
+}
+
+fn head_bytes(vault_id: &[u8; 32], device_key: &SigningKey, counter: u64) -> Vec<u8> {
+    let mut snapshot_id = [0xAAu8; 32];
+    snapshot_id[..8].copy_from_slice(&counter.to_be_bytes());
+    let mut head = HeadRecord {
+        version: PROTOCOL_VERSION,
+        vault_id: vault_id.to_vec(),
+        snapshot_id: snapshot_id.to_vec(),
+        parent_snapshot_ids: Vec::new(),
+        closure_digest: vec![0xBBu8; 32],
+        device_id: vec![0xCCu8; 32],
+        device_counter: counter,
+        authority_generation: None,
+        signature: Vec::new(),
+    };
+    head.sign(device_key).expect("head signs");
+    to_canonical_cbor(&head).expect("head encodes")
 }
 
 async fn push_once(pool: &MultiOperatorPool, replicas: usize) -> Duration {
@@ -271,6 +312,61 @@ async fn loopback_operator_latency() {
     drop(operators);
 }
 
+/// WP9 stall hunt: a few hundred fresh-pool v2 pushes, each under its own
+/// trace ID. Pushes over 1 s are printed with that ID; with
+/// `CIPHERVAULT_TRACE_LOG=1` the operator prints one span per request for
+/// the same ID, so a stall can be attributed to one request (its route
+/// and server elapsed) versus everything outside the server (connect,
+/// write, first byte on the client).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "stall hunt; run explicitly with --ignored --nocapture"]
+async fn push_stall_hunt() {
+    const PUSHES: usize = 300;
+    std::env::set_var("CIPHERVAULT_HTTP_RATE_LIMIT_PER_MIN", "0");
+    std::env::set_var("CIPHERVAULT_RECOVERY_READ_LIMIT_PER_MIN", "0");
+    for name in [
+        "CIPHERVAULT_OPERATOR_PINS",
+        "CIPHERVAULT_OPERATOR_REGIONS",
+        "CIPHERVAULT_OPERATOR_STRICT_AUTH",
+        "CIPHERVAULT_OPERATOR_REQUIRE_ENROLLMENT",
+        ciphervault_storage::pool::PUSH_PROTOCOL_ENV,
+    ] {
+        std::env::remove_var(name);
+    }
+
+    let operators = vec![
+        spawn_operator(1).await,
+        spawn_operator(2).await,
+        spawn_operator(3).await,
+    ];
+    let endpoints: Vec<String> = operators.iter().map(|op| op.endpoint.clone()).collect();
+
+    let mut durations = Vec::with_capacity(PUSHES);
+    for push in 0..PUSHES {
+        let trace_id = OperatorClient::new_trace_id();
+        let clients: Vec<OperatorClient> =
+            endpoints.iter().cloned().map(OperatorClient::new).collect();
+        for client in &clients {
+            client.set_trace_id(&trace_id);
+        }
+        let pool = MultiOperatorPool::from_clients(clients);
+        let elapsed = push_once(&pool, 3).await;
+        if elapsed > Duration::from_secs(1) {
+            println!(
+                "{{\"slow_push\":{push},\"trace_id\":\"{trace_id}\",\"duration_ms\":{:.3}}}",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        durations.push(elapsed);
+    }
+    println!(
+        "{}",
+        summary("push_stall_hunt_fresh_pool_v2", &mut durations)
+    );
+
+    drop(operators);
+}
+
 /// Where an operator's write-path time goes (WP6 profile): each state
 /// operation a push triggers, timed directly with no HTTP or TLS. Same
 /// legacy security mode and on-disk state as the bench above.
@@ -340,6 +436,162 @@ fn operator_write_path_costs() {
     ] {
         println!("{}", summary(label, samples));
     }
+
+    // WP9 attribution: which phase of proof generation and of a recovery
+    // append costs what, and how the append grows with the log length.
+    // The phases come from the operators' own timed variants, so these
+    // numbers split the operations above without forking their logic.
+
+    // Proof of storage, split into read / hash / sign, legacy suite.
+    let mut pos_read = Vec::with_capacity(SAMPLES);
+    let mut pos_hash = Vec::with_capacity(SAMPLES);
+    let mut pos_sign = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let bytes: Vec<u8> = (0..4096).map(|_| rand::random::<u8>()).collect();
+        let cid_hex = hex::encode(compute_digest(&bytes));
+        state
+            .put_object_with_voucher(&cid_hex, &bytes, None)
+            .unwrap();
+        let nonce: [u8; 32] = rand::random();
+        let (_receipt, timings) = state.generate_pos_proof_timed(&cid_hex, &nonce).unwrap();
+        pos_read.push(timings.read);
+        pos_hash.push(timings.hash);
+        pos_sign.push(timings.sign);
+    }
+    println!("{}", summary("state_pos_read", &mut pos_read));
+    println!("{}", summary("state_pos_hash", &mut pos_hash));
+    println!("{}", summary("state_pos_sign_legacy", &mut pos_sign));
+
+    // Same split under the hybrid receipt suite production may sign with.
+    let hybrid_dir = dir.with_extension("hybrid");
+    let hybrid_state = OperatorState::new_with_security(
+        "profile-hybrid".into(),
+        hybrid_dir.clone(),
+        generate_signing_key(),
+        ciphervault_operator::state::OperatorSecurityConfig::legacy(),
+    )
+    .with_receipt_suite(ciphervault_operator::receipt_suite::ReceiptSuite::Hybrid);
+    let mut pos_hybrid_read = Vec::with_capacity(SAMPLES);
+    let mut pos_hybrid_hash = Vec::with_capacity(SAMPLES);
+    let mut pos_hybrid_sign = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let bytes: Vec<u8> = (0..4096).map(|_| rand::random::<u8>()).collect();
+        let cid_hex = hex::encode(compute_digest(&bytes));
+        hybrid_state
+            .put_object_with_voucher(&cid_hex, &bytes, None)
+            .unwrap();
+        let nonce: [u8; 32] = rand::random();
+        let (_receipt, timings) = hybrid_state
+            .generate_pos_proof_timed(&cid_hex, &nonce)
+            .unwrap();
+        pos_hybrid_read.push(timings.read);
+        pos_hybrid_hash.push(timings.hash);
+        pos_hybrid_sign.push(timings.sign);
+    }
+    println!("{}", summary("state_pos_hybrid_read", &mut pos_hybrid_read));
+    println!("{}", summary("state_pos_hybrid_hash", &mut pos_hybrid_hash));
+    println!("{}", summary("state_pos_hybrid_sign", &mut pos_hybrid_sign));
+    drop(hybrid_state);
+    let _ = std::fs::remove_dir_all(&hybrid_dir);
+
+    // Recovery appends against logs of 1, 16, 64 and 256 records
+    // (genesis, one device certificate, then heads). Duplicates re-append
+    // the genesis; new appends add the certificate first at length 1 and
+    // heads after that, so the log grows by one per new-append sample.
+    const SCALING_SAMPLES: usize = 20;
+    for log_len in [1usize, 16, 64, 256] {
+        let vault_id: [u8; 32] = rand::random();
+        let recovery_key = generate_signing_key();
+        let device_key = generate_signing_key();
+        let genesis = genesis_bytes(&vault_id, &recovery_key);
+        let locator_hex = hex::encode(rand::random::<[u8; 32]>());
+        state
+            .append_recovery_record(&locator_hex, &genesis)
+            .unwrap();
+        let mut next_counter = 1u64;
+        if log_len >= 2 {
+            state
+                .append_recovery_record(
+                    &locator_hex,
+                    &cert_bytes(&vault_id, &recovery_key, &device_key, 2),
+                )
+                .unwrap();
+            for _ in 2..log_len {
+                state
+                    .append_recovery_record(
+                        &locator_hex,
+                        &head_bytes(&vault_id, &device_key, next_counter),
+                    )
+                    .unwrap();
+                next_counter += 1;
+            }
+        }
+        assert_eq!(state.get_recovery_records(&locator_hex).len(), log_len);
+
+        let mut dup_total = Vec::with_capacity(SCALING_SAMPLES);
+        let mut dup_scan = Vec::with_capacity(SCALING_SAMPLES);
+        let mut dup_write = Vec::with_capacity(SCALING_SAMPLES);
+        for _ in 0..SCALING_SAMPLES {
+            let started = Instant::now();
+            let (_seq, timings) = state
+                .append_recovery_record_timed(&locator_hex, &genesis)
+                .unwrap();
+            dup_total.push(started.elapsed());
+            dup_scan.push(timings.scan);
+            dup_write.push(timings.write_sync);
+        }
+        let mut new_total = Vec::with_capacity(SCALING_SAMPLES);
+        let mut new_scan = Vec::with_capacity(SCALING_SAMPLES);
+        let mut new_verify = Vec::with_capacity(SCALING_SAMPLES);
+        let mut new_write = Vec::with_capacity(SCALING_SAMPLES);
+        for sample in 0..SCALING_SAMPLES {
+            let record = if log_len == 1 && sample == 0 {
+                cert_bytes(&vault_id, &recovery_key, &device_key, 2)
+            } else {
+                head_bytes(&vault_id, &device_key, next_counter)
+            };
+            if log_len > 1 || sample > 0 {
+                next_counter += 1;
+            }
+            let started = Instant::now();
+            let (_seq, timings) = state
+                .append_recovery_record_timed(&locator_hex, &record)
+                .unwrap();
+            new_total.push(started.elapsed());
+            new_scan.push(timings.scan);
+            new_verify.push(timings.verify_incoming);
+            new_write.push(timings.write_sync);
+        }
+        println!(
+            "{}",
+            summary(&format!("append_dup_len{log_len}_total"), &mut dup_total)
+        );
+        println!(
+            "{}",
+            summary(&format!("append_dup_len{log_len}_scan"), &mut dup_scan)
+        );
+        println!(
+            "{}",
+            summary(&format!("append_dup_len{log_len}_write"), &mut dup_write)
+        );
+        println!(
+            "{}",
+            summary(&format!("append_new_len{log_len}_total"), &mut new_total)
+        );
+        println!(
+            "{}",
+            summary(&format!("append_new_len{log_len}_scan"), &mut new_scan)
+        );
+        println!(
+            "{}",
+            summary(&format!("append_new_len{log_len}_verify"), &mut new_verify)
+        );
+        println!(
+            "{}",
+            summary(&format!("append_new_len{log_len}_write"), &mut new_write)
+        );
+    }
+
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }

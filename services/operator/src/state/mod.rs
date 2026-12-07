@@ -54,6 +54,8 @@ pub use limits::*;
 pub(crate) use methods_chain::{
     load_or_create_chain_signer_v5, lock_vote_v5_in, V5_VALIDATOR_SEED_FILE, V5_VALIDATOR_SEED_LEN,
 };
+pub use methods_ledger::PosProofTimings;
+pub use methods_recovery::RecoveryAppendTimings;
 
 #[derive(Clone, Debug)]
 struct ChallengeRecord {
@@ -111,6 +113,11 @@ pub struct OperatorState {
     event_lock: Mutex<()>,
     // Per-key striped locks for objects, leases, and recovery logs.
     io_stripes: Box<[Mutex<()>]>,
+    // Derived recovery-log authorization state (WP9): a bounded cache of
+    // what a full log scan computes, valid only while the on-disk log
+    // length still equals the cached committed offset. Never the source
+    // of truth; see methods_recovery.
+    recovery_auth_cache: Mutex<methods_recovery::RecoveryAuthCache>,
     // Prometheus counters + span observer (R11).
     pub metrics: OperatorMetrics,
     // Active challenges are bound to the requested vault and device key.
