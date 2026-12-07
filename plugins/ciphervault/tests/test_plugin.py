@@ -1984,6 +1984,54 @@ def test_push_shred_working_copy_and_blocked_cli_dumps(ctx, monkeypatch):
     assert cv.on_pre_tool_call("terminal", {"command": "ciphervault diff"}) is None
 
 
+def test_push_ack_quorum_forwarding_and_gating(ctx, monkeypatch):
+    seen = {}
+
+    def fake_run(args, cwd, timeout=300):
+        seen["args"] = args
+        return {
+            "success": True,
+            "output": (
+                "Durability: RemoteDurable (2/2 independent replicas verified)\n"
+                "  Offsite:        3 of 5 operator(s) queued in the offsite outbox\n"
+            ),
+        }
+
+    monkeypatch.setattr(cv, "_run_cli", fake_run)
+    monkeypatch.setattr(cv, "_cli_supports_push_ack", lambda cwd=None: True)
+    out = json.loads(ctx.tools["ciphervault_push"][1]({
+        "message": "quorum snapshot",
+        "local_only": False,
+        "ack": "quorum",
+        "replicas": 2,
+    }))
+    assert out["success"] is True
+    assert "--local" not in seen["args"]
+    assert seen["args"][seen["args"].index("--ack") + 1] == "quorum"
+    assert seen["args"][seen["args"].index("--replicas") + 1] == "2"
+    assert out["durability"].startswith("RemoteDurable")
+    assert "queued in the offsite outbox" in out["offsite"]
+
+    # ack/replicas on a local push is a caller error, never a silent ignore.
+    bad = json.loads(ctx.tools["ciphervault_push"][1]({"ack": "quorum"}))
+    assert bad["success"] is False and bad["error_code"] == "invalid_argument"
+    bad = json.loads(ctx.tools["ciphervault_push"][1]({
+        "local_only": False, "ack": "sometimes",
+    }))
+    assert bad["success"] is False and bad["error_code"] == "invalid_argument"
+    bad = json.loads(ctx.tools["ciphervault_push"][1]({
+        "local_only": False, "ack": "all", "replicas": 0,
+    }))
+    assert bad["success"] is False and bad["error_code"] == "invalid_argument"
+
+    # An older CLI without push --ack reports unsupported, never downgrades.
+    monkeypatch.setattr(cv, "_cli_supports_push_ack", lambda cwd=None: False)
+    old = json.loads(ctx.tools["ciphervault_push"][1]({
+        "local_only": False, "ack": "quorum", "replicas": 2,
+    }))
+    assert old["success"] is False and old["error_code"] == "cli_unsupported"
+
+
 # ------------------------------------------------------------ security audit fixes & P1 tools
 
 

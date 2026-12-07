@@ -470,6 +470,7 @@ _OPTIONAL_CLI_CAPABILITIES = {
     "history json": (("history",), ("--json", "--limit"), "a CLI newer than v1.0.38"),
     "restore preview": (("restore",), ("--dry-run", "--json"), "a CLI newer than v1.0.38"),
     "watcher health": (("status",), ("--json", "--watcher"), "a CLI newer than v1.0.38"),
+    "push ack": (("push",), ("--ack", "--replicas"), "a CLI newer than v1.0.41"),
 }
 
 _CLI_PROFILE_SUPPORT: dict[str, bool] = {}
@@ -525,6 +526,11 @@ def _cli_supports_restore_preview(cwd=None) -> bool:
 def _cli_supports_watcher_health(cwd=None) -> bool:
     """`ciphervault status --json --watcher` (recorded watcher/backup evidence)."""
     return _cli_supports_feature("watcher health", cwd)
+
+
+def _cli_supports_push_ack(cwd=None) -> bool:
+    """`ciphervault push --ack quorum|all --replicas N` (WP5 quorum-first ack)."""
+    return _cli_supports_feature("push ack", cwd)
 
 
 def _cli_supports_run_profile() -> bool:

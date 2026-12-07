@@ -77,6 +77,7 @@ from .binary import (  # noqa: E402
     _cli_supports_restore_preview,
     _cli_supports_run_profile,
     _cli_supports_vault_secret,
+    _cli_supports_push_ack,
     _cli_supports_watcher_health,
     _content_range_start,
     _data_bin_dir,

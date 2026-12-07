@@ -209,6 +209,13 @@ fn watcher_health_separates_detection_capture_and_recorded_remote_verification()
     assert_ne!(remote["head"]["snapshot_id"], first["snapshot_id"]);
     assert_eq!(remote["live_check_performed"], false);
     assert!(newer["sync"]["pending"].as_u64().unwrap() >= 1);
+    // WP5: the offsite outbox surface exists even when nothing is owed
+    // (this push was local-only, so every counter is zero/absent time).
+    assert_eq!(newer["sync"]["offsite_pending"], 0);
+    assert_eq!(newer["sync"]["offsite_snapshots"], 0);
+    assert_eq!(newer["sync"]["offsite_endpoints"], 0);
+    assert_eq!(newer["sync"]["offsite_failed"], 0);
+    assert!(newer["sync"]["offsite_oldest_at_utc"].is_null());
     let head_id = remote["head"]["snapshot_id"].as_str().unwrap().to_string();
     assert!(!newer.to_string().contains("SYNTHETIC_WATCH_SECRET"));
 
