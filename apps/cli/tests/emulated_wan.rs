@@ -438,7 +438,19 @@ fn holds_head(node: &OpNode, locator: &str, snapshot_hex: &str) -> bool {
     count_heads(node, locator, snapshot_hex) > 0
 }
 
+/// Points the process-global keystore settings at this vault's test
+/// keystore, the same env `Fleet::cli` gives CLI subprocesses. The
+/// in-process watcher reads them from the environment; without this it
+/// silently depends on whatever keystore the host machine happens to
+/// have (which a clean Linux container does not).
+fn use_vault_keystore(root: &Path) {
+    std::env::set_var("CIPHERVAULT_ACCOUNT_DIR", root.join("isolated-account"));
+    std::env::set_var("CIPHERVAULT_KEYSTORE_PATH", root.join("isolated-master.key"));
+    std::env::set_var("CIPHERVAULT_MASTER_KEY", "66".repeat(32));
+}
+
 async fn drain(root: &Path, fleet: &Fleet) {
+    use_vault_keystore(root);
     let watcher = ciphervault_agent::VaultWatcher::new(ciphervault_agent::WatcherConfig {
         root_dir: root.to_path_buf(),
         debounce: Duration::from_secs(1),
@@ -1108,6 +1120,7 @@ async fn durability_window_body() {
     fleet.init_vault(&root, CONTENT_V1);
     fleet.run_ok(&root, &["push", "-m", "baseline", "--ack", "all"]);
 
+    use_vault_keystore(&root);
     let watcher = ciphervault_agent::VaultWatcher::new(ciphervault_agent::WatcherConfig {
         root_dir: root.clone(),
         debounce: Duration::from_secs(1),
