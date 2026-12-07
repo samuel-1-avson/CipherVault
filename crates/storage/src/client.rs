@@ -26,15 +26,22 @@ pub struct OperatorClient {
 
 impl OperatorClient {
     pub fn new(endpoint: String) -> Self {
-        let http = Client::builder()
+        Self::with_http_client(endpoint, Self::default_http_client())
+    }
+
+    /// The HTTP connection pool every operator client uses by default: 15 s
+    /// request timeout, 5 s connect timeout, idle connections kept for 90 s.
+    /// Pass one clone to several clients (see
+    /// [`crate::MultiOperatorPool::with_http_client`]) to share connections.
+    pub fn default_http_client() -> Client {
+        Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(16)
             .tcp_keepalive(Duration::from_secs(30))
             .build()
-            .unwrap_or_else(|_| Client::new());
-        Self::with_http_client(endpoint, http)
+            .unwrap_or_else(|_| Client::new())
     }
 
     /// Creates a client using a caller-owned HTTP pool. Cloning `reqwest::Client`
@@ -131,7 +138,7 @@ impl OperatorClient {
         self.transport.set_write_voucher(voucher);
     }
 
-    fn account_identity(&self) -> Option<(String, String)> {
+    pub(crate) fn account_identity(&self) -> Option<(String, String)> {
         self.account_identity
             .lock()
             .ok()
