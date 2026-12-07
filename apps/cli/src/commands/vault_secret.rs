@@ -11,8 +11,7 @@ use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use chrono::Utc;
 use colored::Colorize;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
@@ -368,18 +367,18 @@ fn generate_secret_value(format: &str, bytes: usize) -> Result<(&'static str, Ze
     match fmt_lower.as_str() {
         "base64url" => {
             let mut raw = Zeroizing::new(vec![0u8; bytes]);
-            OsRng.fill_bytes(&mut raw);
+            rand::rng().fill_bytes(&mut raw);
             let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*raw);
             Ok(("base64url", Zeroizing::new(encoded)))
         }
         "hex" => {
             let mut raw = Zeroizing::new(vec![0u8; bytes]);
-            OsRng.fill_bytes(&mut raw);
+            rand::rng().fill_bytes(&mut raw);
             Ok(("hex", Zeroizing::new(hex::encode(&*raw))))
         }
         "uuid" => {
             let mut raw = Zeroizing::new([0u8; 16]);
-            OsRng.fill_bytes(&mut *raw);
+            rand::rng().fill_bytes(&mut *raw);
             raw[6] = (raw[6] & 0x0f) | 0x40;
             raw[8] = (raw[8] & 0x3f) | 0x80;
             let formatted = format!(
@@ -398,7 +397,7 @@ fn generate_secret_value(format: &str, bytes: usize) -> Result<(&'static str, Ze
             let mut out = Zeroizing::new(String::with_capacity(bytes));
             let mut chunk = Zeroizing::new([0u8; 64]);
             while out.len() < bytes {
-                OsRng.fill_bytes(&mut *chunk);
+                rand::rng().fill_bytes(&mut *chunk);
                 for &b in chunk.iter() {
                     if b < limit {
                         out.push(ALPHANUMERIC_ALPHABET[(b % 62) as usize] as char);
@@ -467,7 +466,7 @@ fn write_secret_file_atomic(workspace_root: &Path, rel_norm: &str, plaintext: &[
     ensure_no_symlink_escape(workspace_root, rel_path)?;
 
     let mut suffix = [0u8; 8];
-    OsRng.fill_bytes(&mut suffix);
+    rand::rng().fill_bytes(&mut suffix);
     let file_name = full
         .file_name()
         .and_then(|n| n.to_str())
@@ -586,7 +585,7 @@ fn commit_in_memory_snapshot(
     }
 
     let mut snapshot_id = [0u8; 32];
-    OsRng.fill_bytes(&mut snapshot_id);
+    rand::rng().fill_bytes(&mut snapshot_id);
 
     let manifest = SnapshotManifest {
         version: PROTOCOL_VERSION,
@@ -972,7 +971,7 @@ mod tests {
         let db_path = vault_dir.join("vault.db");
 
         let mut vault_id = [0u8; 32];
-        OsRng.fill_bytes(&mut vault_id);
+        rand::rng().fill_bytes(&mut vault_id);
         let recovery_secret = RecoverySecret::generate();
         let recovery_sk = recovery_secret.derive_recovery_signing_key().unwrap();
         let (_, recovery_enc_pk) = recovery_secret.derive_recovery_encryption_keys().unwrap();
@@ -992,7 +991,7 @@ mod tests {
 
         let device_sk = generate_signing_key();
         let mut device_id = [0u8; 32];
-        OsRng.fill_bytes(&mut device_id);
+        rand::rng().fill_bytes(&mut device_id);
         let epoch_key = VaultEpochKey::generate();
 
         let store = LocalVaultStore::open(&db_path).unwrap();

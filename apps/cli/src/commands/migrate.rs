@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
@@ -1009,7 +1009,7 @@ async fn cmd_shred(
             let mut chunk = vec![0u8; 65_536];
             let mut remaining = len;
             while remaining > 0 {
-                rand::rngs::OsRng.fill_bytes(&mut chunk);
+                rand::rng().fill_bytes(&mut chunk);
                 let take = remaining.min(chunk.len() as u64) as usize;
                 handle.write_all(&chunk[..take])?;
                 remaining -= take as u64;

@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use chrono::Utc;
-use rand::RngCore;
+use rand::Rng;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -163,7 +163,7 @@ pub(crate) fn parse_explorer_cid(raw: &str) -> Option<([u8; 32], String)> {
 pub(crate) async fn probe_explorer_replica(endpoint: String, cid: [u8; 32]) -> serde_json::Value {
     let started = std::time::Instant::now();
     let mut nonce = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    rand::rng().fill_bytes(&mut nonce);
     let client = OperatorClient::new(endpoint.clone());
     let outcome = tokio::time::timeout(
         Duration::from_secs(EXPLORER_PROBE_TIMEOUT_SECS),

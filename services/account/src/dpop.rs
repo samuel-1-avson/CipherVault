@@ -237,7 +237,7 @@ pub(crate) fn validate_hybrid_binding_key(hex_key: &str) -> Result<String, Strin
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::RngCore;
+    use rand::Rng;
 
     use crate::test_support::{cleanup, test_app};
 
@@ -299,7 +299,7 @@ mod tests {
         let claims = bound_claims();
         let key = signing_key();
         let mut nonce = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        rand::rng().fill_bytes(&mut nonce);
         let proof = proof_header(&claims, &key, 1500, &nonce);
         let headers = headers_with_proof(&proof);
         verify_dpop(&db, &claims, &headers, 1500).unwrap();
@@ -309,7 +309,7 @@ mod tests {
         ));
         // A fresh nonce is a fresh proof (same-second bursts work).
         let mut nonce2 = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut nonce2);
+        rand::rng().fill_bytes(&mut nonce2);
         assert_ne!(nonce, nonce2);
         let proof2 = proof_header(&claims, &key, 1501, &nonce2);
         verify_dpop(&db, &claims, &headers_with_proof(&proof2), 1501).unwrap();

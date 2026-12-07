@@ -26,7 +26,7 @@ use ml_kem::{
     DecapsulationKey as MlKemDecapsulationKey, EncapsulationKey as MlKemEncapsulationKey, MlKem768,
     Seed as MlKemSeed, B32 as KemB32,
 };
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
@@ -223,7 +223,7 @@ pub fn seal_hybrid(
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let mut ephemeral_seed = Zeroizing::new([0u8; 32]);
-    rand::thread_rng().fill_bytes(ephemeral_seed.as_mut());
+    rand::rng().fill_bytes(ephemeral_seed.as_mut());
     let ephemeral_holder = X25519StaticSecret::from(*ephemeral_seed);
     let ephemeral_public = X25519PublicKey::from(&ephemeral_holder);
 
@@ -234,7 +234,7 @@ pub fn seal_hybrid(
     }
 
     let mut encapsulation_seed = Zeroizing::new([0u8; 32]);
-    rand::thread_rng().fill_bytes(encapsulation_seed.as_mut());
+    rand::rng().fill_bytes(encapsulation_seed.as_mut());
     let (mlkem_ciphertext, mlkem_shared) = recipient
         .mlkem
         .encapsulate_deterministic(&KemB32::from(*encapsulation_seed));
@@ -565,9 +565,9 @@ mod tests {
 
     fn kem_pair() -> (HybridKemSecretKey, HybridKemPublicKey) {
         let mut x = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut x);
+        rand::rng().fill_bytes(&mut x);
         let mut seed = [0u8; MLKEM768_SEED_LEN];
-        rand::thread_rng().fill_bytes(&mut seed);
+        rand::rng().fill_bytes(&mut seed);
         let kem_holder = HybridKemSecretKey::from_seeds(x, seed);
         let public = kem_holder.public_key();
         (kem_holder, public)
@@ -575,7 +575,7 @@ mod tests {
 
     fn sig_pair() -> HybridSigningKey {
         let mut seed = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut seed);
+        rand::rng().fill_bytes(&mut seed);
         HybridSigningKey::from_seeds(seed, [0x5au8; MLDSA65_SEED_LEN])
     }
 

@@ -297,7 +297,7 @@ impl MaintenanceEngine {
                             if let Some(data) = data.as_ref() {
                                 if let Some(info) = operator_pks.get(ep) {
                                     let mut nonce = [0u8; 32];
-                                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+                                    rand::Rng::fill_bytes(&mut rand::rng(), &mut nonce);
                                     let expected_proof =
                                         ciphervault_storage::compute_pos_proof(&cid, &nonce, data);
 

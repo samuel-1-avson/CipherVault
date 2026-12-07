@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 use ciphervault_local_store::LocalVaultStore;
-use rand::RngCore;
+use rand::Rng;
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
@@ -1209,7 +1209,7 @@ impl TempDrillDir {
         }
         for _ in 0..16 {
             let mut rnd = [0u8; 8];
-            rand::thread_rng().fill_bytes(&mut rnd);
+            rand::rng().fill_bytes(&mut rnd);
             let cand = base.join(format!(
                 "cv-drill-{}-{}",
                 std::process::id(),

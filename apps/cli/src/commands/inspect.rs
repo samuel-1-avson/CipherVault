@@ -999,7 +999,7 @@ pub(crate) async fn cmd_doctor(json: bool) -> Result<()> {
 
     // 2. OS keyring round-trip with random (non-secret) bytes.
     let mut probe = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut probe);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut probe);
     match ciphervault_local_store::protect_secret(&probe)
         .ok()
         .and_then(|sealed| ciphervault_local_store::unprotect_secret(&sealed).ok())

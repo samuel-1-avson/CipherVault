@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use colored::*;
-use rand::RngCore;
+use rand::Rng;
 use std::fs;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -2639,7 +2639,7 @@ fn run_on_roomy_thread() {
                 // A per-failure trace id gives fleet operators something
                 // greppable when users paste this block.
                 let mut trace = [0u8; 8];
-                rand::thread_rng().fill_bytes(&mut trace);
+                rand::rng().fill_bytes(&mut trace);
                 eprintln!("{} {}", "Error:".bold().red(), err);
                 for cause in err.chain().skip(1) {
                     eprintln!("  caused by: {cause}");

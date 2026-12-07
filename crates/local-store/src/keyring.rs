@@ -233,7 +233,7 @@ pub mod portable_keystore {
                 rand::random::<u128>()
             ));
             let mut key = Zeroizing::new([0u8; 32]);
-            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, key.as_mut());
+            rand::Rng::fill_bytes(&mut rand::rng(), key.as_mut());
             let publication = (|| -> std::io::Result<()> {
                 let mut file = ciphervault_file_lock::create_secret_file(&temporary)?;
                 file.write_all(key.as_ref())?;
@@ -296,7 +296,7 @@ pub mod portable_keystore {
         }
         // Brand-new keystore: generate + persist a random salt.
         let mut salt = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
         if let Some(parent) = salt_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -401,7 +401,7 @@ pub(crate) fn format_macos_security_add_command(key: &[u8; 32]) -> zeroize::Zero
 #[cfg(not(windows))]
 mod os_keyring {
     use super::*;
-    use rand::RngCore;
+    use rand::Rng;
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
@@ -576,7 +576,7 @@ mod os_keyring {
             return Ok(existing);
         }
         let mut generated = Zeroizing::new([0u8; 32]);
-        rand::thread_rng().fill_bytes(&mut *generated);
+        rand::rng().fill_bytes(&mut *generated);
         match store_key(&generated) {
             Ok(()) => {}
             Err(err) => {

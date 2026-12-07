@@ -4,7 +4,7 @@
 
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
-use rand::RngCore;
+use rand::Rng;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -150,7 +150,7 @@ fn check_operator_binary(binary: &Path) -> Result<()> {
 
 fn generate_service_token() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

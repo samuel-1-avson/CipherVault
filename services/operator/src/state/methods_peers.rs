@@ -410,7 +410,7 @@ impl OperatorState {
             return Ok(id);
         }
         let mut id_bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut id_bytes);
+        rand::rng().fill_bytes(&mut id_bytes);
         let id = hex::encode(id_bytes);
         lock.push(JoinRequestRecord {
             request_id: id.clone(),
