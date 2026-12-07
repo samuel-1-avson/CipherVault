@@ -594,6 +594,92 @@ desktop's WSL2 VM — same CPU and physical disk as the Windows runs,
 kernel and filesystem Linux, but **not** an e2-micro. Hybrid signing
 was profiled; strict-auth mode still was not.
 
+### 4.5 Emulated WAN (WP10)
+
+An acceptance harness (`apps/cli/tests/emulated_wan.rs` plus
+`apps/cli/tests/common/wan_proxy.rs`) runs the real `ciphervault`
+binary and real in-process operators over HTTP behind one delay proxy
+per operator on loopback, under a declared topology
+(`regional@metro-a`, `regional@metro-b`, `offsite@us-central1` ×2,
+`offsite@us-east1`, optional `local=`) with real identity pins.
+The proxy delays each direction by a configurable one-way delay
+(strict FIFO, arrival-timestamped), delays upstream connects by one
+RTT (TCP handshake stand-in), and switches between open, blackhole
+and refuse at runtime. Correctness tests run at r = 4 ms/offsite
+40 ms RTT and are not ignored; the matrix below is ignored and
+release-only. Everything here is **emulated**: plain HTTP (no TLS),
+no DNS, no loss or congestion, legacy security mode, desktop
+hardware, and five operators sharing one process — including the
+production per-process `bounded_io` cap of 16, which a real fleet
+gets per operator machine. Measured 2026-12-07 on
+`feat/wp10-emulated-wan`, two runs; ranges span both.
+
+**Correctness (WP5 end to end).** All scenarios pass: quorum ack at
+k = 2 with offsite queued and not yet holding the head; kill right
+after the durable line (outbox rows survive, pull from the regional
+pair alone succeeds with offsite refusing, then convergence);
+one/both regionals down (ack moves offsite); placement-impossible
+with `local=` up (ack refused, never printed durable); drain through
+an offsite partition (failed row visible with attempts/last_error,
+then heals); operator restart on the same data dir mid-drain
+(converges, head stored once); `--ack all` waits for everyone and
+clears superseded rows. The mixed-protocol case (g) was not built —
+the proxy is byte-level, not HTTP-aware; the existing pool- and
+transport-level fallback tests cover v1 fallback.
+
+**Matrix: the real HTTP stack obeys the round-trip model where this
+machine lets it.** Resident-pool cells (n = 1, B = 1) fit the model
+closely: ack-all is flat across the whole r sweep as predicted
+(v2 p50 1473–1495 ms vs model 1489; v1 2197–2225 vs 2209; residuals
+within ±20 ms in almost every cell), and quorum cells at RTT 2–5 ms
+fit within ~15 ms (v2 p50 52–77 ms). CLI-process cells fit the same
+counts plus a process floor (v2 quorum floor 143–169 ms, v1
+180–215 ms): ack-all is flat (v1 4753–4901, v2 2841–2900 ms) and
+clean quorum medians follow RT × RTT (v1 at RTT 50: 999–1000 ms vs
+model 965–1039). Two contaminations, both reported rather than
+smoothed over: (i) this workstation's filesystem stalls (§4.4) put a
+1.7–4.2 s quantum into the tail of many quorum cells (p95s up to
+11 s in early old-proxy runs), occasionally shifting a median; and
+(ii) quorum bursts run five pipelines at once against the shared
+in-process I/O cap, which a real fleet does not share. An early
+proxy version also stacked its delay per TCP segment; those runs
+were discarded and the pump was fixed (reader/writer split) before
+the runs reported here.
+
+**Durability window.** With the production drain loop running at
+its 30 s cadence, ack-to-all-offsite-durable over 10 pushes measured
+p50 31.2 s, p95 31.4 s, max 31.4 s. The tightness is phase-locking:
+each push went out just after the previous convergence tick, so
+almost every sample waited nearly a full cadence (the agent's own
+`lag_secs` agrees: 30–32 s). The bound, not the sample phase, is the
+claim: at most one cadence (30 s) plus one offsite drain replication
+(seconds at offsite RTT) while an agent runs — comfortably inside
+the §5 lag SLO. Without an agent, rows wait visibly (TUI `Offsite`
+line, outbox summary) until the next agent or `push --ack all`; the
+snapshot stays durable in the k acked domains throughout.
+
+**r_max (from the model fitted to the clean cells).** Quorum-ack p95
+≈ floor + RT × RTT + ~15 ms clean tail, with RT = 6 (v2 resident,
+floor 40–46 ms), RT = 7 (v2 CLI incl. one connection RTT, floor
+143–169 ms), RT = 9/15 for v1 resident/CLI:
+
+| Path | 100 ms SLO | 400 ms SLO |
+| --- | --- | --- |
+| v2, resident pool (warm) | RTT ≤ ~7 ms | RTT ≤ ~57 ms |
+| v2, CLI process (warm HTTP) | unreachable: floor alone > 100 ms | RTT ≤ ~32 ms |
+| v2, CLI cold (+TLS 1 RTT + ~60 ms CPU, DNS ~20 ms cached, from §1) | unreachable | RTT ≤ ~18 ms |
+| v1, resident (for the interim row) | RTT ≤ ~5 ms | RTT ≤ ~37 ms |
+
+So WP2's "r p95 ≤ 25 ms" acceptance is consistent with the interim
+400 ms SLO but **not** with the 100 ms v2 SLO, which needs r p95 of
+about 7 ms and a resident (agent) push path; a cold CLI process
+cannot meet 100 ms at any r on this hardware. §5 and §9 WP2 are
+updated accordingly; choosing between those thresholds is the
+owner's provider/budget decision. The Linux matrix was not run:
+the container route needs package downloads (`apt`) that WP10's
+constraints reserve for owner approval, and the shared-semaphore
+artefact above is process topology, not platform.
+
 ## 5. Decision: topology and SLOs
 
 ```text
@@ -635,7 +721,7 @@ CIPHERVAULT_OPERATOR_REGIONS="local=http://127.0.0.1:8201;regional@metro-a=https
 | Local status / read, warm | p95 < 10 ms | Measured 0.53 ms warm and 1.75 ms on a new connection (release loopback, §4.1). |
 | Regional read, warm | p95 < 50 ms | One RTT plus about 1 ms. Requires choosing a site with r p95 ≤ 40 ms (WP2). |
 | Durable push ack, today's protocol, k = 2 regional | p95 < 400 ms | About 19 × r (cold CLI) plus the measured write-path floor (72 ms p95 on this desktop; slower on small VMs). Achievable if r p95 ≤ ~15 ms. Interim target. |
-| Durable push ack after protocol v2 (WP6) | p95 < 100 ms | As built 4 + ⌈n/256⌉ + ⌈u/c⌉ warm RTT per operator (7 for a first minimal push, about 6 later; §2), plus 2 for a cold CLI setup, plus the write-path floor: on Linux that floor is now the durable writes themselves (about 1.4–4.8 ms per state write on a WSL2 disk, §4.4), not §4.3's Windows-inflated 8–10 ms proofs/appends. Needs r p95 ≤ ~10 ms and low single-digit fsync latency on real operator disks. |
+| Durable push ack after protocol v2 (WP6) | p95 < 100 ms | Emulated (§4.5): reachable only on the resident/agent path (floor 40–46 ms + 6×RTT), which needs r p95 ≤ ~7 ms. A cold CLI process cannot meet it at any r on this hardware: its measured floor alone is 143–169 ms before TLS/DNS. Treat 100 ms as the resident-push SLO; CLI pushes follow the interim target. Also needs low single-digit fsync latency on real operator disks (§4.4). |
 | Offsite replication lag (online client) | p95 < 5 min; warn at 15 min; alarm at 1 h; never silent | The outbox drains on the agent's next tick. A WAN push is about 3–4 s, so minutes leave room for retries. |
 | Cold WAN status (unchanged path) | Reported as is, cold and warm labelled separately | Distance; not a target. |
 
@@ -789,7 +875,7 @@ security impact, and what must be deployed before the next one.
 
 **WP2: Measure candidate regional sites.** Research/infra. 0.5 day of work plus a week of elapsed sampling.
 - **Method:** run `operator_baseline.py --hosts <candidate test endpoints>` against temporary endpoints in 3–5 candidate regions or colos. Sample at several times of day for at least 7 days.
-- **Acceptance:** two sites in distinct failure domains (different providers, or same provider in distinct metros) with r p95 ≤ 25 ms.
+- **Acceptance:** two sites in distinct failure domains (different providers, or same provider in distinct metros). **Threshold re-derived by WP10 (§4.5) — an input for the owner's provider and budget decision:** r p95 ≤ ~7 ms keeps the 100 ms resident-ack SLO reachable; r p95 ≤ 25 ms (the previous figure) only supports the interim 400 ms SLO (CLI cold path needs ≤ ~18 ms for that). State which SLO the chosen sites are being bought for when accepting them.
 - **Needs from the owner:** choice of providers and budget. Temporary endpoints need cloud credentials, which this session does not have.
 - **Deploy:** throwaway test endpoints only.
 
@@ -934,9 +1020,12 @@ verified locally only. Results in §4.2.
     Local-store tests cover the atomic ack, survival across a reopen
     (crash), the prune guard and per-endpoint supersession. There are also a
     TUI render test and a finality placement test.
+- **End-to-end coverage (added by WP10, §4.5):** `apps/cli/tests/emulated_wan.rs`
+  drives the real binary's `push --ack quorum` against real in-process
+  operators behind delay proxies: quorum ack and outbox queueing,
+  kill-after-durable-line, partitions, drain retry/restart, and
+  `--ack all` rollback.
 - **Not done or not proven:**
-  - No end-to-end test drives `push --ack quorum` against real operators; it
-    is covered at the pool and store layers.
   - The agent's own captures still use wait-for-all. Only the drain is new.
   - The durability window is only as short as the agent's uptime: with no
     agent running, rows wait for the next agent or a `push --ack all`.
@@ -1115,6 +1204,39 @@ verified locally only. Measurements and verdicts in §4.4.
   this build (R5c, owner approval). Rollback: previous image; the
   cache is memory-only and the log format is unchanged.
 
+**WP10: Emulated-WAN acceptance harness for WP5 and WP6.** Tests only.
+**Implemented on `feat/wp10-emulated-wan`** (on `feat/wp9-write-path`),
+verified locally only. Measurements in §4.5.
+- **Files:** `apps/cli/tests/emulated_wan.rs` (fleet fixture, correctness
+  tests, ignored latency matrix and durability-window benches) and
+  `apps/cli/tests/common/wan_proxy.rs` (loopback delay/partition proxy).
+  No production code changed; no test-only knobs in production paths.
+- **Proved end to end (emulated):** quorum ack only at k distinct
+  off-host domains with offsite visibly queued; crash immediately after
+  the durable line loses nothing (outbox persisted atomically before
+  the ack is printed); pull from the regional pair alone at ack time;
+  partitions move or refuse the ack and retry drains with visible
+  state; `local=` never counts; `--ack all` is the rollback and manual
+  catch-up. Durability window with the agent drain at its 30 s cadence:
+  ≤ one cadence plus one offsite replication (measured p50 31.2 s,
+  phase-locked samples, §4.5).
+- **Model check:** resident cells fit §2's counts through real HTTP
+  (ack-all flat, residuals within ±20 ms in almost every cell); CLI
+  cells fit the same counts plus a 143–215 ms process floor. Windows
+  filesystem stalls and the in-process shared `bounded_io` cap
+  contaminate quorum-cell tails on this machine; both are reported in
+  §4.5, neither is hidden by retries.
+- **r_max (input to WP2):** 100 ms needs r p95 ≤ ~7 ms and the resident
+  path; a cold CLI cannot meet it at any r here. 400 ms needs ≤ ~32 ms
+  warm / ≤ ~18 ms cold-with-TLS for CLI, ≤ ~57 ms resident. WP2's
+  acceptance is split accordingly (§9 WP2, §5).
+- **Not proven:** everything is emulated — no TLS, DNS, loss,
+  congestion, strict-auth or e2-micro measurement; the Linux matrix
+  was not run (container route needs package downloads, an owner OK);
+  mixed v1/v2 operators under latency (case (g)) rely on the existing
+  fallback tests. This suite is the acceptance run to point at real
+  WP3 endpoints before any default flips (§10).
+
 **WP7: Parallel chunk fetch for `pull`/`restore`/`recover`/`run`.** Client. 1 day.
 - **Files:** `apps/cli/src/commands/{restore.rs,recover.rs,run/mod.rs}` (bounded `FuturesUnordered`).
 - **Effect:** N to ⌈N/c⌉ round trips for missing chunks.
@@ -1146,7 +1268,10 @@ WP5, to reach the 100 ms target. WP8 at any time.
 - **WP5:**
   - Ship behind `--ack quorum` (default `--ack all`) and soak with the agent
     for one week, watching outbox lag in the TUI.
-  - Then flip the default only for declared topologies.
+  - Before the soak, rerun the WP10 harness (`emulated_wan`, §4.5)
+    against the real WP3 endpoints — it is the acceptance suite for the
+    ack semantics — and only then flip the default, solely for declared
+    topologies.
   - Rollback: `--ack all`. Existing outbox entries keep draining.
 - **WP6:**
   - Operators first (R5c, with rollback images kept as for 1.0.38), then
@@ -1202,3 +1327,8 @@ WP5, to reach the 100 ms target. WP8 at any time.
   change, not a protocol change, and is untested against operator limits.
 - **Strict-auth mode is not benched.** Every loopback number, §4.3
   included, is legacy security mode (no enrollment lookups).
+- **WP10 is emulation, not a WAN measurement** (§4.5): no TLS, DNS,
+  loss or congestion behavior, no e2-micro timing, and five operators
+  sharing one process (including its global I/O cap). Its r_max table
+  is a model fitted to emulated cells on Windows with stall-tainted
+  tails, to be re-run against real WP3 endpoints.
