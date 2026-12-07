@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 pub use chain::{SovereignAnchorClient, SovereignAnchorReport};
 pub use client::OperatorClient;
 pub use error::StorageError;
-pub use pool::MultiOperatorPool;
+pub use pool::{MultiOperatorPool, OperatorConnectionCache};
 pub use topology::{OperatorTier, OperatorTopology};
 pub use transport::{HttpTransport, MemoryTransport, OperatorTransport};
 pub use types::{

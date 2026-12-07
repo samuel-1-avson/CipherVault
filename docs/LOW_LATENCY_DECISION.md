@@ -4,6 +4,7 @@
 - **Branch:** `feat/low-latency-placement`, based on `feat/tui-quiet-vault` @ `d409d59` (PR #151).
 - **Verification:** local only. CI is billing-locked, so no part of this is production-ready.
 - **Raw data:** [`docs/latency/2026-12-06/`](latency/2026-12-06/), produced by [`scripts/latency/operator_baseline.py`](../scripts/latency/operator_baseline.py).
+- **WP4 (client connection hygiene):** implemented on `feat/wp4-connection-hygiene`, stacked on this branch. Results in §4.2, status in §9.
 
 ## 0. Summary
 
@@ -153,7 +154,8 @@ without a closer operator.
 `default-features = false, features = ["json", "rustls-tls"]` (`Cargo.toml`).
 `Cargo.lock` lists no `h2` dependency for reqwest, so the CLI, agent and TUI
 speak **HTTP/1.1 only** even though Caddy offers h2 and h3. Each concurrent
-request to one operator needs its own TCP+TLS connection.
+request to one operator needs its own TCP+TLS connection. *(WP4 adds the
+`http2` feature; see §9.)*
 
 **Write path: sequential round trips per operator** (from
 `crates/storage/src/pool.rs` `replicate_to_single_operator` and
@@ -205,7 +207,15 @@ write to production.
 
 - **Agent (`apps/agent/src/watcher.rs`).** Builds a new `MultiOperatorPool`,
   with new reqwest clients, for every sync (lines 397, 473). Every background
-  sync pays a cold handshake to every operator.
+  sync pays a cold handshake to every operator. *(Fixed by WP4.)*
+- **Audit anchor after a push (`apps/cli/src/commands/agent_log.rs`
+  `anchor_agent_audit`).** Found during WP4, not changed by it. After the
+  push is durable, it builds another pool, so new connections, and visits
+  the operators one at a time: handshake, challenge, session and PUT, about
+  5 sequential round trips each, so about 15 × RTT (about 3.6 s at 240 ms)
+  of command wall time. It is outside the durable acknowledgement. Reusing
+  the push's pool and contacting the operators concurrently would bring it
+  to about 3 round trips.
 - **`pull`/`restore`/`recover`/`run`.** Serve chunks from the local store
   first. A missing chunk was fetched one CID at a time (`cmd_pull` in
   `restore.rs`, `recover.rs`, `run/mod.rs`), so N missing chunks cost N
@@ -233,11 +243,11 @@ write to production.
 | **Regional operator pair (nearest cloud/colo)** | Push ≈ (14 to 19) × r, where r is the regional RTT. r is **not measured** (WP2). | **Chosen** for the durable quorum. It needs **two** nodes in distinct failure domains. With one regional node plus offsite, a quorum of two still waits for the offsite RTT. |
 | **GeoDNS** | Clients pin an identity key per endpoint (`MultiOperatorPool::new`, `CIPHERVAULT_OPERATOR_PINS`). One hostname answering as different operators would fail `Operator identity differs from its enrolled key`. | **Rejected** for operator names. Explicit client-side placement (`CIPHERVAULT_OPERATOR_REGIONS`) gives the same choice without breaking pinning. GeoDNS would be acceptable only for a stateless discovery name. |
 | **Anycast** | Operators are stateful. Challenges, sessions, leases and recovery logs are per node. A BGP shift mid-push lands later requests on another node, and quorum accounting would count one "endpoint" whose bytes are on several machines. | **Rejected.** It breaks session state and makes durability counts meaningless. |
-| **HTTP/2** | Caddy offers h2 (ALPN, measured). The CLI's reqwest lacks it. | **Adopt later (WP4).** It saves the extra handshakes of parallel uploads (up to 2 RTT on the first upload group). It does not shorten the 14–15 round-trip critical path. |
+| **HTTP/2** | Caddy offers h2 (ALPN, measured). The CLI's reqwest lacks it. | **Adopted (WP4).** It saves the extra handshakes of parallel uploads (up to 2 RTT on the first upload group). It does not shorten the 14–15 round-trip critical path. |
 | **HTTP/3 / QUIC** | Caddy advertises `h3`. reqwest's HTTP/3 needs the unstable `reqwest_unstable` cfg. | **Defer.** A 1-RTT combined handshake saves about 1 RTT on a cold connection. **0-RTT is rejected for every write** (challenge, session, PUT, lease, append): early data is replayable. |
 | **TLS session resumption** | TLS 1.3 resumption is still 1 RTT without 0-RTT. Every CLI command is a new process, so the in-memory cache does not survive. | **Marginal.** It saves CPU, not round trips. |
 | **DNS caching** | Misses cost 144–850 ms, and the short TTLs make misses frequent after a few idle minutes. | **Small infra fix (WP8):** raise A-record TTLs. This changes DNS, so it needs approval. Client-side IP pinning is rejected: it bypasses DNS-based rotation and complicates certificates. |
-| **Preconnect / warm-up** | The agent re-handshakes every sync. A CLI push chunks and encrypts before its first request. | **Adopt (WP4).** Keep one pool in the agent. Open connections in parallel with local chunking. Saves 2 RTT (plus DNS) per sync or push when local work overlaps. |
+| **Preconnect / warm-up** | The agent re-handshakes every sync. A CLI push chunks and encrypts before its first request. | **Adopted (WP4).** Keep one pool in the agent. Open connections in parallel with local chunking. Saves 2 RTT (plus DNS) per sync or push when local work overlaps. |
 | **Batching / fewer round trips** | 6 + 3⌈n/c⌉ + B per push. | **Adopt (WP6, protocol v2):** combined put-if-absent with proof of storage, lease commit that returns fresh-nonce readback proofs, ordered batch append with discovery. Target 4–5 round trips. |
 | **Parallel uploads** | Already parallel across operators and within groups of 4. | Keep. On HTTP/1.1 more concurrency means more handshakes. Pair it with HTTP/2. |
 | **Early quorum acknowledgement** | Today the push waits for the slowest operator (pinned by test). | **Adopt (WP5)**, but only with a declared topology, the placement rules of this branch, and a persisted outbox. Never as silent best-effort. |
@@ -292,6 +302,80 @@ What this shows:
   disabled for the bench (§8). An e2-micro-class node has a much slower CPU
   and disk than this desktop, so its per-request write cost is likely larger
   and is **not measured**.
+
+### 4.2 WP4 before and after (loopback, measured)
+
+Same bench, same workstation, release builds, two runs each:
+
+- **Before:** `da0044f` (this branch), 2026-12-06 19:44–19:46 UTC.
+- **After:** `ce21d3c` (`feat/wp4-connection-hygiene`), 20:12–20:14 UTC. It
+  adds `push_3_replicas_cached_connections`: a new pool per push over one
+  `OperatorConnectionCache`, which is what the agent does after WP4.
+
+Milliseconds, p50 / p95 / max. n is 200, 50 and 30 per push case, as in §4.1.
+
+| Case | Before, run 1 | Before, run 2 | After, run 1 | After, run 2 |
+| --- | --- | --- | --- | --- |
+| `/v1/info`, reused connection | 0.35 / 0.47 / 0.91 | 0.33 / 0.41 / 0.64 | 0.52 / 1.81 / 3.75 | 0.30 / 0.52 / 0.77 |
+| `/v1/info`, new TCP connection | 1.09 / 1.39 / 1.69 | 1.03 / 1.28 / 1.71 | 1.26 / 1.96 / 2.34 | 1.02 / 1.30 / 2.60 |
+| Push, fresh pool | 47.0 / 60.0 / 66.4 | 49.6 / 65.5 / **10 118** | 58.6 / 101.5 / **7 747** | 48.5 / 57.4 / 75.6 |
+| Push, reused pool | 49.5 / 78.2 / 87.3 | 44.7 / 59.9 / 160.8 | 48.6 / 487.3 / **10 069** | 48.8 / 59.2 / 132.6 |
+| Push, cached connections (agent after WP4) | — | — | 53.3 / 63.4 / 66.5 | 55.2 / 73.0 / **10 071** |
+
+What this shows:
+
+- **No change on loopback, as expected.** Push medians stay between 45 and
+  59 ms before and after. Two runs of the same build differ as much as
+  before and after do.
+- **Why loopback cannot show WP4.** A new loopback connection costs about
+  0.7 ms more than a reused one (new minus reused `/v1/info`). On the WAN a
+  new connection costs 2 RTT plus DNS, about 500 ms. Loopback is plain
+  HTTP, and prior knowledge stays off, so HTTP/2 is never negotiated here.
+- **The cached-connections case** builds new clients per push, and each
+  transport also builds its own redirect-free control client. Its p50 is a
+  few milliseconds above the reused pool in both runs. Not profiled.
+- **Stalls of several seconds, before and after.** Four push cases had a
+  single push (of 30) that took 7.7–10.1 s: before run 2 (fresh pool),
+  after run 1 (fresh and reused pools) and after run 2 (cached
+  connections). Three of the four took 10.07–10.12 s, which points to a
+  10 s timeout somewhere on the loopback write path. One is on the
+  unchanged baseline, so WP4 did not introduce them. They set p99 and the
+  maximum. The reused pool in after run 1 also had two pushes near 0.5 s,
+  which set its p95. The §4.1 runs earlier the same day had none. Another
+  agent session was active on this machine during these runs; its load
+  was not controlled. **Not investigated.**
+
+The evidence that the mechanisms work comes from tests that count real TCP
+connections on a loopback stub (`crates/storage/src/pool.rs`), not from
+these timings:
+
+- `connection_cache_reuses_connections_across_pools_but_not_client_state`: a
+  pool per sync opens a new connection every time; the cache reuses one
+  across pools while trace ID and account identity start empty; a pin or
+  operator-list change replaces the connections.
+- `preconnect_sends_one_anonymous_info_request_and_warms_the_pool`: the
+  warm-up is one `GET /v1/info` with no `X-CipherVault-*` or
+  `Authorization` header, even with a trace ID and account identity set,
+  and the pool's next request reuses its connection.
+
+Expected WAN effect (model, **not measured**):
+
+- **Agent:** saves DNS plus 2 RTT (about 0.5 s at 240 ms) on every sync
+  that starts within 90 s of the previous one. Operators are contacted in
+  parallel, so that is per sync, not per operator. Syncs further apart
+  reconnect as before.
+- **Push:** saves min(L, DNS + 2 RTT) before the first write, where L is
+  the local work between the warm-up and replication: authority checks,
+  capture, encryption, the local commit and head signing. A hardware-token
+  touch makes L several seconds; L is **not measured** otherwise. This
+  assumes HTTP/2, where the warmed connection is usable as soon as its
+  handshake completes. On HTTP/1.1 it becomes usable only after the
+  `/v1/info` answer, one RTT later.
+- **HTTP/2:** the concurrent requests of an upload group share one
+  connection, which saves up to 2 RTT on the first group of a cold push.
+- **How to measure it:** `replication_ms` in `PUSH_OK` and
+  `WATCH_SYNC_OK`. For the agent, compare syncs with
+  `connection_pool_reused` true and false.
 
 ## 5. Decision: topology and SLOs
 
@@ -500,7 +584,9 @@ security impact, and what must be deployed before the next one.
 - **Needs:** cloud credentials, DNS records and TLS for two hostnames, and **explicit owner approval** (production change).
 - **Deploy:** both nodes healthy and meshed before WP5 is enabled.
 
-**WP4: Client connection hygiene.** Client. 1–2 days.
+**WP4: Client connection hygiene.** Client. 1–2 days. **Implemented on
+`feat/wp4-connection-hygiene`** (`5b6ffb3`, `5ddcd91`, `53f28e6`, `ce21d3c`),
+verified locally only. Results in §4.2.
 - **Files:**
   - `apps/agent/src/watcher.rs`: one long-lived `MultiOperatorPool` / `reqwest::Client` across syncs.
   - `apps/cli/src/commands/push.rs`: preconnect (`get_info` to every operator) concurrently with chunking and encryption.
@@ -513,6 +599,41 @@ security impact, and what must be deployed before the next one.
 - **Tests:** a paused-clock test that a reused pool skips handshakes (needs a handshake-cost hook in `DelayTransport`); HTTP/2 conformance leg in `services/operator/tests/transport_conformance.rs`.
 - **Security:** the h2 dependency surface (client side only).
 - **Deploy:** nothing server-side.
+- **As built:**
+  - **Agent:** `OperatorConnectionCache` (`crates/storage/src/pool.rs`)
+    keeps one `reqwest::Client` per watcher and hands each sync a fresh
+    `MultiOperatorPool` over it (`MultiOperatorPool::with_http_client`).
+    It is rebuilt when the operator list or `CIPHERVAULT_OPERATOR_PINS`
+    changes. Pins, vault scope, account identity, trace ID and voucher stay
+    per sync, as before, and every replication fetches and checks each
+    operator identity again.
+  - **Push:** `MultiOperatorPool::preconnect` is spawned before signing and
+    capture, on the pool that replication then uses. It sends only an
+    anonymous `GET /v1/info`. It is skipped with `--local`, when the
+    operator configuration fails to load (the error still surfaces after
+    the local commit, as before) and when `--replicas` exceeds the operator
+    count. A warm-up still running after replication is aborted.
+  - **HTTP/2:** the workspace reqwest dependency gains `http2`. `Cargo.lock`
+    only adds `h2` (0.4.20, already locked through hyper) to reqwest's
+    dependencies. The feature also reaches the operator and account
+    services' outbound reqwest clients, which may now negotiate h2 with TLS
+    peers that offer it.
+  - **Measure:** `replication_ms` on `PUSH_OK` and `WATCH_SYNC_OK`, plus
+    `connection_pool_reused` on `WATCH_SYNC_OK`; the bench case
+    `push_3_replicas_cached_connections`. The `Replication:` line that
+    `push` prints no longer includes the audit anchor.
+- **Deviations from the plan:**
+  - No paused-clock `DelayTransport` hook. Two storage unit tests count real
+    TCP connections on a loopback HTTP stub instead (§4.2).
+  - No HTTP/2 conformance leg. `transport_conformance.rs` passes unchanged
+    (36 tests) with `http2` enabled, but its HTTP leg is plain HTTP on
+    loopback, so it still speaks HTTP/1.1. h2 is only negotiated over TLS,
+    and no local test provides a TLS endpoint, so **h2 against Caddy is not
+    exercised**.
+- **Not done:** the agent does not preconnect, so a sync more than 90 s
+  after the previous one still reconnects; it could warm up during its
+  debounce window. The audit anchor after a push still reconnects and runs
+  sequentially (§2).
 
 **WP5: Quorum-first acknowledgement with a durable outbox.** Client. 3–5 days.
 - **Files:**
@@ -625,7 +746,8 @@ WP5, to reach the 100 ms target. WP8 at any time.
 - **LAN tier latency.**
 - **The Rust client's own TLS handshake cost** (rustls) and its HTTP/2 or
   HTTP/3 behaviour. Measured here with Schannel curl and a Python TLS probe
-  only.
+  only. WP4 enables HTTP/2 in the client, but no local test negotiates it
+  (§9), so h2 against Caddy is untested.
 - **Production handler time.** No `Server-Timing` on v1.0.38, and `/metrics`
   was deliberately not probed.
 - **Deployed Caddy configuration** (keep-alive and idle timeouts are inferred
@@ -634,6 +756,11 @@ WP5, to reach the 100 ms target. WP8 at any time.
   workstation. p99 values from n = 30 are rough, and p95 from n = 10 (DNS) is
   indicative only.
 - **Agent cold-pool cost.** Established from code, not measured.
+- **WP4's WAN effect.** The savings in §4.2 are a model. Loopback cannot
+  show them, and no push or sync ran against the public fleet. The
+  `replication_ms` field exists to observe them.
+- **The loopback stalls of 7.7–10.1 s** (§4.2), on code before and after
+  WP4. Cause unknown.
 - **The loopback numbers** come from legacy security mode, with all three
   operators and the client sharing one desktop, one disk and one runtime.
 - **The per-request write cost** (about 5 ms on loopback) is not profiled,

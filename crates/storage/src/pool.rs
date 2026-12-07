@@ -95,20 +95,50 @@ pub struct MultiOperatorPool {
     topology: OperatorTopology,
 }
 
+/// Trims trailing slashes, sorts and deduplicates operator endpoints, the
+/// canonical form every pool constructor uses.
+fn normalize_endpoints(endpoints: Vec<String>) -> Vec<String> {
+    let mut endpoints: Vec<String> = endpoints
+        .into_iter()
+        .map(|e| e.trim_end_matches('/').to_string())
+        .collect();
+    endpoints.sort();
+    endpoints.dedup();
+    endpoints
+}
+
 impl MultiOperatorPool {
     pub fn new(endpoints: Vec<String>) -> Self {
-        let mut endpoints: Vec<String> = endpoints
-            .into_iter()
-            .map(|e| e.trim_end_matches('/').to_string())
-            .collect();
-        endpoints.sort();
-        endpoints.dedup();
         let pins = std::env::var("CIPHERVAULT_OPERATOR_PINS").ok();
-        let clients = endpoints
+        Self::build(endpoints, pins.as_deref(), OperatorClient::new)
+    }
+
+    /// Like [`Self::new`], but every operator client sends its requests
+    /// through `http`, a caller-owned connection pool (cloning a
+    /// `reqwest::Client` shares its pool). Only TCP/TLS connections are
+    /// shared: pins, vault scope, account identity, trace ID and write
+    /// voucher start empty per client exactly as with [`Self::new`], and
+    /// each replication still fetches and verifies every operator identity.
+    /// See [`OperatorConnectionCache`].
+    pub fn with_http_client(endpoints: Vec<String>, http: reqwest::Client) -> Self {
+        let pins = std::env::var("CIPHERVAULT_OPERATOR_PINS").ok();
+        Self::build(endpoints, pins.as_deref(), |endpoint| {
+            OperatorClient::with_http_client(endpoint, http.clone())
+        })
+    }
+
+    /// Shared body of the constructors: normalizes the endpoints, makes one
+    /// client per endpoint and applies `CIPHERVAULT_OPERATOR_PINS` (`pins`).
+    fn build(
+        endpoints: Vec<String>,
+        pins: Option<&str>,
+        client_for: impl Fn(String) -> OperatorClient,
+    ) -> Self {
+        let clients = normalize_endpoints(endpoints)
             .into_iter()
             .map(|endpoint| {
-                let client = OperatorClient::new(endpoint.clone());
-                if let Some(pins) = &pins {
+                let client = client_for(endpoint.clone());
+                if let Some(pins) = pins {
                     let pin = pins.split(',').find_map(|entry| {
                         entry
                             .trim()
@@ -208,6 +238,31 @@ impl MultiOperatorPool {
             concurrency.clamp(1, MAX_OBJECT_CONCURRENCY),
             Ordering::Relaxed,
         );
+    }
+
+    /// Opens a connection to every operator before replication by fetching
+    /// its public `/v1/info`, so the TCP+TLS handshake (and DNS) overlaps
+    /// the caller's local work instead of preceding the first write.
+    ///
+    /// Nothing secret or vault-scoped is sent: `/v1/info` is an anonymous
+    /// GET that carries no session, vault scope, account identity, trace ID
+    /// or voucher, whatever this pool's clients hold. A client whose pin
+    /// configuration was rejected sends nothing. The answers are only
+    /// counted: replication fetches and checks every identity again.
+    ///
+    /// The returned future owns clones of the clients, which share their
+    /// connection pools with this pool, so it can be spawned while the
+    /// caller works. It resolves to the number of operators that answered
+    /// with a valid identity.
+    pub fn preconnect(&self) -> impl std::future::Future<Output = usize> + Send + 'static {
+        let clients = self.clients.clone();
+        async move {
+            join_all(clients.iter().map(OperatorClient::get_info))
+                .await
+                .into_iter()
+                .filter(Result::is_ok)
+                .count()
+        }
     }
 
     /// Discovers active peer operators from current endpoints via P2P gossip and dynamically expands the pool.
@@ -827,6 +882,79 @@ impl MultiOperatorPool {
     }
 }
 
+/// Keeps one HTTP connection pool alive across short-lived
+/// [`MultiOperatorPool`]s, for a resident process such as the watcher agent.
+///
+/// [`MultiOperatorPool::new`] builds new HTTP clients, so every sync pays a
+/// new TCP+TLS handshake (2 round trips plus DNS) to every operator.
+/// [`Self::pool`] instead returns a fresh pool, with fresh per-sync client
+/// state, over one cached `reqwest::Client`: a sync that starts within the
+/// 90 s idle timeout of the previous one reuses its connections. The cached
+/// client is replaced whenever the operator list or
+/// `CIPHERVAULT_OPERATOR_PINS` changes, so a changed identity configuration
+/// never rides on an old connection.
+///
+/// Use it from one Tokio runtime: a connection belongs to the runtime that
+/// opened it.
+#[derive(Default)]
+pub struct OperatorConnectionCache {
+    slot: std::sync::Mutex<Option<CachedHttp>>,
+}
+
+struct CachedHttp {
+    endpoints: Vec<String>,
+    pins: Option<String>,
+    http: reqwest::Client,
+}
+
+impl OperatorConnectionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a new pool for `endpoints` (as [`MultiOperatorPool::new`]
+    /// would build it) over the cached connection pool, and whether that
+    /// connection pool was carried over from an earlier call (`false` the
+    /// first time and after the operator list or pins changed).
+    pub fn pool(&self, endpoints: Vec<String>) -> (MultiOperatorPool, bool) {
+        self.pool_with_pins(endpoints, std::env::var("CIPHERVAULT_OPERATOR_PINS").ok())
+    }
+
+    /// [`Self::pool`] with the pin configuration passed in, so the cache key
+    /// and the pool are built from the same read of the environment.
+    fn pool_with_pins(
+        &self,
+        endpoints: Vec<String>,
+        pins: Option<String>,
+    ) -> (MultiOperatorPool, bool) {
+        let endpoints = normalize_endpoints(endpoints);
+        let (http, reused) = {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match slot.as_ref() {
+                Some(cached) if cached.endpoints == endpoints && cached.pins == pins => {
+                    (cached.http.clone(), true)
+                }
+                _ => {
+                    let http = OperatorClient::default_http_client();
+                    *slot = Some(CachedHttp {
+                        endpoints: endpoints.clone(),
+                        pins: pins.clone(),
+                        http: http.clone(),
+                    });
+                    (http, false)
+                }
+            }
+        };
+        let pool = MultiOperatorPool::build(endpoints, pins.as_deref(), |endpoint| {
+            OperatorClient::with_http_client(endpoint, http.clone())
+        });
+        (pool, reused)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,5 +1027,139 @@ mod tests {
         let (a, b, c) = ([3u8; 32], [1u8; 32], [2u8; 32]);
         assert_eq!(distinct_in_order(&[a, b, a, c, b]), vec![a, b, c]);
         assert!(distinct_in_order(&[]).is_empty());
+    }
+
+    type RequestLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// Keep-alive HTTP/1.1 stub: counts accepted TCP connections, logs each
+    /// request head and answers `{}`. That is not a valid identity, so
+    /// `get_info` fails, but only after reading the whole body, which hands
+    /// the connection back to the client's pool for the next request.
+    async fn counting_operator() -> (String, std::sync::Arc<AtomicUsize>, RequestLog) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let connections = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests = RequestLog::default();
+        let (count, log) = (connections.clone(), requests.clone());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        while let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head: Vec<u8> = buffer.drain(..end + 4).collect();
+                            log.lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&head).into_owned());
+                            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+                            if socket.write_all(response).await.is_err() {
+                                return;
+                            }
+                        }
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        (endpoint, connections, requests)
+    }
+
+    /// Lets the client return a finished connection to its idle pool before
+    /// the next request checks one out.
+    async fn settle() {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn connection_cache_reuses_connections_across_pools_but_not_client_state() {
+        let (endpoint, connections, _) = counting_operator().await;
+
+        // A new pool per sync (the watcher before WP4) reconnects every time.
+        for expected in 1..=2 {
+            let pool = MultiOperatorPool::build(vec![endpoint.clone()], None, OperatorClient::new);
+            let _ = pool.clients()[0].get_info().await;
+            settle().await;
+            assert_eq!(connections.load(Ordering::SeqCst), expected);
+        }
+
+        let cache = OperatorConnectionCache::new();
+        let (first, reused) = cache.pool_with_pins(vec![format!("{endpoint}/")], None);
+        assert!(!reused);
+        first.set_trace_id(&OperatorClient::new_trace_id());
+        first.set_account_identity("acct-1", &"ab".repeat(32));
+        let _ = first.clients()[0].get_info().await;
+        settle().await;
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+
+        // The next sync gets fresh client state over the same connection.
+        let (second, reused) = cache.pool_with_pins(vec![endpoint.clone()], None);
+        assert!(reused);
+        assert_eq!(second.endpoints(), vec![endpoint.clone()]);
+        assert_eq!(second.clients()[0].trace_id(), None);
+        assert!(second.clients()[0].account_identity().is_none());
+        let _ = second.clients()[0].get_info().await;
+        settle().await;
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+
+        // A pin change replaces the connection pool, and the pin applies.
+        let pins = format!("{endpoint}={}", "11".repeat(32));
+        let (pinned, reused) = cache.pool_with_pins(vec![endpoint.clone()], Some(pins.clone()));
+        assert!(!reused);
+        let _ = pinned.clients()[0].get_info().await;
+        settle().await;
+        assert_eq!(connections.load(Ordering::SeqCst), 4);
+        let (_, reused) = cache.pool_with_pins(vec![endpoint.clone()], Some(pins.clone()));
+        assert!(reused);
+
+        // So does a change of the operator list.
+        let (_, reused) = cache.pool_with_pins(
+            vec![endpoint.clone(), "http://127.0.0.1:9".into()],
+            Some(pins),
+        );
+        assert!(!reused);
+    }
+
+    #[tokio::test]
+    async fn preconnect_sends_one_anonymous_info_request_and_warms_the_pool() {
+        let (endpoint, connections, requests) = counting_operator().await;
+        let http = OperatorClient::default_http_client();
+        let pool = MultiOperatorPool::build(vec![endpoint.clone()], None, |endpoint| {
+            OperatorClient::with_http_client(endpoint, http.clone())
+        });
+        pool.set_trace_id(&OperatorClient::new_trace_id());
+        pool.set_account_identity("acct-1", &"ab".repeat(32));
+
+        // `{}` is no identity, so no operator counts as answered.
+        assert_eq!(tokio::spawn(pool.preconnect()).await.unwrap(), 0);
+        settle().await;
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let head = requests[0].to_ascii_lowercase();
+            assert!(head.starts_with("get /v1/info http/1.1\r\n"), "{head}");
+            assert!(!head.contains("x-ciphervault-"), "{head}");
+            assert!(!head.contains("authorization"), "{head}");
+        }
+
+        // The pool's next request rides the warmed connection.
+        let _ = pool.clients()[0].get_info().await;
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // A client whose pin configuration was rejected sends nothing.
+        let rejected = MultiOperatorPool::build(
+            vec![endpoint.clone()],
+            Some("http://elsewhere.invalid=00"),
+            OperatorClient::new,
+        );
+        assert_eq!(rejected.preconnect().await, 0);
+        assert_eq!(requests.lock().unwrap().len(), 2);
     }
 }

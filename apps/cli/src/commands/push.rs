@@ -47,6 +47,28 @@ pub(crate) async fn cmd_push(
         );
     }
 
+    // Preconnect (WP4): resolve the operators now and open a connection to
+    // each one while the snapshot is signed, captured and encrypted below,
+    // so replication starts on warm connections. The warm-up sends only
+    // the public, anonymous `GET /v1/info`, and replication uses this same
+    // pool. A configuration error still surfaces at the replication step,
+    // after the local commit, exactly as before.
+    let configured_operators = (!local).then(load_configured_operators);
+    let preconnected = match &configured_operators {
+        Some(Ok(operators))
+            if resolve_required_replicas(replicas)
+                .is_ok_and(|required| required <= operators.len()) =>
+        {
+            let pool = configured_operator_pool(operators.clone());
+            let warmup = tokio::spawn(pool.preconnect());
+            // Let the warm-up issue its first request before this task
+            // blocks on local work, so another worker can carry it on.
+            tokio::task::yield_now().await;
+            Some((pool, warmup))
+        }
+        _ => None,
+    };
+
     let active_head = store.get_active_head()?;
     let parent_ids = match active_head {
         Some(ref h) => vec![{
@@ -322,7 +344,10 @@ pub(crate) async fn cmd_push(
     // Attempt multi-operator replication. Strict operator resolution: a
     // present-but-broken operators.json is a hard stop here, never a
     // silent fallback to the default fleet (U-H1).
-    let operators = load_configured_operators()?;
+    let operators = match configured_operators {
+        Some(operators) => operators?,
+        None => load_configured_operators()?,
+    };
     let required_replicas = resolve_required_replicas(replicas)?;
     if required_replicas > operators.len() {
         bail!(
@@ -335,7 +360,10 @@ pub(crate) async fn cmd_push(
         operators.len()
     );
 
-    let pool = configured_operator_pool(operators.clone());
+    let (pool, warmup) = match preconnected {
+        Some((pool, warmup)) => (pool, Some(warmup)),
+        None => (configured_operator_pool(operators.clone()), None),
+    };
     let trace_id = ciphervault_storage::client::OperatorClient::new_trace_id();
     pool.set_trace_id(&trace_id);
     if let Some(requested) = concurrency {
@@ -366,6 +394,12 @@ pub(crate) async fn cmd_push(
             required_replicas,
         )
         .await;
+    // Replication only: the audit anchor below is not part of it.
+    let replication_elapsed = replication_started.elapsed();
+    // Normally long finished; stop a warm-up still retrying a dead operator.
+    if let Some(warmup) = warmup {
+        warmup.abort();
+    }
 
     match rep_result {
         Ok(issued) => {
@@ -427,6 +461,8 @@ pub(crate) async fn cmd_push(
                         .iter()
                         .map(|(endpoint, _)| endpoint.clone())
                         .collect::<Vec<_>>(),
+                    "replication_ms": u64::try_from(replication_elapsed.as_millis())
+                        .unwrap_or(u64::MAX),
                 })
                 .to_string(),
             );
@@ -448,7 +484,7 @@ pub(crate) async fn cmd_push(
             }
             println!(
                 "  Replication:    {:.2}s (trace {})",
-                replication_started.elapsed().as_secs_f64(),
+                replication_elapsed.as_secs_f64(),
                 trace_id
             );
         }
