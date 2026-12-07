@@ -1,0 +1,24 @@
+== git curl version
+curl 8.21.0 (x86_64-w64-mingw32) libcurl/8.21.0 Schannel zlib/1.3.2 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.5 libssh2/1.11.1 WinLDAP
+Release-Date: 2026-06-24
+Protocols: dict file ftp ftps gopher gophers http https imap imaps ipfs ipns ldap ldaps mqtt mqtts pop3 pop3s rtsp scp sftp smtp smtps telnet tftp ws wss
+Features: alt-svc AsynchDNS brotli HSTS HTTPS-proxy IDN IPv6 Kerberos Largefile libz NTLM PSL SPNEGO SSL SSPI threadsafe UnixSockets zstd
+== op1.cipherv.online 
+default: http_version=1.1
+curl: option --http2: the installed libcurl version does not support this
+curl: try 'curl --help' or 'curl --manual' for more information
+curl: option --http3: the installed libcurl version does not support this
+curl: try 'curl --help' or 'curl --manual' for more information
+== op2.cipherv.online 
+default: http_version=1.1
+curl: option --http2: the installed libcurl version does not support this
+curl: try 'curl --help' or 'curl --manual' for more information
+curl: option --http3: the installed libcurl version does not support this
+curl: try 'curl --help' or 'curl --manual' for more information
+== op3.cipherv.online 
+default: http_version=1.1
+curl: option --http2: the installed libcurl version does not support this
+curl: try 'curl --help' or 'curl --manual' for more information
+curl: option --http3: the installed libcurl version does not support this
+curl: try 'curl --help' or 'curl --manual' for more information
+DONE 

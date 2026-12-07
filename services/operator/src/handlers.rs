@@ -10,7 +10,9 @@ use subtle::ConstantTimeEq;
 
 use ciphervault_storage::types::{
     AppendRecordResponse, ChallengeRequest, ChallengeResponse, LeaseReceipt, LeaseRequest,
-    OperatorInfo, PeerDescriptor, RecoveryRecordsResponse, SessionRequest, SessionResponse,
+    OperatorInfo, PeerDescriptor, PosBatchRequest, PosBatchResponse, RecoveryBatchRequest,
+    RecoveryBatchResponse, RecoveryBatchResult, RecoveryRecordsResponse, SessionRequest,
+    SessionResponse, FEATURE_PUSH_V2, MAX_POS_BATCH_ITEMS, MAX_RECOVERY_BATCH_RECORDS,
 };
 
 use ciphervault_storage::invites::{JoinRefreshRequest, JoinRequest, JoinResponse};
@@ -270,6 +272,10 @@ pub(crate) fn build_operator_info(state: &OperatorState) -> OperatorInfo {
         operator_hybrid_signing_pk_hex: state.operator_hybrid_pk_hex(),
         operator_hybrid_key_signature_hex: String::new(),
         receipt_suite: state.receipt_suite.as_str().to_string(),
+        // Unsigned and informational (see `OperatorInfo::features`). The
+        // P2P GetInfo shares this descriptor; P2P clients fall back to v1
+        // because their transport does not implement the v2 calls.
+        features: vec![FEATURE_PUSH_V2.to_string()],
     };
     let signature = ciphervault_crypto::signatures::sign_with_domain(
         &state.signing_key,
@@ -344,6 +350,9 @@ pub async fn post_challenge(
         challenge_id,
         nonce_hex,
         expires_at_utc,
+        // Push v2: saves the client its `GET /v1/info` round trip. It is the
+        // same public, signed descriptor `/v1/info` serves.
+        operator_info: Some(build_operator_info(&state)),
     }))
 }
 
@@ -479,6 +488,120 @@ pub async fn put_object(
         .await?
         .map_err(storage_error_response)?;
     Ok(StatusCode::OK.into_response())
+}
+
+/// Parses a 32-byte hex proof-of-storage nonce.
+fn parse_pos_nonce(nonce_hex: &str) -> Result<[u8; 32], (StatusCode, String)> {
+    let bytes = hex::decode(nonce_hex.trim()).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid hex in nonce: {}", e),
+        )
+    })?;
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid challenge nonce length (expected 32 bytes)".into(),
+        )
+    })
+}
+
+/// Push v2 batch proof of storage: one signed proof-of-storage receipt per
+/// held object (over the stored bytes and the caller's nonce), plus the CIDs
+/// the operator does not hold. A push uses it twice: before uploading (dedup,
+/// and the readback for objects already held) and, for new objects, after
+/// every upload has finished (the readback). Either way the nonce reaches the
+/// operator in a later request than the bytes, as with the v1 challenge.
+pub async fn post_objects_presence(
+    State(state): State<Arc<OperatorState>>,
+    headers: HeaderMap,
+    Json(req): Json<PosBatchRequest>,
+) -> Result<Json<PosBatchResponse>, (StatusCode, String)> {
+    require_session(&state, &headers, false)?;
+    if req.items.is_empty() || req.items.len() > MAX_POS_BATCH_ITEMS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Presence batch must hold 1-{MAX_POS_BATCH_ITEMS} items"),
+        ));
+    }
+    let mut items = Vec::with_capacity(req.items.len());
+    for item in req.items {
+        items.push((item.cid_hex, parse_pos_nonce(&item.nonce_hex)?));
+    }
+    bounded_io(move || {
+        let mut receipts = Vec::new();
+        let mut missing = Vec::new();
+        for (cid, nonce) in items {
+            match state.generate_pos_proof(&cid, &nonce) {
+                Ok(receipt) => receipts.push(receipt),
+                Err(e) if e == "Object not found" => missing.push(cid),
+                Err(e) => return Err((StatusCode::BAD_REQUEST, e)),
+            }
+        }
+        Ok(Json(PosBatchResponse { receipts, missing }))
+    })
+    .await?
+}
+
+/// Push v2 ordered batch append: applies each record exactly as
+/// `POST /v1/recovery/{locator}/records` would (same authorization, an
+/// identical record is a no-op), keeps going past a rejected record like the
+/// v1 client does for bootstrap records, then reports whether each submitted
+/// record is in the log. Replaces one round trip per record plus the
+/// separate discovery read.
+pub async fn post_recovery_records_batch(
+    State(state): State<Arc<OperatorState>>,
+    headers: HeaderMap,
+    Path(locator): Path<String>,
+    Json(req): Json<RecoveryBatchRequest>,
+) -> Result<Json<RecoveryBatchResponse>, (StatusCode, String)> {
+    let token =
+        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing bearer token".into()))?;
+    require_session(&state, &headers, true)?;
+    if req.records_hex.is_empty() || req.records_hex.len() > MAX_RECOVERY_BATCH_RECORDS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Recovery batch must hold 1-{MAX_RECOVERY_BATCH_RECORDS} records"),
+        ));
+    }
+    let mut records = Vec::with_capacity(req.records_hex.len());
+    for record_hex in &req.records_hex {
+        records.push(hex::decode(record_hex).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid hex in recovery record: {e}"),
+            )
+        })?);
+    }
+    let caller_pk = state.get_session_public_key(token);
+    let voucher = extract_voucher(&headers)?;
+    let response = bounded_io(move || {
+        let results = records
+            .iter()
+            .map(|record| {
+                match state.append_recovery_record_with_voucher(
+                    &locator,
+                    record,
+                    caller_pk.as_ref(),
+                    voucher.as_ref(),
+                ) {
+                    Ok(sequence) => RecoveryBatchResult {
+                        sequence: Some(sequence),
+                        error: None,
+                    },
+                    Err(e) => RecoveryBatchResult {
+                        sequence: None,
+                        error: Some(e.to_string()),
+                    },
+                }
+            })
+            .collect();
+        let log = state.get_recovery_records(&locator);
+        let present = records.iter().map(|record| log.contains(record)).collect();
+        RecoveryBatchResponse { results, present }
+    })
+    .await?;
+    Ok(Json(response))
 }
 
 pub async fn get_object(

@@ -1,0 +1,3 @@
+op1.cipherv.online: alpn=h2 tls=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256 issuer_org=Let's Encrypt tcp_ms=1168.9 tls_ms=671.8
+op2.cipherv.online: alpn=h2 tls=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256 issuer_org=Let's Encrypt tcp_ms=387.4 tls_ms=311.9
+op3.cipherv.online: alpn=h2 tls=TLSv1.3 cipher=TLS_AES_128_GCM_SHA256 issuer_org=Let's Encrypt tcp_ms=321.4 tls_ms=243.1

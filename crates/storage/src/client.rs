@@ -9,8 +9,8 @@ use ciphervault_format::compute_digest;
 use crate::error::StorageError;
 use crate::transport::{HttpTransport, OperatorTransport, SharedIdentity, SharedScope};
 use crate::types::{
-    ChallengeRequest, LeaseListResponse, LeaseReceipt, OperatorInfo, ProofOfStorageReceipt,
-    SessionRequest,
+    ChallengeRequest, LeaseListResponse, LeaseReceipt, OperatorInfo, PosBatchItem,
+    PosBatchResponse, ProofOfStorageReceipt, RecoveryBatchResponse, SessionRequest,
 };
 
 #[derive(Clone)]
@@ -22,19 +22,30 @@ pub struct OperatorClient {
     trace_id: SharedScope,
     pinned_key: Arc<Mutex<Option<[u8; 32]>>>,
     pin_error: Arc<Mutex<Option<String>>>,
+    /// Push v2: the identity descriptor that arrived with the last
+    /// challenge, already verified like `/v1/info`. Taken once by
+    /// [`Self::session_or_fetched_info`].
+    session_info: Arc<Mutex<Option<OperatorInfo>>>,
 }
 
 impl OperatorClient {
     pub fn new(endpoint: String) -> Self {
-        let http = Client::builder()
+        Self::with_http_client(endpoint, Self::default_http_client())
+    }
+
+    /// The HTTP connection pool every operator client uses by default: 15 s
+    /// request timeout, 5 s connect timeout, idle connections kept for 90 s.
+    /// Pass one clone to several clients (see
+    /// [`crate::MultiOperatorPool::with_http_client`]) to share connections.
+    pub fn default_http_client() -> Client {
+        Client::builder()
             .timeout(Duration::from_secs(15))
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(16)
             .tcp_keepalive(Duration::from_secs(30))
             .build()
-            .unwrap_or_else(|_| Client::new());
-        Self::with_http_client(endpoint, http)
+            .unwrap_or_else(|_| Client::new())
     }
 
     /// Creates a client using a caller-owned HTTP pool. Cloning `reqwest::Client`
@@ -60,6 +71,7 @@ impl OperatorClient {
             trace_id,
             pinned_key: Arc::new(Mutex::new(None)),
             pin_error: Arc::new(Mutex::new(None)),
+            session_info: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -75,6 +87,7 @@ impl OperatorClient {
             trace_id: Arc::new(Mutex::new(None)),
             pinned_key: Arc::new(Mutex::new(None)),
             pin_error: Arc::new(Mutex::new(None)),
+            session_info: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -131,7 +144,7 @@ impl OperatorClient {
         self.transport.set_write_voucher(voucher);
     }
 
-    fn account_identity(&self) -> Option<(String, String)> {
+    pub(crate) fn account_identity(&self) -> Option<(String, String)> {
         self.account_identity
             .lock()
             .ok()
@@ -169,13 +182,26 @@ impl OperatorClient {
     }
 
     pub async fn get_info(&self) -> Result<OperatorInfo, StorageError> {
-        if let Some(error) = self.pin_error.lock().ok().and_then(|error| error.clone()) {
-            return Err(StorageError::ServerError {
+        self.check_pin_configuration()?;
+        let info = self.transport.fetch_info().await?;
+        self.verify_info(info)
+    }
+
+    fn check_pin_configuration(&self) -> Result<(), StorageError> {
+        match self.pin_error.lock().ok().and_then(|error| error.clone()) {
+            Some(error) => Err(StorageError::ServerError {
                 status: 502,
                 message: error,
-            });
+            }),
+            None => Ok(()),
         }
-        let info = self.transport.fetch_info().await?;
+    }
+
+    /// Every check `/v1/info` gets, whichever path delivered the descriptor:
+    /// identity signature, expiry, hybrid-key advertisement, and the pinned
+    /// key when one is configured.
+    fn verify_info(&self, info: OperatorInfo) -> Result<OperatorInfo, StorageError> {
+        self.check_pin_configuration()?;
         if !info.verify_identity_signature()
             || info.identity_expires_at_utc <= chrono::Utc::now().timestamp().max(0) as u64
         {
@@ -247,7 +273,7 @@ impl OperatorClient {
         let identity = self.account_identity();
 
         // 1. Request challenge
-        let challenge = self
+        let mut challenge = self
             .transport
             .request_challenge(ChallengeRequest {
                 vault_id_hex: vault_hex.clone(),
@@ -256,6 +282,16 @@ impl OperatorClient {
                 device_id_hex: identity.as_ref().map(|(_, device_id)| device_id.clone()),
             })
             .await?;
+        // Push v2: keep the identity that came with the challenge, but only
+        // after the same checks `/v1/info` gets. A descriptor that fails is
+        // dropped, and the pipeline fetches `/v1/info` and fails there.
+        let delivered = challenge
+            .operator_info
+            .take()
+            .and_then(|info| self.verify_info(info).ok());
+        if let Ok(mut cached) = self.session_info.lock() {
+            *cached = delivered;
+        }
 
         // 2. Sign challenge nonce
         let nonce_bytes =
@@ -281,6 +317,24 @@ impl OperatorClient {
         Ok(session.token)
     }
 
+    /// The verified identity delivered with the last challenge (push v2),
+    /// taken once and re-checked for expiry, otherwise `GET /v1/info`.
+    pub async fn session_or_fetched_info(&self) -> Result<OperatorInfo, StorageError> {
+        let cached = self
+            .session_info
+            .lock()
+            .ok()
+            .and_then(|mut cached| cached.take());
+        match cached {
+            Some(info)
+                if info.identity_expires_at_utc > chrono::Utc::now().timestamp().max(0) as u64 =>
+            {
+                Ok(info)
+            }
+            _ => self.get_info().await,
+        }
+    }
+
     pub async fn put_object(
         &self,
         token: &str,
@@ -288,6 +342,28 @@ impl OperatorClient {
         data: Vec<u8>,
     ) -> Result<(), StorageError> {
         self.transport.put_object(token, cid, data).await
+    }
+
+    /// Push v2: one presence request for many objects. Receipts are returned
+    /// unverified; the caller checks each against its own nonce and bytes.
+    pub async fn challenge_objects_batch(
+        &self,
+        token: &str,
+        items: Vec<PosBatchItem>,
+    ) -> Result<PosBatchResponse, StorageError> {
+        self.transport.challenge_objects_batch(token, items).await
+    }
+
+    /// Push v2: ordered batch append with per-record results and presence.
+    pub async fn append_recovery_batch(
+        &self,
+        token: &str,
+        locator: &[u8; 32],
+        records: Vec<Vec<u8>>,
+    ) -> Result<RecoveryBatchResponse, StorageError> {
+        self.transport
+            .append_recovery_batch(token, locator, records)
+            .await
     }
 
     pub async fn revoke_session(&self, token: &str) -> Result<(), StorageError> {

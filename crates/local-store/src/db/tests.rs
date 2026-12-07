@@ -1426,3 +1426,179 @@ fn pq_vault_prepare_recovery_set_creates_hybrid_envelope() {
     assert_eq!(stored.version, HEAD_RECORD_VERSION_PQ);
     assert!(stored.verify(&certificate.device_signing_pk).is_ok());
 }
+
+fn record_cid_of(store: &LocalVaultStore, id: u8) -> [u8; 32] {
+    store
+        .get_snapshot(&[id; 32])
+        .unwrap()
+        .0
+        .compute_record_cid()
+        .unwrap()
+}
+
+#[test]
+fn durable_ack_queues_offsite_endpoints_and_completes_the_upload_atomically() {
+    let store = LocalVaultStore::open(":memory:").unwrap();
+    queued_snapshot(&store, 0xC1, &[], 1000);
+    let cid = record_cid_of(&store, 0xC1);
+    assert_eq!(store.list_pending_uploads().unwrap().len(), 1);
+
+    let pending = vec![
+        "https://op3.example/".to_string(),
+        "https://op1.example".to_string(),
+    ];
+    store
+        .record_durable_ack(&[0xC1; 32], &cid, &pending)
+        .unwrap();
+
+    assert!(store.list_pending_uploads().unwrap().is_empty());
+    let rows = store.list_offsite_outbox().unwrap();
+    let endpoints: Vec<&str> = rows.iter().map(|r| r.endpoint.as_str()).collect();
+    assert_eq!(
+        endpoints,
+        vec!["https://op1.example", "https://op3.example"]
+    );
+    assert!(rows
+        .iter()
+        .all(|r| r.snapshot_id == [0xC1; 32] && r.record_cid == cid && r.attempts == 0));
+
+    store
+        .record_offsite_failure(&[0xC1; 32], "https://op1.example/", "timeout")
+        .unwrap();
+    let summary = store.offsite_outbox_summary().unwrap();
+    assert_eq!(
+        (
+            summary.entries,
+            summary.snapshots,
+            summary.endpoints,
+            summary.failed_entries
+        ),
+        (2, 1, 2, 1)
+    );
+    assert!(summary.oldest_created_at_utc.is_some());
+
+    // Re-recording the same ack neither duplicates nor resets a row.
+    store
+        .record_durable_ack(&[0xC1; 32], &cid, &pending)
+        .unwrap();
+    let rows = store.list_offsite_outbox().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].attempts, 1);
+    assert_eq!(rows[0].last_error.as_deref(), Some("timeout"));
+
+    store
+        .complete_offsite(&[0xC1; 32], "https://op1.example")
+        .unwrap();
+    store
+        .complete_offsite(&[0xC1; 32], "https://op3.example")
+        .unwrap();
+    assert_eq!(
+        store.offsite_outbox_summary().unwrap(),
+        OffsiteOutboxSummary::default()
+    );
+}
+
+#[test]
+fn offsite_outbox_survives_a_crash_between_ack_and_drain() {
+    let path = std::env::temp_dir().join(format!(
+        "cv-outbox-{}.db",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cid = {
+        let store = LocalVaultStore::open(&path).unwrap();
+        queued_snapshot(&store, 0xD1, &[], 2000);
+        let cid = record_cid_of(&store, 0xD1);
+        store
+            .record_durable_ack(&[0xD1; 32], &cid, &["https://op3.example".to_string()])
+            .unwrap();
+        cid
+        // The process "dies" here: the store is dropped before any drain.
+    };
+    {
+        let store = LocalVaultStore::open(&path).unwrap();
+        let rows = store.list_offsite_outbox().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].record_cid, cid);
+        assert_eq!(rows[0].endpoint, "https://op3.example");
+        // The ack itself also survived: nothing is left in the upload queue.
+        assert!(store.list_pending_uploads().unwrap().is_empty());
+        store
+            .complete_offsite(&[0xD1; 32], "https://op3.example")
+            .unwrap();
+        assert!(store.list_offsite_outbox().unwrap().is_empty());
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.clone().into_os_string();
+        file.push(suffix);
+        std::fs::remove_file(file).ok();
+    }
+}
+
+#[test]
+fn prune_keeps_snapshots_still_owed_offsite() {
+    let store = LocalVaultStore::open(":memory:").unwrap();
+    queued_snapshot(&store, 0xE1, &[], 3000);
+    let cid = record_cid_of(&store, 0xE1);
+    store
+        .record_durable_ack(&[0xE1; 32], &cid, &["https://op3.example".to_string()])
+        .unwrap();
+
+    let outcome = store.prune_snapshots(&[cid]).unwrap();
+    assert_eq!(outcome.snapshots_removed, 0);
+    assert_eq!(outcome.snapshots_skipped_protected, 1);
+    assert!(store.get_snapshot(&cid).is_ok());
+
+    store
+        .complete_offsite(&[0xE1; 32], "https://op3.example")
+        .unwrap();
+    let outcome = store.prune_snapshots(&[cid]).unwrap();
+    assert_eq!(outcome.snapshots_removed, 1);
+}
+
+#[test]
+fn offsite_rows_are_superseded_per_endpoint_by_a_newer_replicated_head() {
+    let store = LocalVaultStore::open(":memory:").unwrap();
+    // 0xF1 <- 0xF2 <- 0xF3; 0xF9 is an unrelated branch.
+    queued_snapshot(&store, 0xF1, &[], 4000);
+    queued_snapshot(&store, 0xF2, &[0xF1], 4001);
+    queued_snapshot(&store, 0xF9, &[], 4002);
+    queued_snapshot(&store, 0xF3, &[0xF2], 4003);
+    let both = vec![
+        "https://op1.example".to_string(),
+        "https://op3.example".to_string(),
+    ];
+    for id in [0xF1u8, 0xF2, 0xF9, 0xF3] {
+        let cid = record_cid_of(&store, id);
+        store.record_durable_ack(&[id; 32], &cid, &both).unwrap();
+    }
+
+    // op3 caught up on 0xF3: its rows for 0xF1 and 0xF2 are superseded.
+    store
+        .complete_offsite(&[0xF3; 32], "https://op3.example")
+        .unwrap();
+    assert_eq!(
+        store
+            .supersede_offsite_ancestors(&[0xF3; 32], "https://op3.example/")
+            .unwrap(),
+        2
+    );
+    let left: Vec<(u8, String)> = store
+        .list_offsite_outbox()
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.snapshot_id[0], r.endpoint))
+        .collect();
+    assert!(left.contains(&(0xF9, "https://op3.example".to_string())));
+    assert!(!left.contains(&(0xF1, "https://op3.example".to_string())));
+    assert!(!left.contains(&(0xF2, "https://op3.example".to_string())));
+    // op1 still owes everything.
+    assert_eq!(
+        left.iter()
+            .filter(|(_, endpoint)| endpoint == "https://op1.example")
+            .count(),
+        4
+    );
+}

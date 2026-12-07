@@ -83,6 +83,9 @@ pub fn serve_operator_rpc(
                         challenge_id,
                         nonce_hex,
                         expires_at_utc,
+                        // P2P stays on the v1 push path (WP6): the client
+                        // fetches the identity with GetInfo as before.
+                        operator_info: None,
                     })
                 }
                 Err(e) => fail(axum::http::StatusCode::BAD_REQUEST, e),

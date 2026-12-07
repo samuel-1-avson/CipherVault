@@ -35,9 +35,28 @@ pub struct OperatorInfo {
     /// covered by any identity signature.
     #[serde(default)]
     pub receipt_suite: String,
+    /// Optional protocol features this operator serves, such as
+    /// [`FEATURE_PUSH_V2`]. Informational and unsigned, like
+    /// `binary_version`, so descriptors stay verifiable across releases. A
+    /// forged or stripped entry only changes which path a client tries:
+    /// every v2 response is verified like v1, and an unsupported call falls
+    /// back to v1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
+/// Feature flag for the fewer-round-trip push protocol (WP6 in
+/// `docs/LOW_LATENCY_DECISION.md`): challenge responses carry the signed
+/// identity, `POST /v2/objects/presence` (batch proof of storage) and
+/// `POST /v2/recovery/{locator}/records` (ordered batch append).
+pub const FEATURE_PUSH_V2: &str = "push-v2";
+
 impl OperatorInfo {
+    /// Whether this descriptor advertises `feature`.
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
     pub fn identity_signing_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&(
             &self.operator_id,
@@ -135,6 +154,11 @@ pub struct ChallengeResponse {
     pub challenge_id: String,
     pub nonce_hex: String,
     pub expires_at_utc: u64,
+    /// Push v2: the operator's signed identity descriptor, so a client does
+    /// not need a separate `GET /v1/info` round trip. Verified exactly like
+    /// `/v1/info` (signature, expiry, pin). Absent on older operators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_info: Option<OperatorInfo>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -291,6 +315,56 @@ pub struct RecoveryRecordsResponse {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PosChallengeRequest {
     pub nonce_hex: String,
+}
+
+/// Most items one `POST /v2/objects/presence` may carry.
+pub const MAX_POS_BATCH_ITEMS: usize = 1024;
+/// Most records one `POST /v2/recovery/{locator}/records` may carry.
+pub const MAX_RECOVERY_BATCH_RECORDS: usize = 64;
+
+/// One object in a push-v2 presence batch, with its client-chosen nonce.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PosBatchItem {
+    pub cid_hex: String,
+    pub nonce_hex: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PosBatchRequest {
+    pub items: Vec<PosBatchItem>,
+}
+
+/// Signed proof-of-storage receipts for every requested object the
+/// operator holds (each over the stored bytes and the caller's nonce), and
+/// the CIDs it does not hold.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PosBatchResponse {
+    pub receipts: Vec<ProofOfStorageReceipt>,
+    pub missing: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryBatchRequest {
+    /// Records to append, in order.
+    pub records_hex: Vec<String>,
+}
+
+/// Outcome of one record in a batch append: a sequence on success
+/// (an exact duplicate is a success), otherwise the operator's error.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryBatchResult {
+    #[serde(default)]
+    pub sequence: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Per-record results, in request order, and whether each submitted record
+/// is in the locator's log after the batch (the discovery check).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryBatchResponse {
+    pub results: Vec<RecoveryBatchResult>,
+    pub present: Vec<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -610,6 +684,7 @@ mod tests {
             operator_hybrid_signing_pk_hex: String::new(),
             operator_hybrid_key_signature_hex: String::new(),
             receipt_suite: String::new(),
+            features: Vec::new(),
         };
         let sig = ciphervault_crypto::signatures::sign_with_domain(
             &key,
@@ -618,8 +693,73 @@ mod tests {
         );
         info.identity_signature_hex = hex::encode(sig);
         assert!(info.verify_identity_signature());
+        // Features are informational: adding one keeps the signature valid,
+        // so pre-v2 clients still verify v2 operators.
+        info.features = vec![FEATURE_PUSH_V2.to_string()];
+        assert!(info.verify_identity_signature());
+        assert!(info.has_feature(FEATURE_PUSH_V2));
+        // A pre-v2 descriptor (no `features` key) still parses.
+        let mut legacy = serde_json::to_value(&info).unwrap();
+        legacy.as_object_mut().unwrap().remove("features");
+        let parsed: OperatorInfo = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.features.is_empty() && parsed.verify_identity_signature());
         info.retention_terms = "tampered".into();
         assert!(!info.verify_identity_signature());
+    }
+
+    /// A v1 client against a v2 operator: the pre-v2 wire shapes (no
+    /// `operator_info` on the challenge, no `features` on the descriptor)
+    /// still parse what a v2 operator sends, because the new fields are
+    /// additive and nothing here denies unknown fields.
+    #[test]
+    fn pre_v2_clients_parse_v2_challenge_and_descriptor() {
+        #[derive(Deserialize)]
+        struct ChallengeResponseV1 {
+            challenge_id: String,
+            nonce_hex: String,
+            expires_at_utc: u64,
+        }
+        #[derive(Deserialize)]
+        struct OperatorInfoV1 {
+            operator_id: String,
+            supported_version: u32,
+        }
+        let info = OperatorInfo {
+            operator_id: "op-alpha".into(),
+            operator_signing_pk_hex: "11".repeat(32),
+            supported_version: 1,
+            retention_terms: "90-day".into(),
+            identity_signature_hex: String::new(),
+            identity_expires_at_utc: 1_800_000_000,
+            binary_version: String::new(),
+            build_sha: String::new(),
+            operator_hybrid_signing_pk_hex: String::new(),
+            operator_hybrid_key_signature_hex: String::new(),
+            receipt_suite: String::new(),
+            features: vec![FEATURE_PUSH_V2.to_string()],
+        };
+        let challenge = ChallengeResponse {
+            challenge_id: "c-1".into(),
+            nonce_hex: "22".repeat(32),
+            expires_at_utc: 1_800_000_000,
+            operator_info: Some(info.clone()),
+        };
+        let old: ChallengeResponseV1 =
+            serde_json::from_str(&serde_json::to_string(&challenge).unwrap()).unwrap();
+        assert_eq!(old.challenge_id, "c-1");
+        assert_eq!(old.nonce_hex, "22".repeat(32));
+        assert_eq!(old.expires_at_utc, 1_800_000_000);
+        let old: OperatorInfoV1 =
+            serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
+        assert_eq!(
+            (old.operator_id.as_str(), old.supported_version),
+            ("op-alpha", 1)
+        );
+
+        // And the reverse: a v1 operator's challenge parses with no identity.
+        let v1_json = r#"{"challenge_id":"c-2","nonce_hex":"33","expires_at_utc":5}"#;
+        let parsed: ChallengeResponse = serde_json::from_str(v1_json).unwrap();
+        assert!(parsed.operator_info.is_none());
     }
 
     #[test]

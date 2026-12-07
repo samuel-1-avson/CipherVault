@@ -32,10 +32,24 @@ use crate::invites::{JoinInvite, JoinRefreshResponse, JoinRequest, JoinResponse}
 use crate::types::{
     ApiErrorBody, AppendRecordResponse, ChallengeRequest, ChallengeResponse, LeaseListResponse,
     LeaseReceipt, LeaseRenewRequest, LeaseRequest, OperatorInfo, PeerDescriptor,
-    PendingApprovalChallenge, PosChallengeRequest, ProofOfStorageReceipt, RecoveryRecordsResponse,
-    SessionRequest, SessionResponse, VoucherIssueRequest,
+    PendingApprovalChallenge, PosBatchItem, PosBatchRequest, PosBatchResponse, PosChallengeRequest,
+    ProofOfStorageReceipt, RecoveryBatchRequest, RecoveryBatchResponse, RecoveryBatchResult,
+    RecoveryRecordsResponse, SessionRequest, SessionResponse, VoucherIssueRequest, FEATURE_PUSH_V2,
 };
 use crate::vouchers::{VoucherLedger, WriteVoucher};
+
+/// The error a transport returns for a push-v2 call it does not implement.
+/// Status 501 tells the pool to fall back to the v1 pipeline.
+pub fn push_v2_unsupported(call: &str) -> StorageError {
+    StorageError::ServerError {
+        status: 501,
+        message: format!("push v2 call {call} is not supported by this transport"),
+    }
+}
+
+/// Largest presence-batch response a client will read: 256 receipts with
+/// hybrid signatures fit comfortably.
+const HTTP_MAX_PRESENCE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Boxed-future alias keeping the object-safe trait readable without new
 /// dependencies (`Arc<dyn OperatorTransport>` shares clients across pool tasks).
@@ -148,6 +162,33 @@ pub trait OperatorTransport: Send + Sync {
     /// clears it). Operators with voucher policy on reject writes without
     /// one; policy-off operators ignore it.
     fn set_write_voucher(&self, voucher: Option<WriteVoucher>);
+
+    // -- Push v2 (WP6 in `docs/LOW_LATENCY_DECISION.md`) -------------------
+    //
+    // The defaults report 501 ([`push_v2_unsupported`]), so a transport that
+    // does not implement these (P2P today) keeps the v1 pipeline: the pool
+    // falls back on any 501/404/405.
+
+    /// `POST /v2/objects/presence`: signed proof-of-storage receipts for the
+    /// requested objects the operator holds, and the CIDs it lacks.
+    fn challenge_objects_batch<'a>(
+        &'a self,
+        _token: &'a str,
+        _items: Vec<PosBatchItem>,
+    ) -> BoxFuture<'a, Result<PosBatchResponse, StorageError>> {
+        Box::pin(async { Err(push_v2_unsupported("challenge_objects_batch")) })
+    }
+
+    /// `POST /v2/recovery/{locator}/records`: ordered batch append with
+    /// per-record results and post-append presence.
+    fn append_recovery_batch<'a>(
+        &'a self,
+        _token: &'a str,
+        _locator: &'a [u8; 32],
+        _records: Vec<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<RecoveryBatchResponse, StorageError>> {
+        Box::pin(async { Err(push_v2_unsupported("append_recovery_batch")) })
+    }
 }
 
 /// Shared header state, cloned between a client and its HTTP transport so
@@ -1055,6 +1096,66 @@ impl OperatorTransport for HttpTransport {
             *staged = voucher;
         }
     }
+
+    fn challenge_objects_batch<'a>(
+        &'a self,
+        token: &'a str,
+        items: Vec<PosBatchItem>,
+    ) -> BoxFuture<'a, Result<PosBatchResponse, StorageError>> {
+        Box::pin(async move {
+            let url = format!("{}/v2/objects/presence", self.endpoint);
+            let resp = Self::check_ok(
+                self.with_vault_scope(self.http.post(&url))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .json(&PosBatchRequest { items })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let body = Self::read_bounded_response(
+                resp,
+                HTTP_MAX_PRESENCE_RESPONSE_BYTES,
+                "Presence batch",
+            )
+            .await?;
+            serde_json::from_slice(&body).map_err(|e| StorageError::ServerError {
+                status: 502,
+                message: format!("Malformed presence batch response: {e}"),
+            })
+        })
+    }
+
+    fn append_recovery_batch<'a>(
+        &'a self,
+        token: &'a str,
+        locator: &'a [u8; 32],
+        records: Vec<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<RecoveryBatchResponse, StorageError>> {
+        Box::pin(async move {
+            let url = format!(
+                "{}/v2/recovery/{}/records",
+                self.endpoint,
+                hex::encode(locator)
+            );
+            let resp = Self::check_ok(
+                self.with_vault_scope(self.http.post(&url))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .json(&RecoveryBatchRequest {
+                        records_hex: records.iter().map(hex::encode).collect(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let body =
+                Self::read_bounded_response(resp, HTTP_MAX_ERROR_RESPONSE_BYTES, "Recovery batch")
+                    .await?;
+            serde_json::from_slice(&body).map_err(|e| StorageError::ServerError {
+                status: 502,
+                message: format!("Malformed recovery batch response: {e}"),
+            })
+        })
+    }
 }
 
 /// Size caps mirrored from the real operator (`MAX_OBJECT_SIZE`,
@@ -1081,6 +1182,9 @@ struct MemoryFaults {
     offline: bool,
     fail_put: bool,
     fail_append: bool,
+    /// Push v2: sign proof-of-storage receipts over a nonce other than the
+    /// caller's (a replayed or stale proof). Clients must reject them.
+    stale_pos_receipts: bool,
 }
 
 struct MemoryOperator {
@@ -1101,6 +1205,10 @@ struct MemoryOperator {
     /// Server side: voucher policy + spend ledger, mirroring `OperatorState`.
     vouchers_required: bool,
     voucher_ledger: VoucherLedger,
+    /// Serves push v2 (advertises it and implements its calls). Off by
+    /// default so round-trip counts pinned for v1 stay stable; the real
+    /// operator always serves it.
+    protocol_v2: bool,
 }
 
 /// In-memory operator speaking [`OperatorTransport`] with real cryptography:
@@ -1140,8 +1248,93 @@ impl MemoryTransport {
                 presented_voucher: None,
                 vouchers_required: false,
                 voucher_ledger: VoucherLedger::new(u64::MAX),
+                protocol_v2: false,
             })),
         }
+    }
+
+    /// Serves push v2 like the real operator: advertises it, returns the
+    /// signed identity with each challenge, and implements the batch calls.
+    pub fn set_protocol_v2(&self, enabled: bool) {
+        self.lock().protocol_v2 = enabled;
+    }
+
+    /// Simulates stale or replayed proof-of-storage receipts (signed over a
+    /// nonce other than the caller's).
+    pub fn set_stale_pos_receipts(&self, stale: bool) {
+        self.lock().faults.stale_pos_receipts = stale;
+    }
+
+    /// The operator's signed identity descriptor, as `/v1/info` serves it.
+    fn signed_info(state: &MemoryOperator) -> OperatorInfo {
+        let pk_hex = hex::encode(state.signing_key.verifying_key().as_bytes());
+        let mut info = OperatorInfo {
+            operator_id: state.operator_id.clone(),
+            operator_signing_pk_hex: pk_hex,
+            supported_version: 1,
+            retention_terms: "memory".into(),
+            identity_signature_hex: String::new(),
+            // The real operator advertises a 24h identity descriptor.
+            identity_expires_at_utc: now_utc_secs() + 86_400,
+            binary_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_sha: option_env!("CIPHERVAULT_BUILD_SHA")
+                .unwrap_or("unknown")
+                .to_string(),
+            operator_hybrid_signing_pk_hex: String::new(),
+            operator_hybrid_key_signature_hex: String::new(),
+            receipt_suite: String::new(),
+            features: if state.protocol_v2 {
+                vec![FEATURE_PUSH_V2.to_string()]
+            } else {
+                Vec::new()
+            },
+        };
+        let sig = sign_with_domain(
+            &state.signing_key,
+            b"operator_identity",
+            &info.identity_signing_bytes(),
+        );
+        info.identity_signature_hex = hex::encode(sig);
+        info
+    }
+
+    /// Signed proof-of-storage receipt over the stored bytes of `cid` and
+    /// `nonce` (or, under the stale-receipt fault, another nonce).
+    fn pos_receipt(
+        state: &mut MemoryOperator,
+        cid: &[u8; 32],
+        nonce: &[u8; 32],
+    ) -> Result<ProofOfStorageReceipt, StorageError> {
+        let data = state
+            .objects
+            .get(cid)
+            .cloned()
+            .ok_or_else(|| StorageError::ServerError {
+                status: 404,
+                message: "object not found".into(),
+            })?;
+        let nonce = if state.faults.stale_pos_receipts {
+            [0xEE; 32]
+        } else {
+            *nonce
+        };
+        let proof = compute_pos_proof(cid, &nonce, &data);
+        let mut receipt = ProofOfStorageReceipt {
+            operator_id: state.operator_id.clone(),
+            cid_hex: hex::encode(cid),
+            nonce_hex: hex::encode(nonce),
+            proof_hex: hex::encode(proof),
+            signature_hex: String::new(),
+            size_bytes: data.len() as u64,
+        };
+        let sig = sign_with_domain(
+            &state.signing_key,
+            b"operator_pos",
+            &receipt.signing_bytes(),
+        );
+        receipt.signature_hex = hex::encode(sig);
+        state.stats.challenges += 1;
+        Ok(receipt)
     }
 
     pub fn operator_id(&self) -> String {
@@ -1279,10 +1472,12 @@ impl OperatorTransport for MemoryTransport {
                     used: false,
                 },
             );
+            let operator_info = state.protocol_v2.then(|| Self::signed_info(&state));
             Ok(ChallengeResponse {
                 challenge_id,
                 nonce_hex: hex::encode(nonce),
                 expires_at_utc: now_utc_secs() + 600,
+                operator_info,
             })
         })
     }
@@ -1373,30 +1568,7 @@ impl OperatorTransport for MemoryTransport {
         Box::pin(async move {
             let state = self.lock();
             Self::check_online(&state)?;
-            let pk_hex = hex::encode(state.signing_key.verifying_key().as_bytes());
-            let mut info = OperatorInfo {
-                operator_id: state.operator_id.clone(),
-                operator_signing_pk_hex: pk_hex,
-                supported_version: 1,
-                retention_terms: "memory".into(),
-                identity_signature_hex: String::new(),
-                // The real operator advertises a 24h identity descriptor.
-                identity_expires_at_utc: now_utc_secs() + 86_400,
-                binary_version: env!("CARGO_PKG_VERSION").to_string(),
-                build_sha: option_env!("CIPHERVAULT_BUILD_SHA")
-                    .unwrap_or("unknown")
-                    .to_string(),
-                operator_hybrid_signing_pk_hex: String::new(),
-                operator_hybrid_key_signature_hex: String::new(),
-                receipt_suite: String::new(),
-            };
-            let sig = sign_with_domain(
-                &state.signing_key,
-                b"operator_identity",
-                &info.identity_signing_bytes(),
-            );
-            info.identity_signature_hex = hex::encode(sig);
-            Ok(info)
+            Ok(Self::signed_info(&state))
         })
     }
 
@@ -1467,32 +1639,7 @@ impl OperatorTransport for MemoryTransport {
         Box::pin(async move {
             let mut state = self.lock();
             Self::check_session_read(&state, token)?;
-            let data =
-                state
-                    .objects
-                    .get(cid)
-                    .cloned()
-                    .ok_or_else(|| StorageError::ServerError {
-                        status: 404,
-                        message: "object not found".into(),
-                    })?;
-            let proof = compute_pos_proof(cid, nonce, &data);
-            let mut receipt = ProofOfStorageReceipt {
-                operator_id: state.operator_id.clone(),
-                cid_hex: hex::encode(cid),
-                nonce_hex: hex::encode(nonce),
-                proof_hex: hex::encode(proof),
-                signature_hex: String::new(),
-                size_bytes: data.len() as u64,
-            };
-            let sig = sign_with_domain(
-                &state.signing_key,
-                b"operator_pos",
-                &receipt.signing_bytes(),
-            );
-            receipt.signature_hex = hex::encode(sig);
-            state.stats.challenges += 1;
-            Ok(receipt)
+            Self::pos_receipt(&mut state, cid, nonce)
         })
     }
 
@@ -1735,6 +1882,79 @@ impl OperatorTransport for MemoryTransport {
 
     fn set_write_voucher(&self, voucher: Option<WriteVoucher>) {
         self.lock().presented_voucher = voucher;
+    }
+
+    fn challenge_objects_batch<'a>(
+        &'a self,
+        token: &'a str,
+        items: Vec<PosBatchItem>,
+    ) -> BoxFuture<'a, Result<PosBatchResponse, StorageError>> {
+        Box::pin(async move {
+            let mut state = self.lock();
+            if !state.protocol_v2 {
+                return Err(push_v2_unsupported("challenge_objects_batch"));
+            }
+            Self::check_session_read(&state, token)?;
+            let mut receipts = Vec::new();
+            let mut missing = Vec::new();
+            for item in items {
+                let parse = |hex_value: &str| -> Result<[u8; 32], StorageError> {
+                    hex::decode(hex_value)
+                        .ok()
+                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .ok_or_else(|| StorageError::ServerError {
+                            status: 400,
+                            message: "invalid presence item".into(),
+                        })
+                };
+                let (cid, nonce) = (parse(&item.cid_hex)?, parse(&item.nonce_hex)?);
+                if state.objects.contains_key(&cid) {
+                    receipts.push(Self::pos_receipt(&mut state, &cid, &nonce)?);
+                } else {
+                    missing.push(item.cid_hex);
+                }
+            }
+            Ok(PosBatchResponse { receipts, missing })
+        })
+    }
+
+    fn append_recovery_batch<'a>(
+        &'a self,
+        token: &'a str,
+        locator: &'a [u8; 32],
+        records: Vec<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<RecoveryBatchResponse, StorageError>> {
+        Box::pin(async move {
+            if !self.lock().protocol_v2 {
+                return Err(push_v2_unsupported("append_recovery_batch"));
+            }
+            let mut results = Vec::with_capacity(records.len());
+            for record in &records {
+                results.push(
+                    match OperatorTransport::append_recovery_record(
+                        self,
+                        token,
+                        locator,
+                        record.clone(),
+                    )
+                    .await
+                    {
+                        Ok(sequence) => RecoveryBatchResult {
+                            sequence: Some(sequence),
+                            error: None,
+                        },
+                        Err(error) => RecoveryBatchResult {
+                            sequence: None,
+                            error: Some(error.to_string()),
+                        },
+                    },
+                );
+            }
+            let state = self.lock();
+            let log = state.recovery.get(locator).cloned().unwrap_or_default();
+            let present = records.iter().map(|record| log.contains(record)).collect();
+            Ok(RecoveryBatchResponse { results, present })
+        })
     }
 }
 

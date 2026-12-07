@@ -393,9 +393,31 @@ pub struct ReplicationHealth {
     pub current_closure_digest_hex: Option<String>,
     /// Last local receipt time per operator endpoint.
     pub last_receipt_at_by_endpoint: BTreeMap<String, i64>,
+    /// Offsite outbox (WP5): (snapshot, endpoint) replicas that quorum-first
+    /// pushes still owe, rows whose last drain attempt failed, and when the
+    /// oldest row was queued.
+    pub offsite_owed: u64,
+    pub offsite_failed: u64,
+    pub offsite_oldest_at_utc: Option<i64>,
 }
 
+/// Offsite lag that turns the TUI line amber (decision-record SLO: warn at
+/// 15 minutes).
+pub const OFFSITE_LAG_WARN_SECS: i64 = 15 * 60;
+/// Offsite lag that turns it red (alarm at 1 hour).
+pub const OFFSITE_LAG_ALARM_SECS: i64 = 60 * 60;
+
 impl ReplicationHealth {
+    /// Seconds the oldest owed offsite replica has waited, or `None` when
+    /// nothing is owed.
+    pub fn offsite_lag_secs(&self, now_utc: i64) -> Option<i64> {
+        (self.offsite_owed > 0).then(|| {
+            self.offsite_oldest_at_utc
+                .map(|at| now_utc.saturating_sub(at).max(0))
+                .unwrap_or(0)
+        })
+    }
+
     pub fn is_current(&self, endpoint: &str) -> bool {
         self.current_endpoints
             .iter()
@@ -862,6 +884,9 @@ pub struct TuiApp {
     pub operators: Vec<OperatorHealthItem>,
     /// Region labels from `CIPHERVAULT_OPERATOR_REGIONS` (endpoint -> region).
     pub operator_regions: BTreeMap<String, String>,
+    /// The storage pool's own placement model, so the scope column shows the
+    /// read preference the client actually applies.
+    pub operator_topology: ciphervault_storage::OperatorTopology,
     /// Latest server-reported processing time (`Server-Timing: app;dur=...`).
     pub operator_server_ms: BTreeMap<String, f64>,
     /// Local pending-upload backlog and last confirmed replication.
@@ -1015,6 +1040,7 @@ impl TuiApp {
 
             operators: Vec::new(),
             operator_regions: BTreeMap::new(),
+            operator_topology: ciphervault_storage::OperatorTopology::default(),
             operator_server_ms: BTreeMap::new(),
             replication: ReplicationHealth::default(),
             operator_table_index: 0,
@@ -1520,6 +1546,7 @@ impl TuiApp {
         self.operator_regions = crate::get_configured_operator_regions()
             .into_iter()
             .collect::<BTreeMap<_, _>>();
+        self.operator_topology = ciphervault_storage::OperatorTopology::from_env();
         let endpoints_changed = self.operators.len() != configured_ops.len()
             || self
                 .operators
@@ -1558,30 +1585,18 @@ impl TuiApp {
         self.request_inspection();
     }
 
-    /// Classifies an operator for read-preference display. Explicit region
-    /// labels win; otherwise loopback/private endpoints are local and a
-    /// sub-120 ms public path is treated as regional.
+    /// Classifies an operator for read-preference display with the storage
+    /// pool's own [`ciphervault_storage::OperatorTopology`]: declared labels
+    /// win, otherwise loopback/private endpoints are local. A fast public
+    /// path is not promoted to regional here, because the pool would not
+    /// prefer it either; declare it `regional=` to make it so.
     pub fn operator_scope(&self, op: &OperatorHealthItem) -> OperatorScope {
-        let region = self
-            .operator_regions
-            .get(&op.endpoint)
-            .map(|value| value.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if is_local_operator_endpoint(&op.endpoint)
-            || matches!(region.as_str(), "local" | "lan" | "loopback")
-        {
-            return OperatorScope::Local;
-        }
-        if matches!(region.as_str(), "regional" | "region" | "nearby") {
-            return OperatorScope::Regional;
-        }
-        if op.online && op.latency_ms > 0 && op.latency_ms < 120 {
-            return OperatorScope::Regional;
-        }
-        if op.online {
-            OperatorScope::Offsite
-        } else {
-            OperatorScope::Unknown
+        use ciphervault_storage::OperatorTier;
+        match self.operator_topology.tier(&op.endpoint) {
+            OperatorTier::Local | OperatorTier::Lan => OperatorScope::Local,
+            OperatorTier::Regional => OperatorScope::Regional,
+            OperatorTier::Offsite if op.online => OperatorScope::Offsite,
+            OperatorTier::Offsite => OperatorScope::Unknown,
         }
     }
 
@@ -3229,30 +3244,6 @@ fn parse_server_timing_ms(raw: &str) -> Option<f64> {
     })
 }
 
-fn is_local_operator_endpoint(endpoint: &str) -> bool {
-    let authority = endpoint
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(endpoint)
-        .split('/')
-        .next()
-        .unwrap_or_default();
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    host.parse::<std::net::IpAddr>()
-        .map(|ip| match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
-            std::net::IpAddr::V6(v6) => v6.is_loopback(),
-        })
-        .unwrap_or(false)
-}
-
 fn median_latency(window: &VecDeque<u64>) -> u64 {
     if window.is_empty() {
         return 0;
@@ -3268,6 +3259,11 @@ fn load_replication_health(store: &ciphervault_local_store::LocalVaultStore) -> 
         health.pending = summary.count;
         health.failed = summary.failed_count;
         health.oldest_pending_at_utc = summary.oldest_created_at_utc;
+    }
+    if let Ok(summary) = store.offsite_outbox_summary() {
+        health.offsite_owed = summary.entries;
+        health.offsite_failed = summary.failed_entries;
+        health.offsite_oldest_at_utc = summary.oldest_created_at_utc;
     }
     if let Ok(Some(entry)) = store.latest_sync_success() {
         health.last_ok_at_utc = Some(entry.created_at_utc);
@@ -4312,6 +4308,47 @@ mod tests {
         assert_eq!(app.operator_table_index, 1);
         app.select_edge(TuiTable::Operators, true);
         assert_eq!(app.operator_table_index, 0);
+    }
+
+    #[test]
+    fn operator_scope_matches_the_pool_read_preference() {
+        let mut app = TuiApp::new(std::time::Duration::from_secs(30));
+        app.operator_topology = ciphervault_storage::OperatorTopology::parse(
+            "regional@metro=https://near.example;us-central1=https://op1.example",
+        );
+        let item = |endpoint: &str, online: bool, latency_ms: u64| OperatorHealthItem {
+            endpoint: endpoint.to_string(),
+            operator_id: "--".into(),
+            online,
+            latency_ms,
+            latency_window: VecDeque::new(),
+            last_error: None,
+            retention_policy: None,
+            binary_version: None,
+            build_sha: None,
+            receipt_suite: None,
+        };
+        app.operators = vec![
+            item("https://op1.example", true, 40),
+            item("https://near.example", true, 60),
+            item("http://127.0.0.1:8201", true, 2),
+            item("https://op3.example", false, 0),
+        ];
+        assert_eq!(
+            app.operator_scope(&app.operators[0]),
+            OperatorScope::Offsite
+        );
+        assert_eq!(
+            app.operator_scope(&app.operators[1]),
+            OperatorScope::Regional
+        );
+        assert_eq!(app.operator_scope(&app.operators[2]), OperatorScope::Local);
+        assert_eq!(
+            app.operator_scope(&app.operators[3]),
+            OperatorScope::Unknown
+        );
+        // A 40 ms public path is not promoted: the pool would not prefer it.
+        assert_eq!(app.preferred_operator_index(), Some(2));
     }
 
     #[test]

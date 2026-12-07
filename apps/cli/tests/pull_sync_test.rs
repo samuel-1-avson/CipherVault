@@ -84,6 +84,13 @@ async fn test_multi_workstation_pull_synchronization() {
         .output()
         .expect("ws1 push failed");
     assert!(push1.status.success());
+    // The audit anchor after the push rides the replication pool and
+    // reaches every operator.
+    let push1_out = String::from_utf8_lossy(&push1.stdout);
+    assert!(
+        push1_out.contains("confirmed by 3 operator(s)"),
+        "push should anchor the audit head on all 3 operators: {push1_out}"
+    );
 
     // 3. Setup Workstation 2 (simulate cloned / synchronized workstation at Commit 1)
     let ws2_dir = base_test_dir.join("workstation_2");

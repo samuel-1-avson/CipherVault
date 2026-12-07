@@ -2,6 +2,133 @@
 
 use super::*;
 
+/// Phase timings of one recovery-log append, for the write-path profile
+/// (WP9). Returned by
+/// [`OperatorState::append_recovery_record_timed`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecoveryAppendTimings {
+    /// Checking for (and restoring) an interrupted log rewrite.
+    pub rewrite_check: std::time::Duration,
+    /// Scanning the whole log: decoding and verifying existing records
+    /// to rebuild the authorization state.
+    pub scan: std::time::Duration,
+    /// Capacity check, verifying the incoming record and the caller.
+    pub verify_incoming: std::time::Duration,
+    /// Opening the log, repairing a torn tail if needed, writing the
+    /// frame and `sync_all`. Zero when nothing was written.
+    pub write_sync: std::time::Duration,
+}
+
+/// Authorization state a full scan of one locator log derives: the
+/// registered recovery authority and the device keys its certificates
+/// authorize. Built record by record, in log order, by
+/// [`RecoveryAuthState::absorb`] — the same derivation whether the
+/// records come from a scan or from appends this process just made.
+#[derive(Clone, Default)]
+pub(crate) struct RecoveryAuthState {
+    registered_recovery_pk: Option<Vec<u8>>,
+    registered_suite: Option<ciphervault_format::Suite>,
+    authorized_device_pks: Vec<[u8; 32]>,
+    authorized_certificate_pks: Vec<Vec<u8>>,
+}
+
+impl RecoveryAuthState {
+    /// Folds one stored record into the authorization state, exactly as
+    /// the pre-cache scan did: a verifying genesis (re)registers the
+    /// recovery authority, and a certificate verifying against the
+    /// authority registered *so far* authorizes its device key.
+    fn absorb(&mut self, record: &[u8]) {
+        if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(record) {
+            if genesis.verify().is_ok() && !genesis.recovery_signing_pk.is_empty() {
+                if let Ok(suite) = ciphervault_format::Suite::from_genesis(&genesis) {
+                    self.registered_recovery_pk = Some(genesis.recovery_signing_pk.clone());
+                    self.registered_suite = Some(suite);
+                }
+            }
+        }
+        if let Ok(cert) = from_canonical_cbor::<DeviceCertificate>(record) {
+            if let Some(r_pk) = self.registered_recovery_pk.as_ref() {
+                if cert.verify(r_pk).is_ok() && !cert.device_signing_pk.is_empty() {
+                    if let Ok(ed_key) =
+                        ciphervault_crypto::pq::verification_ed25519_half(&cert.device_signing_pk)
+                    {
+                        if !self.authorized_device_pks.contains(&ed_key) {
+                            self.authorized_device_pks.push(ed_key);
+                        }
+                    }
+                    if !self
+                        .authorized_certificate_pks
+                        .contains(&cert.device_signing_pk)
+                    {
+                        self.authorized_certificate_pks
+                            .push(cert.device_signing_pk.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One locator's derived state as of `committed_offset`: the
+/// authorization a full scan computed, the digests of the records it
+/// saw, and the record count. Only usable while the log on disk is
+/// still exactly `committed_offset` bytes long.
+#[derive(Clone)]
+pub(crate) struct CachedRecoveryAuth {
+    auth: RecoveryAuthState,
+    present: std::collections::HashSet<[u8; 32]>,
+    record_count: usize,
+    committed_offset: u64,
+}
+
+/// Bounded LRU of derived per-locator authorization state (WP9).
+/// Entries are a pure cache: a miss, an eviction or an invalidation
+/// only costs a full scan, never a different decision.
+#[derive(Default)]
+pub(crate) struct RecoveryAuthCache {
+    entries: std::collections::HashMap<String, CachedRecoveryAuth>,
+    /// Locators from least to most recently used.
+    order: std::collections::VecDeque<String>,
+}
+
+/// Most locators held in [`RecoveryAuthCache`]. Each entry also holds
+/// one digest per record in its log, so the bound caps that too.
+const RECOVERY_AUTH_CACHE_LOCATORS: usize = 64;
+
+impl RecoveryAuthCache {
+    fn get(&mut self, locator_hex: &str, file_len: u64) -> Option<CachedRecoveryAuth> {
+        let entry = self.entries.get(locator_hex)?;
+        if entry.committed_offset != file_len {
+            return None;
+        }
+        let entry = entry.clone();
+        self.touch(locator_hex);
+        Some(entry)
+    }
+
+    fn store(&mut self, locator_hex: &str, entry: CachedRecoveryAuth) {
+        self.entries.insert(locator_hex.to_string(), entry);
+        self.touch(locator_hex);
+        while self.entries.len() > RECOVERY_AUTH_CACHE_LOCATORS {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&evicted);
+        }
+    }
+
+    fn invalidate(&mut self, locator_hex: &str) {
+        self.entries.remove(locator_hex);
+        self.order.retain(|locator| locator != locator_hex);
+    }
+
+    fn touch(&mut self, locator_hex: &str) {
+        self.order.retain(|locator| locator != locator_hex);
+        self.order.push_back(locator_hex.to_string());
+    }
+}
+
 // Test-only crash simulation. A rewrite step that calls `crash_point` returns
 // at once when a test names that step, leaving the files exactly as a process
 // stopped there would. Every non-test build compiles it to `Ok(())`.
@@ -40,7 +167,7 @@ impl OperatorState {
         let outcome = self.append_authorized_recovery_record_inner(locator_hex, record, caller_pk);
         self.metrics
             .observe_recovery_append(record.len() as u64, outcome.is_ok());
-        outcome
+        outcome.map(|(sequence, _timings)| sequence)
     }
 
     /// Voucher-carrying recovery append: authorizes and charges quota before
@@ -59,7 +186,7 @@ impl OperatorState {
         self.metrics
             .observe_recovery_append(record.len() as u64, outcome.is_ok());
         match outcome {
-            Ok(sequence) => Ok(sequence),
+            Ok((sequence, _timings)) => Ok(sequence),
             Err(e) => {
                 // The write error is the true cause; a release-persist
                 // failure on top is logged loudly but must not mask it.
@@ -81,7 +208,7 @@ impl OperatorState {
         locator_hex: &str,
         record: &[u8],
         caller_pk: Option<&[u8; 32]>,
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, RecoveryAppendTimings), String> {
         if locator_hex.len() != 64 || hex::decode(locator_hex).is_err() {
             return Err("Invalid recovery locator (must be 64 hex characters)".into());
         }
@@ -99,51 +226,69 @@ impl OperatorState {
             .data_dir
             .join("recovery")
             .join(format!("{}.log", locator_hex));
-        Self::restore_interrupted_rewrite(&log_path)?;
+        let mut timings = RecoveryAppendTimings::default();
+        let phase_started = std::time::Instant::now();
+        let restored = Self::restore_interrupted_rewrite(&log_path)?;
+        timings.rewrite_check = phase_started.elapsed();
+        if restored {
+            self.invalidate_recovery_auth_cache(locator_hex);
+        }
         // Cryptographic Authorization Check
-        // Inspect existing records to find registered recovery_signing_pk and authorized device public keys.
-        let mut registered_recovery_pk: Option<Vec<u8>> = None;
-        let mut registered_suite: Option<ciphervault_format::Suite> = None;
-        let mut authorized_device_pks: Vec<[u8; 32]> = Vec::new();
-        let mut authorized_certificate_pks: Vec<Vec<u8>> = Vec::new();
-        let mut already_present = false;
-        let (record_count, committed_offset) = Self::scan_recovery_log(&log_path, |r| {
-            // Idempotent append: an exact duplicate is already authorized and
-            // already durable. Skip it so repeated genesis/certificate records
-            // do not consume the locator's record budget.
-            if r == record {
-                already_present = true;
-                return;
+        // Inspect existing records to find registered recovery_signing_pk and
+        // authorized device public keys — from the derived cache when the
+        // log is still exactly the length that state was derived from,
+        // and from a full scan otherwise. Any doubt (a restored log, a
+        // length mismatch, a torn tail, a restart) takes the scan.
+        let record_digest = compute_digest(record);
+        let scan_started = std::time::Instant::now();
+        let (auth, record_count, committed_offset, already_present, mut present) = match (!restored)
+            .then(|| self.cached_recovery_auth(locator_hex, &log_path))
+        {
+            Some(Some(cached)) => {
+                let already_present = cached.present.contains(&record_digest);
+                let auth = cached.auth;
+                let present = cached.present;
+                (
+                    auth,
+                    cached.record_count,
+                    cached.committed_offset,
+                    already_present,
+                    present,
+                )
             }
-            if let Ok(genesis) = from_canonical_cbor::<GenesisRecord>(r) {
-                if genesis.verify().is_ok() && !genesis.recovery_signing_pk.is_empty() {
-                    if let Ok(suite) = ciphervault_format::Suite::from_genesis(&genesis) {
-                        registered_recovery_pk = Some(genesis.recovery_signing_pk.clone());
-                        registered_suite = Some(suite);
+            _ => {
+                let mut auth = RecoveryAuthState::default();
+                let mut present = std::collections::HashSet::new();
+                let mut already_present = false;
+                let (record_count, committed_offset) = Self::scan_recovery_log(&log_path, |r| {
+                    present.insert(compute_digest(r));
+                    // Idempotent append: an exact duplicate is already
+                    // authorized and already durable, and returns below
+                    // without consuming the record budget. It is still
+                    // folded into the derived state, so what this scan
+                    // caches is what a fresh scan would derive.
+                    if r == record {
+                        already_present = true;
                     }
-                }
+                    auth.absorb(r);
+                })?;
+                (
+                    auth,
+                    record_count,
+                    committed_offset,
+                    already_present,
+                    present,
+                )
             }
-            if let Ok(cert) = from_canonical_cbor::<DeviceCertificate>(r) {
-                if let Some(r_pk) = registered_recovery_pk.as_ref() {
-                    if cert.verify(r_pk).is_ok() && !cert.device_signing_pk.is_empty() {
-                        if let Ok(ed_key) = ciphervault_crypto::pq::verification_ed25519_half(
-                            &cert.device_signing_pk,
-                        ) {
-                            if !authorized_device_pks.contains(&ed_key) {
-                                authorized_device_pks.push(ed_key);
-                            }
-                        }
-                        if !authorized_certificate_pks.contains(&cert.device_signing_pk) {
-                            authorized_certificate_pks.push(cert.device_signing_pk.clone());
-                        }
-                    }
-                }
-            }
-        })?;
+        };
+        timings.scan = scan_started.elapsed();
         if already_present {
+            let write_started = std::time::Instant::now();
             // An idempotent append still repairs a torn tail left by an
             // interrupted write; otherwise the caller would get an "ok" while
-            // the log stayed unreadable.
+            // the log stayed unreadable. A cache hit has already proven the
+            // file length equals the committed offset, so on that path this
+            // check finds nothing to repair.
             if std::fs::metadata(&log_path)
                 .map(|metadata| metadata.len())
                 .unwrap_or(0)
@@ -157,8 +302,29 @@ impl OperatorState {
                     .and_then(|_| file.sync_all())
                     .map_err(|e| e.to_string())?;
             }
-            return Ok(record_count as u64);
+            self.store_recovery_auth_cache(
+                locator_hex,
+                CachedRecoveryAuth {
+                    auth,
+                    present,
+                    record_count,
+                    committed_offset,
+                },
+            );
+            timings.write_sync = write_started.elapsed();
+            return Ok((record_count as u64, timings));
         }
+        // Keep the as-scanned state so a successful append below can fold
+        // the new record into it for the cache, and verify the incoming
+        // record against the same fields a full scan produced.
+        let mut auth_after_scan = auth.clone();
+        let RecoveryAuthState {
+            registered_recovery_pk,
+            registered_suite,
+            authorized_device_pks,
+            authorized_certificate_pks,
+        } = auth;
+        let verify_started = std::time::Instant::now();
         let next_bytes = committed_offset.saturating_add(4 + record.len() as u64);
         if record_count >= MAX_RECORDS_PER_LOCATOR || next_bytes > MAX_RECOVERY_LOG_BYTES {
             return Err(format!(
@@ -362,6 +528,8 @@ impl OperatorState {
             }
         }
 
+        timings.verify_incoming = verify_started.elapsed();
+        let write_started = std::time::Instant::now();
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -392,11 +560,68 @@ impl OperatorState {
             return Err(e.to_string());
         }
 
-        Ok(record_count as u64 + 1)
+        timings.write_sync = write_started.elapsed();
+        // Fold the record just durably appended into the derived state,
+        // exactly as a rescan would derive it, and cache the result.
+        auth_after_scan.absorb(record);
+        present.insert(record_digest);
+        self.store_recovery_auth_cache(
+            locator_hex,
+            CachedRecoveryAuth {
+                auth: auth_after_scan,
+                present,
+                record_count: record_count + 1,
+                committed_offset: committed_offset + 4 + record.len() as u64,
+            },
+        );
+        Ok((record_count as u64 + 1, timings))
     }
 
     pub fn append_recovery_record(&self, locator_hex: &str, record: &[u8]) -> Result<u64, String> {
         self.append_authorized_recovery_record(locator_hex, record, None)
+    }
+
+    /// Like [`Self::append_recovery_record`], plus per-phase timings.
+    /// For the write-path profile (WP9); authorization and durability are
+    /// unchanged.
+    #[doc(hidden)]
+    pub fn append_recovery_record_timed(
+        &self,
+        locator_hex: &str,
+        record: &[u8],
+    ) -> Result<(u64, RecoveryAppendTimings), String> {
+        self.require_voucher_legacy()?;
+        let outcome = self.append_authorized_recovery_record_inner(locator_hex, record, None);
+        self.metrics
+            .observe_recovery_append(record.len() as u64, outcome.is_ok());
+        outcome
+    }
+
+    /// The cached authorization for `locator_hex`, if one is held and the
+    /// log on disk is still exactly the length it was derived from. The
+    /// caller holds the locator stripe, so no append races the length.
+    fn cached_recovery_auth(
+        &self,
+        locator_hex: &str,
+        log_path: &std::path::Path,
+    ) -> Option<CachedRecoveryAuth> {
+        let file_len = match std::fs::metadata(log_path) {
+            Ok(metadata) => metadata.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(_) => return None,
+        };
+        lock_or_recover(&self.recovery_auth_cache, "recovery_auth_cache").get(locator_hex, file_len)
+    }
+
+    fn store_recovery_auth_cache(&self, locator_hex: &str, entry: CachedRecoveryAuth) {
+        lock_or_recover(&self.recovery_auth_cache, "recovery_auth_cache").store(locator_hex, entry);
+    }
+
+    /// Drops any derived state for `locator_hex`. Called whenever
+    /// anything rewrites, restores or deletes from its log other than an
+    /// append this process then folds into the cache itself.
+    fn invalidate_recovery_auth_cache(&self, locator_hex: &str) {
+        lock_or_recover(&self.recovery_auth_cache, "recovery_auth_cache").invalidate(locator_hex);
     }
 
     /// Compact the locator log to the records committed to by a
@@ -430,6 +655,9 @@ impl OperatorState {
             .join("recovery")
             .join(format!("{locator_hex}.log"));
         let _guard = lock_or_recover(self.io_stripe(locator_hex), "io_stripe");
+        // Compaction rewrites the log; derived authorization is dropped
+        // whether or not this attempt then succeeds.
+        self.invalidate_recovery_auth_cache(locator_hex);
 
         let mut records: Vec<Vec<u8>> = Vec::new();
         let mut registered_pk: Option<Vec<u8>> = None;
@@ -564,9 +792,11 @@ impl OperatorState {
     /// place. With both present nothing on disk says which is newer, so the
     /// locator stays closed until an operator restores one by hand. Callers
     /// hold the locator stripe.
-    fn restore_interrupted_rewrite(log_path: &std::path::Path) -> Result<(), String> {
+    /// Returns whether a rollback copy was put back in place, so callers
+    /// can drop state derived from the log that was there before.
+    fn restore_interrupted_rewrite(log_path: &std::path::Path) -> Result<bool, String> {
         match fs::symlink_metadata(log_path) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
         }
@@ -576,7 +806,7 @@ impl OperatorState {
             .filter(|(_, copy)| copy.exists())
             .collect();
         match copies.as_slice() {
-            [] => Ok(()),
+            [] => Ok(false),
             [(extension, copy)] => {
                 fs::rename(copy, log_path).map_err(|e| {
                     format!("restoring the recovery log from its {extension} copy: {e}")
@@ -586,7 +816,7 @@ impl OperatorState {
                     "recovery log {} restored from its {extension} copy, left by an interrupted rewrite",
                     log_path.display()
                 );
-                Ok(())
+                Ok(true)
             }
             _ => {
                 eprintln!(
@@ -629,6 +859,9 @@ impl OperatorState {
             .join("recovery")
             .join(format!("{locator_hex}.log"));
         let _guard = lock_or_recover(self.io_stripe(locator_hex), "io_stripe");
+        // Expiry rewrites the log; derived authorization is dropped
+        // whether or not this attempt then succeeds.
+        self.invalidate_recovery_auth_cache(locator_hex);
 
         let mut records: Vec<Vec<u8>> = Vec::new();
         let mut registered_pk: Option<Vec<u8>> = None;
@@ -835,8 +1068,10 @@ impl OperatorState {
             .data_dir
             .join("recovery")
             .join(format!("{}.log", locator_hex));
-        if Self::restore_interrupted_rewrite(&log_path).is_err() {
-            return Vec::new();
+        match Self::restore_interrupted_rewrite(&log_path) {
+            Ok(true) => self.invalidate_recovery_auth_cache(locator_hex),
+            Ok(false) => {}
+            Err(_) => return Vec::new(),
         }
         let mut out = Vec::new();
         if Self::scan_recovery_log(&log_path, |record| out.push(record.to_vec())).is_err() {
@@ -905,7 +1140,9 @@ impl OperatorState {
             .data_dir
             .join("recovery")
             .join(format!("{locator_hex}.log"));
-        Self::restore_interrupted_rewrite(&path)?;
+        if Self::restore_interrupted_rewrite(&path)? {
+            self.invalidate_recovery_auth_cache(locator_hex);
+        }
         let mut file = match fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && cursor == 0 => {

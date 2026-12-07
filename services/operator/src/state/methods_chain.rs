@@ -81,6 +81,7 @@ impl OperatorState {
                 .map(|_| Mutex::new(()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            recovery_auth_cache: Mutex::new(super::methods_recovery::RecoveryAuthCache::default()),
             metrics: OperatorMetrics::new(),
             challenges: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),

@@ -228,12 +228,10 @@ pub(crate) async fn api_explorer_object_handler(
     }
     let observation = probe_explorer_object_cached(cid, endpoints).await;
     let replicas = observation.replicas;
-    let present = replicas
-        .iter()
-        .filter(|replica| {
-            replica.get("status").and_then(|status| status.as_str()) == Some("present")
-        })
-        .count();
+    let (present, independent) = present_and_independent(
+        &replicas,
+        &ciphervault_storage::OperatorTopology::from_env(),
+    );
     let checked = replicas.len();
     let required = ciphervault_storage::pool::DEFAULT_REQUIRED_REPLICAS;
     axum::Json(serde_json::json!({
@@ -241,14 +239,38 @@ pub(crate) async fn api_explorer_object_handler(
         "checked_at_utc": observation.checked_at_utc,
         "quorum": {
             "present": present,
+            "independent": independent,
             "checked": checked,
             "required": required,
-            "satisfied": present >= required,
+            "satisfied": independent >= required,
         },
         "replicas": replicas,
         "note": "Presence reported by the operator. The explorer does not download or verify object bytes.",
     }))
     .into_response()
+}
+
+/// Replicas reported present, and how many of them are independent under
+/// `topology`: with a declared topology a same-host copy never counts and
+/// one failure domain counts once; otherwise every present endpoint counts.
+fn present_and_independent(
+    replicas: &[serde_json::Value],
+    topology: &ciphervault_storage::OperatorTopology,
+) -> (usize, usize) {
+    let present: Vec<&str> = replicas
+        .iter()
+        .filter(|replica| {
+            replica.get("status").and_then(|status| status.as_str()) == Some("present")
+        })
+        .map(|replica| {
+            replica
+                .get("endpoint")
+                .and_then(|endpoint| endpoint.as_str())
+                .unwrap_or_default()
+        })
+        .collect();
+    let independent = topology.independent_replicas(present.iter().copied());
+    (present.len(), independent)
 }
 
 pub(crate) async fn api_explorer_overview_handler() -> impl axum::response::IntoResponse {
@@ -756,6 +778,24 @@ mod tests {
     use super::*;
     use crate::{build_public_checkpoint_feed, PublicCheckpointFeedEntry};
     use chrono::Utc;
+
+    #[test]
+    fn explorer_quorum_counts_failure_domains_under_a_declared_topology() {
+        let replicas = vec![
+            serde_json::json!({"endpoint": "http://127.0.0.1:8201", "status": "present"}),
+            serde_json::json!({"endpoint": "https://op1.example", "status": "present"}),
+            serde_json::json!({"endpoint": "https://op2.example", "status": "present"}),
+            serde_json::json!({"endpoint": "https://op3.example", "status": "missing"}),
+        ];
+        // Undeclared: every present endpoint counts, as before.
+        let implicit = ciphervault_storage::OperatorTopology::parse("");
+        assert_eq!(present_and_independent(&replicas, &implicit), (3, 3));
+        // Declared: the same-host copy drops out and op1/op2 share a region.
+        let declared = ciphervault_storage::OperatorTopology::parse(
+            "local=http://127.0.0.1:8201;us-central1=https://op1.example,https://op2.example",
+        );
+        assert_eq!(present_and_independent(&replicas, &declared), (3, 1));
+    }
 
     #[test]
     fn explorer_probe_cache_serves_fresh_and_drops_expired() {

@@ -157,12 +157,12 @@ pub(crate) async fn cmd_recovery_key_backup(
     if authed.is_empty() {
         bail!("could not authenticate to any operator; nothing was stored");
     }
-    let mut confirmed = 0usize;
+    let mut confirmed: Vec<String> = Vec::new();
     for (client, token) in &authed {
         match client.put_object(token, &cid, envelope.clone()).await {
             Ok(()) => match client.get_object(token, &cid).await {
                 Ok(bytes) if bytes == envelope => {
-                    confirmed += 1;
+                    confirmed.push(client.endpoint().to_string());
                     println!("  {} {}", "confirmed".green(), client.endpoint().dimmed());
                 }
                 Ok(_) => println!(
@@ -183,9 +183,25 @@ pub(crate) async fn cmd_recovery_key_backup(
             ),
         }
     }
-    if confirmed < required {
-        bail!("only {confirmed}/{required} replicas confirmed; backup NOT recorded — resolve operator access and retry");
+    // Under a declared topology (CIPHERVAULT_OPERATOR_REGIONS) a same-host
+    // copy never counts and one failure domain counts once; otherwise every
+    // confirmed operator counts, exactly as before.
+    let independent = pool
+        .topology()
+        .independent_replicas(confirmed.iter().map(String::as_str));
+    if independent < required {
+        if confirmed.len() >= required {
+            bail!(
+                "{} replicas confirmed but only {independent} sit in distinct off-host failure domains (need {required}); backup NOT recorded — add an operator in another failure domain and retry",
+                confirmed.len()
+            );
+        }
+        bail!(
+            "only {}/{required} replicas confirmed; backup NOT recorded — resolve operator access and retry",
+            confirmed.len()
+        );
     }
+    let confirmed = confirmed.len();
     let _ = store.record_activity(
         "KEYBACKUP_OK",
         &format!("Passphrase-sealed key backup confirmed on {confirmed} operators"),

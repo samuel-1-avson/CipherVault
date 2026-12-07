@@ -3,6 +3,20 @@
 use super::*;
 use crate::receipt_suite::ReceiptSuite;
 
+/// Phase timings of one proof of storage, for the write-path profile
+/// (WP9). Returned by
+/// [`OperatorState::generate_pos_proof_timed`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PosProofTimings {
+    /// Reading the stored bytes back from disk.
+    pub read: std::time::Duration,
+    /// Hashing them with the caller's nonce.
+    pub hash: std::time::Duration,
+    /// Signing the receipt (legacy or hybrid suite).
+    pub sign: std::time::Duration,
+}
+
 impl OperatorState {
     /// Enables voucher enforcement: writes without a valid voucher are
     /// rejected before persistence. Default off (static mode unchanged).
@@ -359,6 +373,19 @@ impl OperatorState {
         cid_hex: &str,
         nonce: &[u8; 32],
     ) -> Result<ciphervault_storage::ProofOfStorageReceipt, String> {
+        self.generate_pos_proof_timed(cid_hex, nonce)
+            .map(|(receipt, _timings)| receipt)
+    }
+
+    /// Like [`Self::generate_pos_proof`], plus the time spent reading the
+    /// stored bytes back, hashing them and signing the receipt. For the
+    /// write-path profile (WP9); the proof itself is unchanged.
+    #[doc(hidden)]
+    pub fn generate_pos_proof_timed(
+        &self,
+        cid_hex: &str,
+        nonce: &[u8; 32],
+    ) -> Result<(ciphervault_storage::ProofOfStorageReceipt, PosProofTimings), String> {
         let started = std::time::Instant::now();
         let outcome = self.generate_pos_proof_inner(cid_hex, nonce);
         self.metrics.observe_pos(started.elapsed(), outcome.is_ok());
@@ -369,7 +396,7 @@ impl OperatorState {
         &self,
         cid_hex: &str,
         nonce: &[u8; 32],
-    ) -> Result<ciphervault_storage::ProofOfStorageReceipt, String> {
+    ) -> Result<(ciphervault_storage::ProofOfStorageReceipt, PosProofTimings), String> {
         if cid_hex.len() != 64 {
             return Err("Invalid CID length (must be 64 hex characters)".into());
         }
@@ -381,9 +408,13 @@ impl OperatorState {
         cid_arr.copy_from_slice(&cid_bytes);
 
         let obj_path = self.data_dir.join("objects").join(cid_hex);
+        let read_started = std::time::Instant::now();
         let bytes = fs::read(&obj_path).map_err(|_| "Object not found".to_string())?;
+        let read = read_started.elapsed();
 
+        let hash_started = std::time::Instant::now();
         let proof = ciphervault_storage::compute_pos_proof(&cid_arr, nonce, &bytes);
+        let hash = hash_started.elapsed();
 
         let mut receipt = ciphervault_storage::ProofOfStorageReceipt {
             operator_id: self.operator_id.clone(),
@@ -393,13 +424,15 @@ impl OperatorState {
             signature_hex: String::new(),
             size_bytes: bytes.len() as u64,
         };
+        let sign_started = std::time::Instant::now();
         match self.receipt_suite {
             ReceiptSuite::Legacy => receipt.sign_legacy(&self.signing_key),
             ReceiptSuite::Hybrid => receipt
                 .sign_hybrid(&self.hybrid_signing_key)
                 .map_err(|e| e.to_string())?,
         }
-        Ok(receipt)
+        let sign = sign_started.elapsed();
+        Ok((receipt, PosProofTimings { read, hash, sign }))
     }
 
     pub(crate) fn persist_atomic(

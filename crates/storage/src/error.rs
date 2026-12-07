@@ -27,6 +27,25 @@ pub enum StorageError {
     #[error("Quorum deficit: required {required} operators, only {successful} succeeded")]
     QuorumDeficit { required: usize, successful: usize },
 
+    /// Enough operators verified the closure, but too few of them are
+    /// independent under the declared topology (same-host operators and
+    /// shared failure domains count once or not at all).
+    #[error(
+        "Placement deficit: required {required} independent replicas, {verified} operators verified but only {independent} are in distinct off-host failure domains"
+    )]
+    PlacementDeficit {
+        required: usize,
+        verified: usize,
+        independent: usize,
+    },
+
+    /// Quorum-first acknowledgement was requested without a declared
+    /// operator topology, so replica independence is undefined.
+    #[error(
+        "Quorum-first acknowledgement needs a declared operator topology (CIPHERVAULT_OPERATOR_REGIONS)"
+    )]
+    QuorumAckNeedsTopology,
+
     #[error("Operator unreachable: {endpoint} ({details})")]
     OperatorUnreachable { endpoint: String, details: String },
 

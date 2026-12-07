@@ -13,7 +13,8 @@ pub use account::{
 };
 pub use db::{
     sqlite_busy_retries, ActivityEntry, CachedBinding, CachedSecretMeta, LocalVaultStore,
-    PendingUpload, PendingUploadSummary, RecoveryDescriptors, ScopedContext,
+    OffsiteOutboxEntry, OffsiteOutboxSummary, PendingUpload, PendingUploadSummary,
+    RecoveryDescriptors, ScopedContext,
 };
 pub use error::LocalStoreError;
 pub use keyring::{active_keyring_backend, protect_secret, unprotect_secret};
