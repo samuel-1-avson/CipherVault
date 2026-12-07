@@ -1,3 +1,46 @@
+# CipherVault 1.0.42
+
+Low-latency release: the WP1–WP10 operator-path program lands. Same
+vault and wire formats; `PROTOCOL_VERSION` stays 4, and every change
+negotiates or falls back against older peers.
+
+- **Quorum-first push (WP5).** `push --ack quorum --replicas k` (with a
+  declared `CIPHERVAULT_OPERATOR_REGIONS` topology) returns durable
+  once the snapshot is verified in k distinct off-host failure
+  domains; operators still owed are queued in the durable offsite
+  outbox and drained by the watcher agent. `--ack all` remains the
+  default and is unchanged. No receipt, no ack — and a snapshot whose
+  k domains cannot be satisfied is refused after the local commit,
+  never half-acked.
+- **Push protocol v2 (WP6).** Batched presence proofs, identity
+  carried in the auth challenge, lease overlapped with a batched
+  post-upload readback, one ordered recovery batch: 7/~6 warm round
+  trips per operator instead of 15/14. Negotiated per operator via
+  `/v1/info` features; older operators and transports keep using v1.
+  `CIPHERVAULT_PUSH_PROTOCOL=v1` forces v1. Operators 1.0.42
+  advertise `push-v2`; the live fleet already runs this build.
+- **Parallel chunk fetch (WP7)** for `pull`/`restore`/`recover`/`run`:
+  ⌈N/c⌉ round trips instead of N.
+- **Operator write path (WP9).** Recovery-log authorization is cached
+  per locator (derived state, full rescan on any doubt), removing an
+  O(log length) rescan from every append.
+- **Hermes plugin 0.9.0.** `ciphervault_push` gains `ack`/`replicas`
+  (capability-probed, never silently downgraded) and status surfaces
+  the offsite outbox; `status --json --watcher` now includes the
+  outbox counters on the CLI side too.
+- **Dependencies.** rand 0.10, sha2 0.11 (+ hkdf 0.13), blake2 0.11,
+  crossterm 0.29, notify 9.
+- **Verified locally** (hosted CI is billing-locked). The low-latency
+  work carries its own evidence in `docs/LOW_LATENCY_DECISION.md`
+  (§4.2–§4.5): paused-clock round-trip tests, release loopback
+  benches, an emulated-WAN acceptance suite (real binary, delay
+  proxies, partitions, kill-after-ack), and a Linux matrix run. All
+  latency figures beyond loopback are emulated or modelled — no WAN
+  measurement exists yet, and the 100 ms SLO is only reachable on
+  the resident/agent path at regional RTT ≤ ~7 ms.
+
+---
+
 # CipherVault 1.0.41
 
 Terminal-UI posture release. `ciphervault tui` now shows the vault's
