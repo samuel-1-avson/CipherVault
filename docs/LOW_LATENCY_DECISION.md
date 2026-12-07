@@ -5,6 +5,7 @@
 - **Verification:** local only. CI is billing-locked, so no part of this is production-ready.
 - **Raw data:** [`docs/latency/2026-12-06/`](latency/2026-12-06/), produced by [`scripts/latency/operator_baseline.py`](../scripts/latency/operator_baseline.py).
 - **WP4 (client connection hygiene):** implemented on `feat/wp4-connection-hygiene`, stacked on this branch. Results in §4.2, status in §9.
+- **WP6 (push protocol v2):** implemented on `feat/wp6-protocol-v2`, stacked on WP5. Results in §4.3, status in §9.
 
 ## 0. Summary
 
@@ -201,6 +202,17 @@ plus DNS and local crypto. This is a model built from the code and the
 measured RTT. No push was run against the public fleet, because that would
 write to production.
 
+With protocol v2 (WP6, §9) the warm count per operator is
+4 + ⌈n/256⌉ + ⌈u/c⌉, where u is the number of objects not already held.
+For the real minimal push above (n = 6, B = 3) that is a first push of
+4 + 1 + ⌈6/4⌉ = 7 and later pushes of about 6 (u = 3 once the bootstrap
+records dedup), against v1's 15 and 14. At 240 ms that is about
+1.4–1.7 s instead of 3.4–3.6 s. A cold CLI process adds 2 round trips
+for TCP+TLS, as in v1. The paused-clock tests
+`push_v2_single_object_costs_six_round_trips_per_operator` (6 for one new
+object, 5 on replay) and `push_v2_shortens_the_quorum_first_ack` pin the
+v2 counts; loopback timings are in §4.3. No WAN push was run.
+
 **Other paths found on the way:**
 
 - **Agent (`apps/agent/src/watcher.rs`).** Builds a new `MultiOperatorPool`,
@@ -265,7 +277,7 @@ write to production.
 | **TLS session resumption** | TLS 1.3 resumption is still 1 RTT without 0-RTT. Every CLI command is a new process, so the in-memory cache does not survive. | **Marginal.** It saves CPU, not round trips. |
 | **DNS caching** | Misses cost 144–850 ms, and the short TTLs make misses frequent after a few idle minutes. | **Small infra fix (WP8):** raise A-record TTLs. This changes DNS, so it needs approval. Client-side IP pinning is rejected: it bypasses DNS-based rotation and complicates certificates. |
 | **Preconnect / warm-up** | The agent re-handshakes every sync. A CLI push chunks and encrypts before its first request. | **Adopted (WP4).** Keep one pool in the agent. Open connections in parallel with local chunking. Saves 2 RTT (plus DNS) per sync or push when local work overlaps. |
-| **Batching / fewer round trips** | 6 + 3⌈n/c⌉ + B per push. | **Adopt (WP6, protocol v2):** combined put-if-absent with proof of storage, lease commit that returns fresh-nonce readback proofs, ordered batch append with discovery. Target 4–5 round trips. |
+| **Batching / fewer round trips** | 6 + 3⌈n/c⌉ + B per push (v1). | **Adopted (WP6, protocol v2, §9):** identity in the challenge, batched presence proofs, plain PUTs, lease overlapped with a batched fresh-nonce readback, ordered batch append. As built: 4 + ⌈n/256⌉ + ⌈u/c⌉ warm round trips per operator (u = objects not already held). |
 | **Parallel uploads** | Already parallel across operators and within groups of 4. | Keep. On HTTP/1.1 more concurrency means more handshakes. Pair it with HTTP/2. |
 | **Early quorum acknowledgement** | Today the push waits for the slowest operator (pinned by test). | **Adopt (WP5)**, but only with a declared topology, the placement rules of this branch, and a persisted outbox. Never as silent best-effort. |
 | **Async offsite replication** | Operators already backfill ciphertext *objects* among themselves (`services/operator/src/swarm/repair.rs`: target 3, 30 s scan). Leases and recovery-log heads are client-authorized, so only the client can publish them. | **Adopt (WP5)** as a client-side outbox drained by the agent. The DHT repair path helps objects but cannot finish a replica on its own. |
@@ -304,9 +316,8 @@ What this shows:
   three operators take about 56 ms at p50 and 72 ms at p95. That is about
   5 ms per write request on the critical path, against 0.4 ms for a
   `/v1/info` round trip. The cost is server-side work in the write handlers
-  (durable storage writes, receipt signing, recovery-log appends). It is
-  **not profiled** here; per-route `Server-Timing` on loopback is the next
-  step (WP6).
+  (durable storage writes, receipt signing, recovery-log appends). WP6
+  profiles those state operations directly; see §4.3.
 - **Connection reuse barely matters on loopback.** Fresh and reused pools are
   within noise. On a WAN, each new connection costs 2 RTT, so it does matter
   there (WP4).
@@ -394,6 +405,82 @@ Expected WAN effect (model, **not measured**):
   `WATCH_SYNC_OK`. For the agent, compare syncs with
   `connection_pool_reused` true and false.
 
+### 4.3 WP6 before and after (loopback, measured)
+
+Same bench, same workstation, release builds, three runs on 2026-12-07.
+The code was **uncommitted** in the `CipherVault-wp6` worktree on
+`feat/wp6-protocol-v2` (HEAD `b2dbf4b`, the WP5 base, plus the WP6 diff)
+when these ran; this document is committed with that diff. The bench
+gained `push_3_replicas_fresh_pool_v1` (`CIPHERVAULT_PUSH_PROTOCOL=v1`),
+so v1 and v2 are compared inside one run. One 4 KiB object plus genesis
+and head, 3 replicas required, as in §4.1. That is 9 sequential requests
+per operator on the bench's v1 path (the identity already arrived with
+the challenge, §9) and 6 on v2, against 10 for the pre-WP6 code in §4.1.
+
+Milliseconds, p50 / p95 / max. n is 200, 50 and 30 per push case.
+
+| Case | Run 1 | Run 2 | Run 3 |
+| --- | --- | --- | --- |
+| `/v1/info`, reused connection | 0.24 / 0.36 / 0.71 | 0.34 / 0.46 / 1.54 | 0.31 / 0.37 / 0.45 |
+| `/v1/info`, new TCP connection | 0.68 / 0.87 / 0.96 | 0.92 / 1.45 / 2.25 | 0.86 / 1.03 / 1.10 |
+| Push v1, fresh pool | 65.4 / 792.5 / **10 072** | 46.3 / 163.0 / 564.6 | 44.8 / 68.1 / 1 140.1 |
+| Push v2, fresh pool | 59.7 / 86.9 / 99.3 | 75.4 / 124.4 / 436.4 | 45.5 / 53.2 / 61.8 |
+| Push v2, reused pool | 60.6 / 80.9 / 85.5 | 76.6 / 141.0 / 170.3 | 46.5 / 66.1 / 71.5 |
+| Push v2, cached connections | 52.8 / 79.8 / 123.0 | 75.6 / 226.0 / 372.5 | 57.5 / 112.7 / 453.5 |
+
+Write-path profile (`operator_write_path_costs`, same runs): each state
+operation a push triggers, timed directly with no HTTP. n = 50 each.
+Milliseconds, p50 / p95. Run 2 is omitted here because its p95s are
+inflated across the board (75–102 ms; see below).
+
+| State operation | Run 1 | Run 3 |
+| --- | --- | --- |
+| `put_object_with_voucher`, 4 KiB (`state_put_object_4k`) | 2.53 / 3.97 | 2.70 / 4.48 |
+| `generate_pos_proof` (`state_pos_proof`) | 8.00 / 10.77 | 9.47 / 13.42 |
+| `create_lease_with_voucher` (`state_create_lease`) | 2.56 / 4.86 | 2.58 / 6.73 |
+| `append_recovery_record`, new (`state_append_record_new`) | 1.92 / 4.04 | 2.04 / 4.65 |
+| `append_recovery_record`, duplicate (`state_append_record_duplicate`) | 8.54 / 14.08 | 9.73 / 12.41 |
+| `get_recovery_records` (`state_read_recovery_log`) | 0.16 / 0.32 | 0.17 / 0.25 |
+
+What this shows:
+
+- **No separable v1-versus-v2 win on loopback, as expected.** Fresh-pool
+  medians overlap (v1 44.8–65.4 ms, v2 45.5–75.4 ms across runs), and two
+  runs of the same code differ by as much as v1 and v2 do. Against the
+  earlier v1 baselines (p50 56.5 / p95 72.1 ms in §4.1; medians 45–59 ms
+  in §4.2) v2 is in the same range. At zero distance the cost is the
+  server state work below, which v2 deliberately preserves: the same
+  PUTs, proofs of storage, lease and record appends. The requests v2
+  removes (identity fetch, separate per-record round trips, the
+  discovery read) are the cheap ones on loopback. v2's win is the WAN
+  round-trip count, 9–10 down to 6 for this case and 14–15 down to 6–7
+  for a real minimal push, pinned by the paused-clock tests (§2, §9) and
+  **not measured** over any network.
+- **Two state operations dominate the write path.** Proof of storage
+  (read the stored bytes back, hash, sign) and a **duplicate** recovery
+  append (scan, parse and verify the existing log to authorize) each
+  cost about 8–10 ms at p50, three to four times a PUT, a lease or a
+  new-record append (about 2–3 ms). Reading the log back is negligible.
+  A rough sum of the p50s for one minimal push to one operator (PUT +
+  readback proof + lease + one new and one duplicate append, because
+  the bench sends the genesis record as both bootstrap and head) is
+  about 25 ms of serialized state work, which is consistent with
+  45–60 ms wall time for three operators sharing one disk and CPU. That
+  sum is arithmetic on the profile, not an end-to-end attribution.
+  Cutting this floor means cheaper proofs and duplicate appends, not
+  fewer round trips.
+- **The known stalls are still here.** Run 1's v1 case has one 10.07 s
+  push, matching the 10 s signature in §4.2, and run 3's v1 case has a
+  1.14 s maximum. Run 2 is inflated everywhere, the profile included,
+  which is other load on this machine. The v1 case also runs first in
+  every bench invocation, so load drift between cases can bias a single
+  run in either direction (run 2).
+- **Caveats, as in §4.1.** Legacy security mode (no enrollment lookups),
+  one machine, one disk and one runtime for all three operators and the
+  client, release build, and other load on the workstation not
+  controlled. Nothing here measures strict-auth mode or an
+  e2-micro-class node (§11).
+
 ## 5. Decision: topology and SLOs
 
 ```text
@@ -435,7 +522,7 @@ CIPHERVAULT_OPERATOR_REGIONS="local=http://127.0.0.1:8201;regional@metro-a=https
 | Local status / read, warm | p95 < 10 ms | Measured 0.53 ms warm and 1.75 ms on a new connection (release loopback, §4.1). |
 | Regional read, warm | p95 < 50 ms | One RTT plus about 1 ms. Requires choosing a site with r p95 ≤ 40 ms (WP2). |
 | Durable push ack, today's protocol, k = 2 regional | p95 < 400 ms | About 19 × r (cold CLI) plus the measured write-path floor (72 ms p95 on this desktop; slower on small VMs). Achievable if r p95 ≤ ~15 ms. Interim target. |
-| Durable push ack after protocol v2 (WP6) | p95 < 100 ms | 4–5 RTT plus 2 for setup, plus a write-path floor that v2 must also cut (fewer durable writes and signatures per push). Needs r p95 ≤ ~10 ms. |
+| Durable push ack after protocol v2 (WP6) | p95 < 100 ms | As built 4 + ⌈n/256⌉ + ⌈u/c⌉ warm RTT per operator (7 for a first minimal push, about 6 later; §2), plus 2 for a cold CLI setup, plus the write-path floor (§4.3). Needs r p95 ≤ ~10 ms. |
 | Offsite replication lag (online client) | p95 < 5 min; warn at 15 min; alarm at 1 h; never silent | The outbox drains on the agent's next tick. A WAN push is about 3–4 s, so minutes leave room for retries. |
 | Cold WAN status (unchanged path) | Reported as is, cold and warm labelled separately | Distance; not a target. |
 
@@ -761,6 +848,86 @@ verified locally only. Results in §4.2.
   - Batch append must keep per-record authorization and ordering.
   - No 0-RTT.
 - **Deploy:** v2 on **every** operator before clients prefer it; clients fall back to v1.
+- **As built on `feat/wp6-protocol-v2`** (verified locally only; timings in
+  §4.3):
+  - **Negotiation.** `OperatorInfo.features` carries `FEATURE_PUSH_V2 =
+    "push-v2"` (`crates/storage/src/types.rs`). It is not in
+    `identity_signing_bytes`, so pre-v2 identity signatures still verify.
+    Unsigned is safe: stripping the flag downgrades that operator to v1,
+    the full-guarantee protocol, and forging it onto a v1 operator makes
+    the v2 calls return 404, which the client treats as "use v1".
+    `supported_version` is unchanged.
+  - **Identity in the challenge.** `ChallengeResponse.operator_info`
+    carries the signed identity, saving `GET /v1/info`. The client
+    verifies it exactly like `/v1/info` (pin configuration, signature,
+    expiry, hybrid advertisement, pinned key) in
+    `crates/storage/src/client.rs` (`verify_info`,
+    `check_pin_configuration`, `session_or_fetched_info`). This saving
+    applies to the v1 pipeline too, so a v1 push against a v2 operator
+    costs 9 sequential requests per operator for the minimal case, not 10.
+  - **`POST /v2/objects/presence`** (`post_objects_presence`): 1–1024
+    `{cid_hex, nonce_hex}` items in, signed `ProofOfStorageReceipt`s for
+    held objects plus `missing` out. Auth `require_session(false)`.
+  - **`POST /v2/recovery/{locator}/records`**
+    (`post_recovery_records_batch`): ordered append of 1–64 records, each
+    authorized exactly as in v1 (`append_recovery_record_with_voucher`),
+    continuing past a rejected record, returning per-record
+    `{sequence|error}` plus `present`. Auth is bearer plus
+    `require_session(true)`. `present` is computed from
+    `state.get_recovery_records`, the same on-disk log the anonymous GET
+    serves, but it is still the operator's own claim, exactly as v1's
+    discovery readback was.
+  - **Client pipeline** (`replicate_to_single_operator_v2` in
+    `crates/storage/src/pool.rs`): presence in batches of 256, plain
+    `put_object` uploads in groups of `object_concurrency`, then — only
+    after every upload completes — fresh nonces are drawn and the lease
+    commit runs concurrently with a batched readback for exactly the
+    uploaded objects, then one ordered recovery batch. Warm round trips:
+    4 + ⌈n/256⌉ + ⌈u/c⌉ (§2). A push with more than 64 recovery records
+    including the head stays on v1.
+  - **R04 readback.** Nonces always reach the operator in a later request
+    than the data: for already-held objects the presence nonce is later
+    than the earlier push that stored them; for new objects the readback
+    nonces are generated after all PUTs complete. An earlier draft
+    returned a proof from the PUT itself (`X-CipherVault-Pos-Nonce`);
+    that was rejected and removed, because a nonce arriving with the
+    data can be answered from the request body without storing anything.
+  - **Lease endpoint unchanged**, deviating from the plan's "lease that
+    accepts nonces": the readback overlaps the lease instead, which
+    reaches the same round-trip count without a new lease format.
+  - **Per-operator negotiation**, deviating from §10's original "only
+    when every operator in the quorum advertises it" and from the Deploy
+    line above. Each operator's guarantees are identical on either
+    pipeline, so one push may use v2 for some operators and v1 for
+    others. Any v2 step answered 404/405/501 restarts that operator on
+    the unchanged v1 pipeline (every v2 step is idempotent, so this is
+    safe). `CIPHERVAULT_PUSH_PROTOCOL=v1` forces v1 everywhere (the
+    client rollback switch).
+  - **P2P stays on v1.** `services/operator/src/swarm/serve.rs` sends
+    `operator_info: None` and the transport defaults answer 501
+    (`push_v2_unsupported`), which triggers the fallback. Note the P2P
+    `GetInfo` shares the HTTP descriptor, `push-v2` included; only the
+    transport's 501 keeps P2P on v1, at the cost of one failed call.
+  - **Rate limits.** The push no longer issues the anonymous recovery
+    read (60/min tier, §8) on the v2 path, because the batch response
+    carries discovery presence. The two routes sit under the global
+    limiter only; `classify_route` maps them to `pos_challenge` and
+    `recovery`.
+  - **Tests.** Paused-clock counts, fallback, stale-proof rejection and
+    nonce order in `crates/storage/tests/placement_latency.rs`
+    (`push_v2_single_object_costs_six_round_trips_per_operator`,
+    `push_v2_falls_back_to_v1_when_the_transport_cannot_serve_it`,
+    `push_v2_rejects_storage_proofs_over_another_nonce`,
+    `push_v2_shortens_the_quorum_first_ack`,
+    `push_v2_readback_nonces_are_fresh_and_sent_after_the_upload`);
+    `case_push_v2_calls` over HTTP, memory and P2P (501) in
+    `services/operator/tests/transport_conformance.rs`; unsigned-features
+    and v1/v2 JSON cross-parsing in `crates/storage/src/types.rs`. The
+    write handlers were profiled at the state layer
+    (`operator_write_path_costs`, §4.3), not with per-route
+    `Server-Timing`.
+  - **Not proven:** see §11 (no WAN measurement, no e2-micro write path,
+    upload concurrency unchanged, strict-auth not benched).
 
 **WP7: Parallel chunk fetch for `pull`/`restore`/`recover`/`run`.** Client. 1 day.
 - **Files:** `apps/cli/src/commands/{restore.rs,recover.rs,run/mod.rs}` (bounded `FuturesUnordered`).
@@ -797,10 +964,13 @@ WP5, to reach the 100 ms target. WP8 at any time.
   - Rollback: `--ack all`. Existing outbox entries keep draining.
 - **WP6:**
   - Operators first (R5c, with rollback images kept as for 1.0.38), then
-    clients, which prefer v2 only when every operator in the quorum
-    advertises it.
-  - Rollback: operators fall back to the previous image; clients use v1
-    automatically.
+    clients. As built, clients negotiate **per operator**: an operator that
+    advertises `push-v2` is pushed to over v2, the others over v1, in the
+    same push. Each operator's guarantees are identical either way, so a
+    mixed fleet needs no flag day (deviation from the plan below, §9).
+  - Rollback: set `CIPHERVAULT_PUSH_PROTOCOL=v1` on clients, or roll
+    operators back to the previous image; clients then use v1
+    automatically (a v2 call answered 404/405/501 falls back).
 
 ## 11. Not measured or not proven
 
@@ -829,5 +999,14 @@ WP5, to reach the 100 ms target. WP8 at any time.
   WP4. Cause unknown.
 - **The loopback numbers** come from legacy security mode, with all three
   operators and the client sharing one desktop, one disk and one runtime.
-- **The per-request write cost** (about 5 ms on loopback) is not profiled,
-  and it is not measured on e2-micro-class hardware.
+- **The per-request write cost** (about 5 ms on loopback) is profiled by
+  state operation on this desktop in §4.3, but it is not measured on
+  e2-micro-class hardware, and not under strict-auth mode.
+- **WP6 over the WAN.** No v1-versus-v2 push ran against any remote
+  operator. The 1.4–1.7 s figure in §2 is the round-trip model at the
+  measured 240 ms RTT, not an observation.
+- **WP6 upload concurrency.** Still the v1 default (4), so a first
+  minimal push costs 7 round trips, not 6. Raising it is a client tuning
+  change, not a protocol change, and is untested against operator limits.
+- **Strict-auth mode is not benched.** Every loopback number, §4.3
+  included, is legacy security mode (no enrollment lookups).

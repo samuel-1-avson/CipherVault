@@ -24,8 +24,8 @@ use ciphervault_format::{compute_digest, to_canonical_cbor, GenesisRecord, PROTO
 use ciphervault_storage::invites::{JoinInvite, JoinRefreshResponse, JoinResponse};
 use ciphervault_storage::transport::BoxFuture;
 use ciphervault_storage::types::{
-    ChallengeRequest, ChallengeResponse, LeaseListResponse, PendingApprovalChallenge,
-    SessionRequest, SessionResponse,
+    ChallengeRequest, ChallengeResponse, LeaseListResponse, PendingApprovalChallenge, PosBatchItem,
+    PosBatchResponse, RecoveryBatchResponse, SessionRequest, SessionResponse,
 };
 use ciphervault_storage::vouchers::WriteVoucher;
 use ciphervault_storage::{
@@ -35,17 +35,42 @@ use ciphervault_storage::{
 };
 use ed25519_dalek::SigningKey;
 
+/// One upload or batch-challenge call, in the order the pipeline made it.
+#[derive(Debug, PartialEq, Eq)]
+enum RecordedCall {
+    Put {
+        cid_hex: String,
+    },
+    /// `(cid_hex, nonce_hex)` per item, in request order.
+    Batch {
+        items: Vec<(String, String)>,
+    },
+}
+
+type CallLog = Arc<std::sync::Mutex<Vec<RecordedCall>>>;
+
 /// Wraps a [`MemoryTransport`] and charges `rtt` of virtual time before
 /// every pipeline call, like a network round trip to that operator.
 #[derive(Clone)]
 struct DelayTransport {
     inner: MemoryTransport,
     rtt: Duration,
+    /// Forward the push-v2 calls. `false` keeps the trait defaults (501,
+    /// no round trip), like a transport that does not speak v2.
+    forward_v2: bool,
+    /// When set, uploads and batch challenges are appended here, in order.
+    events: Option<CallLog>,
 }
 
 impl DelayTransport {
     async fn trip(&self) {
         tokio::time::sleep(self.rtt).await;
+    }
+
+    fn record(&self, call: RecordedCall) {
+        if let Some(events) = &self.events {
+            events.lock().expect("call log").push(call);
+        }
     }
 }
 
@@ -86,6 +111,9 @@ impl OperatorTransport for DelayTransport {
         cid: &'a [u8; 32],
         data: Vec<u8>,
     ) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.record(RecordedCall::Put {
+            cid_hex: hex::encode(cid),
+        });
         Box::pin(async move {
             self.trip().await;
             self.inner.put_object(token, cid, data).await
@@ -220,6 +248,49 @@ impl OperatorTransport for DelayTransport {
     fn set_write_voucher(&self, voucher: Option<WriteVoucher>) {
         OperatorTransport::set_write_voucher(&self.inner, voucher);
     }
+    fn challenge_objects_batch<'a>(
+        &'a self,
+        token: &'a str,
+        items: Vec<PosBatchItem>,
+    ) -> BoxFuture<'a, Result<PosBatchResponse, StorageError>> {
+        self.record(RecordedCall::Batch {
+            items: items
+                .iter()
+                .map(|item| (item.cid_hex.clone(), item.nonce_hex.clone()))
+                .collect(),
+        });
+        if !self.forward_v2 {
+            return Box::pin(async {
+                Err(ciphervault_storage::transport::push_v2_unsupported(
+                    "challenge_objects_batch",
+                ))
+            });
+        }
+        Box::pin(async move {
+            self.trip().await;
+            self.inner.challenge_objects_batch(token, items).await
+        })
+    }
+    fn append_recovery_batch<'a>(
+        &'a self,
+        token: &'a str,
+        locator: &'a [u8; 32],
+        records: Vec<Vec<u8>>,
+    ) -> BoxFuture<'a, Result<RecoveryBatchResponse, StorageError>> {
+        if !self.forward_v2 {
+            return Box::pin(async {
+                Err(ciphervault_storage::transport::push_v2_unsupported(
+                    "append_recovery_batch",
+                ))
+            });
+        }
+        Box::pin(async move {
+            self.trip().await;
+            self.inner
+                .append_recovery_batch(token, locator, records)
+                .await
+        })
+    }
 }
 
 fn delayed_client(endpoint: &str, rtt_ms: u64) -> (OperatorClient, MemoryTransport) {
@@ -227,12 +298,32 @@ fn delayed_client(endpoint: &str, rtt_ms: u64) -> (OperatorClient, MemoryTranspo
     let transport = DelayTransport {
         inner: inner.clone(),
         rtt: Duration::from_millis(rtt_ms),
+        forward_v2: true,
+        events: None,
     };
     let client = OperatorClient::with_transport(
         endpoint.to_string(),
         Arc::new(transport) as Arc<dyn OperatorTransport>,
     );
     (client, inner)
+}
+
+/// Like [`delayed_client`], but uploads and batch challenges are recorded
+/// so a test can assert their order and nonces.
+fn recording_client(endpoint: &str) -> (OperatorClient, MemoryTransport, CallLog) {
+    let inner = MemoryTransport::new(endpoint.rsplit('/').next().unwrap_or(endpoint));
+    let events: CallLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let transport = DelayTransport {
+        inner: inner.clone(),
+        rtt: Duration::from_millis(1),
+        forward_v2: true,
+        events: Some(events.clone()),
+    };
+    let client = OperatorClient::with_transport(
+        endpoint.to_string(),
+        Arc::new(transport) as Arc<dyn OperatorTransport>,
+    );
+    (client, inner, events)
 }
 
 fn genesis_bytes(vault_id: &[u8; 32], recovery_key: &SigningKey) -> Vec<u8> {
@@ -662,6 +753,8 @@ async fn pending_operator_catches_up_by_replaying_the_full_pipeline() {
         Arc::new(DelayTransport {
             inner: inners[2].clone(),
             rtt: Duration::from_millis(240),
+            forward_v2: true,
+            events: None,
         }) as Arc<dyn OperatorTransport>,
     );
     let drain =
@@ -680,4 +773,140 @@ async fn pending_operator_catches_up_by_replaying_the_full_pipeline() {
     push.wait_for_all(&drain, 1)
         .await
         .expect("idempotent replay");
+}
+
+// ---------------------------------------------------------------------------
+// WP6: protocol v2, fewer round trips
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn push_v2_single_object_costs_six_round_trips_per_operator() {
+    let (client, inner) = delayed_client("memory://op1", 100);
+    inner.set_protocol_v2(true);
+    let pool = MultiOperatorPool::from_clients(vec![client]);
+    let push = Push::new();
+
+    // Challenge (now carrying the signed identity), session, presence,
+    // upload, lease overlapped with the readback proof, one batch append.
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        push.wait_for_all(&pool, 1).await.expect("v2 replica").len(),
+        1
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(6 * 100));
+    assert!(inner
+        .get_recovery_records(&push.locator)
+        .await
+        .unwrap()
+        .contains(&push.genesis));
+
+    // Pushing the same closure again skips the upload: presence proves it.
+    let puts_before = inner.stats().puts;
+    let started = tokio::time::Instant::now();
+    push.wait_for_all(&pool, 1).await.expect("v2 replay");
+    assert_eq!(started.elapsed(), Duration::from_millis(5 * 100));
+    assert_eq!(inner.stats().puts, puts_before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_v2_falls_back_to_v1_when_the_transport_cannot_serve_it() {
+    // The operator advertises push v2 and sends its identity with the
+    // challenge, but this transport cannot carry the v2 calls (as P2P).
+    let inner = MemoryTransport::new("op1");
+    inner.set_protocol_v2(true);
+    let client = OperatorClient::with_transport(
+        "memory://op1".to_string(),
+        Arc::new(DelayTransport {
+            inner: inner.clone(),
+            rtt: Duration::from_millis(100),
+            forward_v2: false,
+            events: None,
+        }) as Arc<dyn OperatorTransport>,
+    );
+    let pool = MultiOperatorPool::from_clients(vec![client]);
+    let started = tokio::time::Instant::now();
+    Push::new()
+        .wait_for_all(&pool, 1)
+        .await
+        .expect("v1 fallback replica");
+    // Challenge and session, then the full v1 pipeline minus its identity
+    // fetch: dedup challenge, put, lease, readback, genesis, head, discovery.
+    assert_eq!(started.elapsed(), Duration::from_millis(9 * 100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_v2_rejects_storage_proofs_over_another_nonce() {
+    let (client, inner) = delayed_client("memory://op1", 1);
+    inner.set_protocol_v2(true);
+    inner.set_stale_pos_receipts(true);
+    let pool = MultiOperatorPool::from_clients(vec![client]);
+    let push = Push::new();
+    match push.wait_for_all(&pool, 1).await {
+        Err(StorageError::QuorumDeficit {
+            required: 1,
+            successful: 0,
+        }) => {}
+        other => panic!("a stale proof must not count as a replica: {other:?}"),
+    }
+    // The presence proof was refused, so the object was re-sent, and the
+    // readback proof over the post-upload nonce was refused too: the
+    // operator does not count and no head is published.
+    assert_eq!(inner.stats().puts, 1);
+    assert!(inner
+        .get_recovery_records(&push.locator)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_v2_shortens_the_quorum_first_ack() {
+    let (pool, inners) = topology_pool(&[
+        ("memory://op-near-a", 5),
+        ("memory://op-near-b", 8),
+        ("memory://op3", 240),
+    ]);
+    for inner in &inners {
+        inner.set_protocol_v2(true);
+    }
+    let started = tokio::time::Instant::now();
+    let durable = Push::new()
+        .until_durable(&pool, 2)
+        .await
+        .expect("metro pair");
+    // WP5 alone acknowledged after 10 x 8 ms; with v2 it is 6 x 8 ms.
+    assert_eq!(started.elapsed(), Duration::from_millis(6 * 8));
+    assert_eq!(durable.pending, vec!["memory://op3".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_v2_readback_nonces_are_fresh_and_sent_after_the_upload() {
+    let (client, inner, events) = recording_client("memory://op1");
+    inner.set_protocol_v2(true);
+    let pool = MultiOperatorPool::from_clients(vec![client]);
+    let push = Push::new();
+    push.wait_for_all(&pool, 1).await.expect("v2 replica");
+
+    let events = events.lock().expect("call log");
+    // Presence, then the upload, then the readback: the readback nonce
+    // reaches the operator only in a request after the data (R04), never
+    // in the same request as the data and never the presence nonce.
+    assert_eq!(events.len(), 3, "{events:?}");
+    let (
+        RecordedCall::Batch { items: presence },
+        RecordedCall::Put { cid_hex },
+        RecordedCall::Batch { items: readback },
+    ) = (&events[0], &events[1], &events[2])
+    else {
+        panic!("unexpected call order: {events:?}");
+    };
+    assert_eq!(cid_hex, &hex::encode(push.cid));
+    assert_eq!(presence.len(), 1);
+    assert_eq!(readback.len(), 1);
+    assert_eq!(presence[0].0, hex::encode(push.cid));
+    assert_eq!(readback[0].0, hex::encode(push.cid));
+    assert_ne!(
+        presence[0].1, readback[0].1,
+        "readback reuses the presence nonce"
+    );
 }

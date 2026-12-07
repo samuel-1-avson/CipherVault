@@ -218,6 +218,19 @@ async fn loopback_operator_latency() {
     }
     println!("{}", summary("info_cold_new_connection", &mut cold));
 
+    // Protocol v1 for comparison (WP6): the client switch forces it. Every
+    // push case below runs push v2, which these operators advertise.
+    std::env::set_var(ciphervault_storage::pool::PUSH_PROTOCOL_ENV, "v1");
+    let mut push_v1 = Vec::with_capacity(PUSH_SAMPLES);
+    for _ in 0..PUSH_SAMPLES {
+        let pool = MultiOperatorPool::from_clients(
+            endpoints.iter().cloned().map(OperatorClient::new).collect(),
+        );
+        push_v1.push(push_once(&pool, 3).await);
+    }
+    println!("{}", summary("push_3_replicas_fresh_pool_v1", &mut push_v1));
+    std::env::remove_var(ciphervault_storage::pool::PUSH_PROTOCOL_ENV);
+
     // Full 3-replica push of one 4 KiB object plus genesis and head, with a
     // fresh pool each time: what a new CLI process pays.
     let mut push_cold = Vec::with_capacity(PUSH_SAMPLES);
@@ -256,4 +269,77 @@ async fn loopback_operator_latency() {
     );
 
     drop(operators);
+}
+
+/// Where an operator's write-path time goes (WP6 profile): each state
+/// operation a push triggers, timed directly with no HTTP or TLS. Same
+/// legacy security mode and on-disk state as the bench above.
+#[test]
+#[ignore = "write-path profile; run explicitly with --ignored --nocapture"]
+fn operator_write_path_costs() {
+    const SAMPLES: usize = 50;
+    let dir =
+        std::env::temp_dir().join(format!("ciphervault-write-profile-{}", std::process::id()));
+    let state = OperatorState::new_with_security(
+        "profile".into(),
+        dir.clone(),
+        generate_signing_key(),
+        ciphervault_operator::state::OperatorSecurityConfig::legacy(),
+    );
+    let mut put = Vec::with_capacity(SAMPLES);
+    let mut pos = Vec::with_capacity(SAMPLES);
+    let mut lease = Vec::with_capacity(SAMPLES);
+    let mut append_new = Vec::with_capacity(SAMPLES);
+    let mut append_duplicate = Vec::with_capacity(SAMPLES);
+    let mut read_log = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let bytes: Vec<u8> = (0..4096).map(|_| rand::random::<u8>()).collect();
+        let cid_hex = hex::encode(compute_digest(&bytes));
+        let started = Instant::now();
+        state
+            .put_object_with_voucher(&cid_hex, &bytes, None)
+            .unwrap();
+        put.push(started.elapsed());
+
+        let nonce: [u8; 32] = rand::random();
+        let started = Instant::now();
+        state.generate_pos_proof(&cid_hex, &nonce).unwrap();
+        pos.push(started.elapsed());
+
+        let closure_hex = hex::encode(rand::random::<[u8; 32]>());
+        let started = Instant::now();
+        state
+            .create_lease_with_voucher(&closure_hex, bytes.len() as u64, 30, None)
+            .unwrap();
+        lease.push(started.elapsed());
+
+        let vault_id: [u8; 32] = rand::random();
+        let genesis = genesis_bytes(&vault_id, &generate_signing_key());
+        let locator_hex = hex::encode(rand::random::<[u8; 32]>());
+        let started = Instant::now();
+        state
+            .append_recovery_record(&locator_hex, &genesis)
+            .unwrap();
+        append_new.push(started.elapsed());
+        let started = Instant::now();
+        state
+            .append_recovery_record(&locator_hex, &genesis)
+            .unwrap();
+        append_duplicate.push(started.elapsed());
+        let started = Instant::now();
+        assert!(state.get_recovery_records(&locator_hex).contains(&genesis));
+        read_log.push(started.elapsed());
+    }
+    for (label, samples) in [
+        ("state_put_object_4k", &mut put),
+        ("state_pos_proof", &mut pos),
+        ("state_create_lease", &mut lease),
+        ("state_append_record_new", &mut append_new),
+        ("state_append_record_duplicate", &mut append_duplicate),
+        ("state_read_recovery_log", &mut read_log),
+    ] {
+        println!("{}", summary(label, samples));
+    }
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
 }

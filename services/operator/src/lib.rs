@@ -38,8 +38,13 @@ fn classify_route(path: &str) -> &'static str {
     if path == "/metrics" || path == "/healthz" || path == "/v1/info" {
         return "meta";
     }
-    if path.starts_with("/v1/objects/") && path.ends_with("/challenge") {
+    if (path.starts_with("/v1/objects/") && path.ends_with("/challenge"))
+        || path == "/v2/objects/presence"
+    {
         return "pos_challenge";
+    }
+    if path.starts_with("/v2/recovery/") {
+        return "recovery";
     }
     if path.starts_with("/v1/objects/") {
         return "object";
@@ -395,6 +400,18 @@ pub fn create_router(state: Arc<OperatorState>) -> Router {
         .route(
             "/v1/objects/{cid}/challenge",
             post(handlers::post_object_challenge),
+        )
+        // Push v2 (WP6): batched presence proofs and an ordered batch
+        // append. Both are session-authenticated, so they sit on the global
+        // limiter only; the batch append also replaces the anonymous
+        // discovery read a v1 push spends on the 60/min recovery-read tier.
+        .route(
+            "/v2/objects/presence",
+            post(handlers::post_objects_presence),
+        )
+        .route(
+            "/v2/recovery/{locator}/records",
+            post(handlers::post_recovery_records_batch),
         )
         .route(
             "/v1/leases",

@@ -40,7 +40,9 @@ use ciphervault_operator::swarm::repair::RepairConfig;
 use ciphervault_operator::swarm::transport::Libp2pTransport;
 use ciphervault_operator::swarm::{boot_swarm, SwarmHandle, SwarmNodeConfig};
 use ciphervault_operator::{create_router, OperatorState};
-use ciphervault_storage::types::{ChallengeRequest, ChallengeResponse, SessionRequest};
+use ciphervault_storage::types::{
+    ChallengeRequest, ChallengeResponse, PosBatchItem, SessionRequest, FEATURE_PUSH_V2,
+};
 use ciphervault_storage::{
     compute_pos_proof, MemoryTransport, MultiOperatorPool, OperatorClient, OperatorTransport,
     PeerDescriptor, StorageError,
@@ -167,6 +169,8 @@ impl Harness {
     fn memory(operator_id: &str) -> Self {
         setup_env();
         let transport = MemoryTransport::new(operator_id);
+        // Mirror the real operator, which always serves push v2 (WP6).
+        transport.set_protocol_v2(true);
         let client = OperatorClient::with_transport(
             format!("memory://{operator_id}"),
             Arc::new(transport.clone()) as Arc<dyn OperatorTransport>,
@@ -668,6 +672,124 @@ async fn case_pos_proof_verifies(h: Harness) {
         .expect_err("PoS over missing object fails");
     assert_eq!(server_status(&err), Some(404), "leg {}", h.label());
 }
+
+/// Push v2 (WP6): the batched presence proof and the ordered batch
+/// append behave identically over HTTP and memory. Uploads stay plain
+/// PUTs; storage is proven in a later batch request. P2P stays on the
+/// v1 push path: its transport reports the calls as 501, which makes
+/// the pool fall back.
+async fn case_push_v2_calls(h: Harness) {
+    let client = h.client();
+    let key = generate_signing_key();
+    let vault_id: [u8; 32] = rand::random();
+    let token = client.authenticate(&vault_id, &key).await.unwrap();
+    let info = client.get_info().await.unwrap();
+    let (cid, bytes) = sample_object();
+    let item = |nonce: &[u8; 32]| PosBatchItem {
+        cid_hex: hex::encode(cid),
+        nonce_hex: hex::encode(nonce),
+    };
+    let locator: [u8; 32] = rand::random();
+    let genesis = genesis_bytes(&vault_id, &key);
+
+    if matches!(h, Harness::P2p { .. }) {
+        let nonce: [u8; 32] = rand::random();
+        let errors = [
+            client
+                .challenge_objects_batch(&token, vec![item(&nonce)])
+                .await
+                .unwrap_err(),
+            client
+                .append_recovery_batch(&token, &locator, vec![genesis.clone()])
+                .await
+                .unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(server_status(&error), Some(501), "leg p2p: {error}");
+        }
+        return;
+    }
+    assert!(info.has_feature(FEATURE_PUSH_V2), "leg {}", h.label());
+    let verify = |receipt: &ciphervault_storage::ProofOfStorageReceipt, nonce: &[u8; 32]| {
+        receipt.verify_with_operator_keys(
+            &info.operator_signing_pk_hex,
+            &info.operator_hybrid_signing_pk_hex,
+            &compute_pos_proof(&cid, nonce, &bytes),
+        )
+    };
+
+    // Not stored yet: reported missing, no receipt.
+    let nonce: [u8; 32] = rand::random();
+    let presence = client
+        .challenge_objects_batch(&token, vec![item(&nonce)])
+        .await
+        .unwrap();
+    assert!(presence.receipts.is_empty(), "leg {}", h.label());
+    assert_eq!(
+        presence.missing,
+        vec![hex::encode(cid)],
+        "leg {}",
+        h.label()
+    );
+
+    // Upload, then prove storage in a later request with a fresh nonce:
+    // the readback nonce never travels with the data.
+    client
+        .put_object(&token, &cid, bytes.clone())
+        .await
+        .unwrap();
+    let nonce: [u8; 32] = rand::random();
+    let presence = client
+        .challenge_objects_batch(&token, vec![item(&nonce)])
+        .await
+        .unwrap();
+    assert!(presence.missing.is_empty(), "leg {}", h.label());
+    assert_eq!(presence.receipts.len(), 1, "leg {}", h.label());
+    verify(&presence.receipts[0], &nonce).expect("readback proof verifies");
+    // A proof over our nonce never verifies against a different one.
+    assert!(
+        verify(&presence.receipts[0], &rand::random()).is_err(),
+        "leg {}",
+        h.label()
+    );
+
+    // Stored now: a fresh nonce gets a fresh, verifying proof.
+    let nonce: [u8; 32] = rand::random();
+    let presence = client
+        .challenge_objects_batch(&token, vec![item(&nonce)])
+        .await
+        .unwrap();
+    assert!(presence.missing.is_empty(), "leg {}", h.label());
+    assert_eq!(presence.receipts.len(), 1, "leg {}", h.label());
+    verify(&presence.receipts[0], &nonce).expect("presence proof verifies");
+
+    // Ordered batch append: an identical record is a no-op success, and
+    // both entries are reported present.
+    let batch = client
+        .append_recovery_batch(&token, &locator, vec![genesis.clone(), genesis.clone()])
+        .await
+        .unwrap();
+    assert_eq!(batch.results.len(), 2, "leg {}", h.label());
+    assert!(
+        batch.results.iter().all(|result| result.sequence.is_some()),
+        "leg {}: {:?}",
+        h.label(),
+        batch.results
+    );
+    assert_eq!(batch.present, vec![true, true], "leg {}", h.label());
+    assert!(client
+        .get_recovery_records(&locator)
+        .await
+        .unwrap()
+        .contains(&genesis));
+}
+
+all_transports!(
+    push_v2_calls_http,
+    push_v2_calls_memory,
+    push_v2_calls_p2p,
+    case_push_v2_calls
+);
 
 // ---------------------------------------------------------------------------
 // Cases: leases

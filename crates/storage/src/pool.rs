@@ -3,7 +3,9 @@ use ed25519_dalek::SigningKey;
 use crate::client::OperatorClient;
 use crate::error::StorageError;
 use crate::topology::OperatorTopology;
-use crate::types::LeaseReceipt;
+use crate::types::{
+    LeaseReceipt, PosBatchItem, ProofOfStorageReceipt, FEATURE_PUSH_V2, MAX_RECOVERY_BATCH_RECORDS,
+};
 use futures_util::future::join_all;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashSet;
@@ -71,6 +73,39 @@ fn warn_if_recovery_log_is_full(endpoint: &str, sequence: u64) {
          Once it fills, pushes fail and no new head can be published; retire old snapshots or \
          compact the log before that happens."
     );
+}
+
+/// Objects per push-v2 presence request: well under the operator's
+/// `MAX_POS_BATCH_ITEMS`, and small enough to bound the response.
+const PRESENCE_BATCH: usize = 256;
+
+/// Outcome of one operator's push-v2 pipeline.
+enum V2Outcome {
+    /// The pipeline ran: `Some` is a verified replica, `None` a failure.
+    Done(Option<([u8; 32], LeaseReceipt)>),
+    /// A v2 call is not served here; run the v1 pipeline instead.
+    Unsupported,
+}
+
+/// Client-side rollback switch: `CIPHERVAULT_PUSH_PROTOCOL=v1` keeps every
+/// push on the v1 pipeline even against operators that advertise push v2.
+pub const PUSH_PROTOCOL_ENV: &str = "CIPHERVAULT_PUSH_PROTOCOL";
+
+fn push_v2_enabled() -> bool {
+    !std::env::var(PUSH_PROTOCOL_ENV).is_ok_and(|value| value.trim().eq_ignore_ascii_case("v1"))
+}
+
+/// 501 (the transport does not implement the call) or 404/405 (an older
+/// operator has no such route) mean "use v1". Any other error is a real
+/// failure for this operator.
+fn is_v2_unsupported(error: &StorageError) -> bool {
+    matches!(
+        error,
+        StorageError::ServerError {
+            status: 404 | 405 | 501,
+            ..
+        }
+    )
 }
 
 pub struct MultiOperatorPool {
@@ -347,6 +382,246 @@ impl MultiOperatorPool {
         authenticated
     }
 
+    /// Push v2 (WP6 in `docs/LOW_LATENCY_DECISION.md`): the same guarantees
+    /// as the v1 pipeline in fewer round trips.
+    ///
+    /// 1. One presence request per [`PRESENCE_BATCH`] objects. The operator
+    ///    returns a signed proof-of-storage receipt over the stored bytes and
+    ///    a fresh client nonce for every object it holds. For objects stored
+    ///    by an earlier push this is already the R04 readback: the nonce
+    ///    reaches the operator in a later request than the data did.
+    /// 2. Objects without a verifying receipt are uploaded with plain PUTs.
+    /// 3. Only after every upload completes are fresh readback nonces drawn.
+    ///    The lease commit and one batched readback proof for exactly the
+    ///    uploaded objects then run concurrently, so the mandatory readback
+    ///    (R04) costs no extra round trip: every object ends up proven by an
+    ///    operator signature over a nonce sent after its data, as in v1,
+    ///    before anything is published. When nothing was uploaded the lease
+    ///    runs alone and the presence receipts are the readback.
+    /// 4. Bootstrap records and the head in one ordered batch append. The
+    ///    response says whether each record is in the log, which is the
+    ///    discovery check. A rejected bootstrap record is tolerated, as in
+    ///    v1; a rejected head or any absent record fails this operator.
+    ///
+    /// Warm round trips per operator: 4 + ceil(n/256) + ceil(u/c), where n
+    /// is the closure size, u the objects not already held and c the upload
+    /// concurrency: challenge (now carrying the identity) and session,
+    /// presence, uploads, lease overlapped with the readback, append. One
+    /// new object costs 6 and a replay 5, against 6 + 3 * ceil(n/4) + B
+    /// for v1.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Keep explicit protocol bindings matching replicate_and_verify"
+    )]
+    async fn replicate_to_single_operator_v2(
+        client: &OperatorClient,
+        token: &str,
+        info: &crate::types::OperatorInfo,
+        operator_pk: [u8; 32],
+        objects: &[([u8; 32], Vec<u8>)],
+        closure_digest: &[u8; 32],
+        total_bytes: u64,
+        term_days: u32,
+        locator: &[u8; 32],
+        head_record_bytes: &[u8],
+        recovery_records: &[Vec<u8>],
+        object_concurrency: usize,
+    ) -> V2Outcome {
+        if recovery_records.len() + 1 > MAX_RECOVERY_BATCH_RECORDS {
+            return V2Outcome::Unsupported;
+        }
+
+        // 1. Presence proofs.
+        let mut to_upload: Vec<usize> = Vec::new();
+        for (batch_index, batch) in objects.chunks(PRESENCE_BATCH).enumerate() {
+            let nonces: Vec<[u8; 32]> = batch.iter().map(|_| rand::random()).collect();
+            let items = batch
+                .iter()
+                .zip(&nonces)
+                .map(|((cid, _), nonce)| PosBatchItem {
+                    cid_hex: hex::encode(cid),
+                    nonce_hex: hex::encode(nonce),
+                })
+                .collect();
+            let presence = match client.challenge_objects_batch(token, items).await {
+                Ok(presence) => presence,
+                Err(e) if is_v2_unsupported(&e) => return V2Outcome::Unsupported,
+                Err(e) => {
+                    eprintln!("Presence check failed on {}: {}", client.endpoint(), e);
+                    return V2Outcome::Done(None);
+                }
+            };
+            let receipts: std::collections::HashMap<String, ProofOfStorageReceipt> = presence
+                .receipts
+                .into_iter()
+                .map(|receipt| (receipt.cid_hex.to_ascii_lowercase(), receipt))
+                .collect();
+            for (offset, ((cid, data), nonce)) in batch.iter().zip(&nonces).enumerate() {
+                let expected = crate::compute_pos_proof(cid, nonce, data);
+                let proven = receipts
+                    .get(&hex::encode(cid))
+                    .is_some_and(|receipt| verify_pos_receipt(receipt, info, &expected));
+                if !proven {
+                    to_upload.push(batch_index * PRESENCE_BATCH + offset);
+                }
+            }
+        }
+
+        // 2. Upload what is not proven. Plain PUTs: the readback proof
+        // comes later, over nonces drawn after the data was sent.
+        for chunk in to_upload.chunks(object_concurrency.max(1)) {
+            let uploads = chunk.iter().map(|&index| {
+                let (cid, data) = &objects[index];
+                async move {
+                    client
+                        .put_object(token, cid, data.clone())
+                        .await
+                        .map_err(|e| {
+                            eprintln!(
+                                "Upload to {} failed for object {}: {}",
+                                client.endpoint(),
+                                hex::encode(cid),
+                                e
+                            );
+                        })
+                }
+            });
+            if join_all(uploads).await.iter().any(Result::is_err) {
+                return V2Outcome::Done(None);
+            }
+        }
+
+        // 3. Lease and readback together. The readback nonces are drawn
+        // only now, after every upload has completed, so a proof can never
+        // be computed from an upload request instead of stored bytes. With
+        // nothing uploaded this step is the lease alone: the presence
+        // receipts above are the readback for already-held objects.
+        let uploaded: Vec<&([u8; 32], Vec<u8>)> =
+            to_upload.iter().map(|&index| &objects[index]).collect();
+        let readback_nonces: Vec<[u8; 32]> = uploaded.iter().map(|_| rand::random()).collect();
+        let readback = async {
+            let mut results = Vec::new();
+            for (objects_chunk, nonces_chunk) in uploaded
+                .chunks(PRESENCE_BATCH)
+                .zip(readback_nonces.chunks(PRESENCE_BATCH))
+            {
+                let items = objects_chunk
+                    .iter()
+                    .zip(nonces_chunk)
+                    .map(|((cid, _), nonce)| PosBatchItem {
+                        cid_hex: hex::encode(cid),
+                        nonce_hex: hex::encode(nonce),
+                    })
+                    .collect();
+                results.push(client.challenge_objects_batch(token, items).await);
+            }
+            results
+        };
+        let (lease, readback) = futures_util::future::join(
+            client.commit_lease(token, closure_digest, total_bytes, term_days),
+            readback,
+        )
+        .await;
+        let mut readback_receipts: std::collections::HashMap<String, ProofOfStorageReceipt> =
+            std::collections::HashMap::new();
+        for result in readback {
+            match result {
+                Ok(response) => {
+                    for receipt in response.receipts {
+                        readback_receipts.insert(receipt.cid_hex.to_ascii_lowercase(), receipt);
+                    }
+                }
+                Err(e) if is_v2_unsupported(&e) => return V2Outcome::Unsupported,
+                Err(e) => {
+                    eprintln!("Readback check failed on {}: {}", client.endpoint(), e);
+                    return V2Outcome::Done(None);
+                }
+            }
+        }
+        for ((cid, data), nonce) in uploaded.iter().zip(&readback_nonces) {
+            let expected = crate::compute_pos_proof(cid, nonce, data);
+            let proven = readback_receipts
+                .get(&hex::encode(cid))
+                .is_some_and(|receipt| verify_pos_receipt(receipt, info, &expected));
+            if !proven {
+                eprintln!(
+                    "Readback verification failed on {} for {}",
+                    client.endpoint(),
+                    hex::encode(cid),
+                );
+                return V2Outcome::Done(None);
+            }
+        }
+        let receipt = match lease {
+            Ok(receipt) => receipt,
+            Err(e) => {
+                eprintln!("Lease commitment failed on {}: {}", client.endpoint(), e);
+                return V2Outcome::Done(None);
+            }
+        };
+        if !verify_lease_receipt(&receipt, info)
+            || receipt.operator_id != info.operator_id
+            || receipt.closure_digest_hex != hex::encode(closure_digest)
+            || receipt.bytes != total_bytes
+            || receipt.term_days != term_days
+        {
+            return V2Outcome::Done(None);
+        }
+
+        // 4. Bootstrap records, then the head, in one ordered append.
+        let mut batch: Vec<Vec<u8>> = recovery_records.to_vec();
+        batch.push(head_record_bytes.to_vec());
+        let response = match client.append_recovery_batch(token, locator, batch).await {
+            Ok(response) => response,
+            Err(e) if is_v2_unsupported(&e) => return V2Outcome::Unsupported,
+            Err(e) => {
+                eprintln!(
+                    "Recovery batch append failed on {}: {}",
+                    client.endpoint(),
+                    e
+                );
+                return V2Outcome::Done(None);
+            }
+        };
+        let expected = recovery_records.len() + 1;
+        if response.results.len() != expected || response.present.len() != expected {
+            eprintln!(
+                "Warning: malformed recovery batch response from {}",
+                client.endpoint()
+            );
+            return V2Outcome::Done(None);
+        }
+        for (index, result) in response.results.iter().enumerate() {
+            match (&result.sequence, &result.error) {
+                (Some(sequence), _) => warn_if_recovery_log_is_full(client.endpoint(), *sequence),
+                (None, error) if index + 1 == expected => {
+                    eprintln!(
+                        "Failed to append recovery head record on {}: {}",
+                        client.endpoint(),
+                        error.as_deref().unwrap_or("no reason given")
+                    );
+                    return V2Outcome::Done(None);
+                }
+                (None, error) => eprintln!(
+                    "Warning: operator {} rejected a bootstrap record ({}); continuing, discovery decides",
+                    client.endpoint(),
+                    error.as_deref().unwrap_or("no reason given")
+                ),
+            }
+        }
+        if !response.present.iter().all(|present| *present) {
+            eprintln!(
+                "Warning: discovery mismatch on {}: {} of {} records present after the batch",
+                client.endpoint(),
+                response.present.iter().filter(|present| **present).count(),
+                expected
+            );
+            return V2Outcome::Done(None);
+        }
+
+        V2Outcome::Done(Some((operator_pk, receipt)))
+    }
+
     /// Replicates the snapshot closure to one authenticated operator: object upload
     /// with PoS deduplication, lease commitment plus signature verification, mandatory
     /// readback verification, and recovery-log publication with discovery readback.
@@ -370,11 +645,36 @@ impl MultiOperatorPool {
     ) -> Option<([u8; 32], LeaseReceipt)> {
         // Fetch + pin the operator identity first: the dedup challenge
         // below must verify the signed receipt, not just compare a
-        // proof hash anyone who read the object could compute.
-        let Ok(info) = client.get_info().await else {
+        // proof hash anyone who read the object could compute. A push-v2
+        // operator already delivered it, verified, with the challenge.
+        let Ok(info) = client.session_or_fetched_info().await else {
             return None;
         };
         let operator_pk = decode_operator_pk(&info)?;
+
+        if info.has_feature(FEATURE_PUSH_V2) && push_v2_enabled() {
+            match Self::replicate_to_single_operator_v2(
+                client,
+                token,
+                &info,
+                operator_pk,
+                objects,
+                closure_digest,
+                total_bytes,
+                term_days,
+                locator,
+                head_record_bytes,
+                recovery_records,
+                object_concurrency,
+            )
+            .await
+            {
+                V2Outcome::Done(outcome) => return outcome,
+                // Every v2 step is idempotent, so the v1 pipeline below can
+                // safely start over on this operator.
+                V2Outcome::Unsupported => {}
+            }
+        }
 
         // 1. Upload all objects (with bandwidth-conserving deduplication via PoS challenge)
         for chunk in objects.chunks(object_concurrency.max(1)) {
@@ -1024,6 +1324,7 @@ mod tests {
             operator_hybrid_signing_pk_hex: hybrid_pk_hex,
             operator_hybrid_key_signature_hex: String::new(),
             receipt_suite: String::new(),
+            features: Vec::new(),
         }
     }
 
