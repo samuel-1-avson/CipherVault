@@ -897,6 +897,12 @@ security impact, and what must be deployed before the next one.
   Meeting either threshold needs non-GCP hosting near the user (local
   or regional providers) or accepting the higher latency as the
   interim. Owner decision pending; no endpoints were kept.
+  A no-account follow-up measured TCP connect (≈1 RTT) to other
+  hyperscaler front doors from the same workstation: AWS Cape Town
+  107 ms p50 (best), Spain 146, OCI Madrid 153, Milan 161, OCI
+  Johannesburg 209, AWS UAE 251 (Bahrain unreachable). Still ≥4× over
+  either threshold: from Bibiani, Ghana, only hosting inside Ghana
+  (Accra, if routing stays in-country) plausibly reaches ≤25 ms.
 
 **WP3: Regional operator pair.** Infrastructure. 2–3 days.
 - **Files:** `scripts/gcp/deploy-operators.sh` (or the chosen provider's equivalent) plus R5c rollout, a Caddy config with ACME, `scripts/gcp/mesh-node.sh`, `scripts/gcp/set-operator-flags.py` (witness), `docs/OPERATOR_PLAYBOOKS.md`.
