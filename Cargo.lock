@@ -591,7 +591,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -620,7 +620,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
  "walkdir",
  "x25519-dalek",
@@ -641,7 +641,7 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -680,7 +680,7 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
  "tower-http 0.7.1",
  "walkdir",
@@ -697,13 +697,13 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "hex",
- "hkdf 0.12.4",
+ "hkdf",
  "ml-dsa",
  "ml-kem",
  "rand",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "subtle",
  "thiserror 2.0.21",
  "x25519-dalek",
@@ -729,7 +729,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "subtle",
  "thiserror 2.0.21",
  "zeroize",
@@ -750,7 +750,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "x25519-dalek",
  "zeroize",
@@ -776,7 +776,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
  "zeroize",
 ]
@@ -806,7 +806,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -828,7 +828,7 @@ dependencies = [
  "hex",
  "rand",
  "serde",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "x25519-dalek",
  "zeroize",
@@ -851,7 +851,7 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -873,7 +873,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -887,7 +887,7 @@ dependencies = [
  "hex",
  "ml-dsa",
  "rand",
- "sha2 0.10.9",
+ "sha2",
  "thiserror 2.0.21",
  "zeroize",
 ]
@@ -1407,7 +1407,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "rand_core 0.10.1",
- "sha2 0.11.1",
+ "sha2",
  "signature",
  "subtle",
  "zeroize",
@@ -1865,29 +1865,11 @@ dependencies = [
 
 [[package]]
 name = "hkdf"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
-dependencies = [
- "hmac 0.12.1",
-]
-
-[[package]]
-name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
 dependencies = [
- "hmac 0.13.0",
-]
-
-[[package]]
-name = "hmac"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
-dependencies = [
- "digest 0.10.7",
+ "hmac",
 ]
 
 [[package]]
@@ -2628,7 +2610,7 @@ dependencies = [
  "prost-codec",
  "rand",
  "regex",
- "sha2 0.11.1",
+ "sha2",
  "tracing",
  "web-time",
 ]
@@ -2662,11 +2644,11 @@ checksum = "4af6ad75465f6bf26a1001ddbf6f2b6b84a4673bf6de289f68cdbb1430098627"
 dependencies = [
  "bs58",
  "ed25519-dalek",
- "hkdf 0.13.0",
+ "hkdf",
  "multihash",
  "prost",
  "rand",
- "sha2 0.11.1",
+ "sha2",
  "thiserror 2.0.21",
  "tracing",
  "zeroize",
@@ -2691,7 +2673,7 @@ dependencies = [
  "prost",
  "prost-codec",
  "rand",
- "sha2 0.11.1",
+ "sha2",
  "smallvec",
  "thiserror 2.0.21",
  "tracing",
@@ -4239,17 +4221,6 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
@@ -4375,7 +4346,7 @@ dependencies = [
  "getrandom 0.4.3",
  "ring",
  "rustc_version",
- "sha2 0.11.1",
+ "sha2",
  "subtle",
 ]
 
