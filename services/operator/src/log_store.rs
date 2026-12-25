@@ -217,15 +217,57 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), LogError> {
     Ok(())
 }
 
-#[cfg(unix)]
+/// Best-effort [`sync_dir`] of the directory holding `path`.
 pub(crate) fn sync_parent_dir(path: &Path) {
-    if let Some(dir) = path.parent().and_then(|p| fs::File::open(p).ok()) {
-        let _ = dir.sync_all();
+    if let Some(dir) = path.parent() {
+        let _ = sync_dir(dir);
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn sync_parent_dir(_path: &Path) {}
+/// Flushes the entries of `dir` to disk, so files renamed or removed in it
+/// stay that way after a power loss. Callers that promise a deletion must not
+/// ignore the error. Windows has no equivalent call, so it does nothing there.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    sync_dir_probe::observe(dir)?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Records the [`sync_dir`] calls of the current test thread and can make the
+/// sync of one directory fail.
+#[cfg(test)]
+pub(crate) mod sync_dir_probe {
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static FAILING: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn observe(dir: &Path) -> io::Result<()> {
+        if FAILING.with_borrow(|failing| failing.as_deref() == Some(dir)) {
+            return Err(io::Error::other("simulated directory sync failure"));
+        }
+        SYNCED.with_borrow_mut(|synced| synced.push(dir.to_path_buf()));
+        Ok(())
+    }
+
+    /// Makes every sync of `dir` fail on this thread, until called with `None`.
+    pub(crate) fn fail_for(dir: Option<PathBuf>) {
+        FAILING.set(dir);
+    }
+
+    /// Directories synced on this thread since the last call.
+    pub(crate) fn take_synced() -> Vec<PathBuf> {
+        SYNCED.take()
+    }
+}
 
 /// Loads the log signing key, creating it owner-only on first use. A
 /// wrong-length file is rejected and never overwritten (CC-17 posture:

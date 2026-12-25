@@ -952,6 +952,12 @@ impl OperatorState {
                 already_absent.push(cid.clone());
             }
         }
+        // Flush the removals even when every object was already absent: an
+        // earlier attempt may have removed them and stopped before this sync.
+        if !commitment.object_cids.is_empty() {
+            crate::log_store::sync_dir(&self.data_dir.join("objects"))
+                .map_err(|e| format!("syncing the object directory: {e}"))?;
+        }
 
         let commitment_cid = compute_digest(record);
         let mut new_records: Vec<Vec<u8>> = Vec::new();
@@ -1025,6 +1031,11 @@ impl OperatorState {
                 Err(e) => return Err(format!("removing the {extension} copy of the log: {e}")),
             }
         }
+        // Until the directory itself is flushed, a power loss can bring back
+        // the old log or a removed copy. The receipt is a signed promise that
+        // they are gone, so it waits for this sync, on retries too.
+        crate::log_store::sync_dir(&self.data_dir.join("recovery"))
+            .map_err(|e| format!("syncing the recovery directory: {e}"))?;
 
         let mut receipt = ExpiryReceipt {
             version: commitment.version,

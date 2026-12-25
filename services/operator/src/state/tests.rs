@@ -2527,6 +2527,67 @@ fn an_expiry_after_an_interrupted_compaction_keeps_the_log() {
     fixture.finish();
 }
 
+/// An expiry receipt is a signed statement that records and objects are gone,
+/// so the directories they were removed from are flushed first. When a flush
+/// fails there is no receipt, and a retry flushes again although the files
+/// are already gone.
+#[test]
+fn an_expiry_receipt_waits_for_the_directory_syncs() {
+    use crate::log_store::sync_dir_probe;
+    use ciphervault_format::{compute_digest, to_canonical_cbor, ExpiryCommitment};
+
+    let fixture = CompactionFixture::new("expire-sync");
+    let recovery = fixture.root.join("recovery");
+    let objects = fixture.root.join("objects");
+    let object = b"object to expire".to_vec();
+    let object_cid = compute_digest(&object).to_vec();
+    fixture
+        .state
+        .put_object(&hex::encode(&object_cid), &object)
+        .unwrap();
+    let mut commitment = ExpiryCommitment {
+        version: PROTOCOL_VERSION,
+        vault_id: fixture.vault_id.clone(),
+        locator: hex::decode(&fixture.locator_hex).unwrap(),
+        snapshot_ids: vec![vec![1u8; 32]],
+        epochs: vec![1],
+        envelope_cids: vec![compute_digest(&fixture.envelope).to_vec()],
+        object_cids: vec![object_cid.clone()],
+        created_at_utc: 10,
+        signature: Vec::new(),
+    };
+    commitment.sign(&fixture.recovery_key).unwrap();
+    let commitment = to_canonical_cbor(&commitment).unwrap();
+    let expire = || {
+        fixture
+            .state
+            .expire_recovery_records(&fixture.locator_hex, &commitment)
+    };
+
+    for (dir, name) in [(&objects, "object"), (&recovery, "recovery")] {
+        sync_dir_probe::fail_for(Some(dir.clone()));
+        let refused = expire().expect_err("no receipt without the sync");
+        sync_dir_probe::fail_for(None);
+        assert!(
+            refused.contains(&format!("syncing the {name} directory")),
+            "{refused}"
+        );
+    }
+
+    // The files are gone by now, but nothing has confirmed it on disk yet.
+    sync_dir_probe::take_synced();
+    let receipt = expire().expect("the retry completes");
+    let synced = sync_dir_probe::take_synced();
+    assert!(synced.contains(&objects), "{synced:?}");
+    assert!(synced.contains(&recovery), "{synced:?}");
+    assert!(receipt.already_absent.contains(&object_cid));
+    assert!(!fixture
+        .state
+        .get_recovery_records(&fixture.locator_hex)
+        .contains(&fixture.envelope));
+    fixture.finish();
+}
+
 /// COMPACT-01: with the log missing and both rollback copies present, nothing
 /// on disk says which copy is newer. The locator stays closed until an
 /// operator restores one by hand, and neither copy is touched.
