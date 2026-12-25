@@ -1029,6 +1029,9 @@ verified locally only. Results in §4.2.
     - It replays each row to its endpoint alone (a one-operator pool,
       wait-for-all, no placement rule) and handles at most
       `OFFSITE_DRAIN_BATCH` = 8 rows per pass.
+    - Endpoints take turns, one row each, starting with the one tried longest
+      ago. An endpoint that fails gives up its other turns in that pass, so an
+      operator that is down delays only its own rows.
     - It logs `OFFSITE_SYNC_OK` with `lag_secs`, and `OFFSITE_DROPPED` for
       rows whose endpoint is no longer configured.
   - **TUI:** an `Offsite` line on the overview (`N owed · oldest …`,
@@ -1094,7 +1097,11 @@ verified locally only. Results in §4.2.
     costs 9 sequential requests per operator for the minimal case, not 10.
   - **`POST /v2/objects/presence`** (`post_objects_presence`): 1–1024
     `{cid_hex, nonce_hex}` items in, signed `ProofOfStorageReceipt`s for
-    held objects plus `missing` out. Auth `require_session(false)`.
+    held objects plus `missing` out. Auth is a vault session with read
+    permission; the anonymous recovery token is not accepted. Each object
+    is proven once, over the last nonce given for it. A batch covering more
+    than 128 MiB of stored objects (`MAX_POS_BATCH_BYTES`) gets 413; the
+    client's 256-object batches stay well below that.
   - **`POST /v2/recovery/{locator}/records`**
     (`post_recovery_records_batch`): ordered append of 1–64 records, each
     authorized exactly as in v1 (`append_recovery_record_with_voucher`),

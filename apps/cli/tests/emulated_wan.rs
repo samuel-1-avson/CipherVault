@@ -801,6 +801,41 @@ async fn drain_retries_through_partition_and_operator_restart() {
     let _ = &mut fleet;
 }
 
+/// An operator that is down and owes more old rows than one drain pass
+/// handles does not keep the other operators from getting their replicas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backlog_for_one_operator_does_not_block_the_others() {
+    let fleet = Fleet::new("backlog", REGIONAL_ONE_WAY, OFFSITE_ONE_WAY, false).await;
+    let root = fleet.base.join("vault");
+    fleet.init_vault(&root, CONTENT_V1);
+    // Queued before the push, so these rows are the oldest in the outbox.
+    let backlog = ciphervault_agent::watcher::OFFSITE_DRAIN_BATCH + 4;
+    for index in 0..backlog {
+        let id = [u8::try_from(index).unwrap(); 32];
+        open_store(&root)
+            .record_durable_ack(&id, &id, &[fleet.endpoint(EAST)])
+            .unwrap();
+    }
+    fleet.set_offsite_mode(ProxyMode::Blackhole);
+    fleet.run_ok(
+        &root,
+        &["push", "-m", "quorum", "--ack", "quorum", "--replicas", "2"],
+    );
+    let head = active_head_hex(&fleet, &root);
+    let locator = locator_hex(&root);
+
+    fleet.set_offsite_mode(ProxyMode::Open);
+    fleet.nodes[EAST].proxy.set_mode(ProxyMode::Refuse);
+    drain(&root, &fleet).await;
+    assert_eq!(outbox_endpoints(&root), vec![fleet.endpoint(EAST)]);
+    for index in [CENTRAL_A, CENTRAL_B] {
+        assert!(
+            holds_head(&fleet.nodes[index], &locator, &head),
+            "operator {index} must hold the head after one drain pass"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Latency matrix (ignored): v1/v2 x --ack all/quorum x CLI process /
 // resident pool over a regional-RTT sweep, offsite fixed at 240 ms RTT.

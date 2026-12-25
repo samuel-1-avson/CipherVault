@@ -1224,7 +1224,8 @@ struct MemoryOperator {
 /// schemes are not restricted to HTTP(S), and transport errors surface as
 /// [`StorageError::ServerError`] (there is no TCP layer to fail). A lease
 /// commit with `term_days == 0` is rejected with 400 here while the real
-/// handler maps it to 500; both are errors.
+/// handler maps it to 500; both are errors. Presence batches have no item or
+/// byte cap here.
 #[derive(Clone)]
 pub struct MemoryTransport {
     state: Arc<Mutex<MemoryOperator>>,
@@ -1894,10 +1895,22 @@ impl OperatorTransport for MemoryTransport {
             if !state.protocol_v2 {
                 return Err(push_v2_unsupported("challenge_objects_batch"));
             }
-            Self::check_session_read(&state, token)?;
+            // Like the real handler: a live session, never the anonymous
+            // token, and one answer per object for its last nonce.
+            Self::check_session(&state, token)?;
+            let mut distinct: Vec<PosBatchItem> = Vec::with_capacity(items.len());
+            for item in items {
+                match distinct
+                    .iter_mut()
+                    .find(|seen| seen.cid_hex.eq_ignore_ascii_case(&item.cid_hex))
+                {
+                    Some(seen) => *seen = item,
+                    None => distinct.push(item),
+                }
+            }
             let mut receipts = Vec::new();
             let mut missing = Vec::new();
-            for item in items {
+            for item in distinct {
                 let parse = |hex_value: &str| -> Result<[u8; 32], StorageError> {
                     hex::decode(hex_value)
                         .ok()

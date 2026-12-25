@@ -90,10 +90,10 @@ pub(crate) fn validate_env_key_name(name: &str) -> Result<String> {
         );
     }
     let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    if !first_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
         bail!(
             "Invalid secret name '{}': must match ^[A-Za-z_][A-Za-z0-9_]*$",
             name.chars().take(64).collect::<String>()

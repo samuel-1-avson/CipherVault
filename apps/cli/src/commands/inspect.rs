@@ -1397,9 +1397,7 @@ fn extract_quoted_arg_after(
     let mut rest = haystack;
     while let Some(pos) = rest.find(needle) {
         let after = rest[pos + needle.len()..].trim_start();
-        let first = after.chars().next();
-        if matches!(first, Some('"' | '\'')) {
-            let q = first.unwrap();
+        if let Some(q @ ('"' | '\'')) = after.chars().next() {
             let inner = &after[1..];
             if let Some(end) = inner.find(q) {
                 let cand = &inner[..end];

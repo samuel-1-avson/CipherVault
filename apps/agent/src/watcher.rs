@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use colored::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use ciphervault_format::{
     to_canonical_cbor, HeadRecord, HEAD_RECORD_VERSION_PQ, HEAD_RECORD_VERSION_V2,
 };
-use ciphervault_local_store::LocalVaultStore;
+use ciphervault_local_store::{LocalVaultStore, OffsiteOutboxEntry};
 use ciphervault_snapshot::{create_snapshot, create_snapshot_with_signer, DeviceSigner};
 use ciphervault_storage::{MultiOperatorPool, OperatorConnectionCache};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -55,6 +55,9 @@ pub struct VaultWatcher {
     /// Operator connections kept across syncs (WP4): each sync gets a fresh
     /// pool over them, rebuilt when the operator list or pins change.
     operator_connections: OperatorConnectionCache,
+    /// When the offsite drain last tried each endpoint, so that endpoints
+    /// take turns even when a pass is cut off by the worker's time budget.
+    offsite_last_tried: Mutex<HashMap<String, Instant>>,
 }
 
 impl VaultWatcher {
@@ -112,6 +115,7 @@ impl VaultWatcher {
             hash_cache: Arc::new(Mutex::new(baseline)),
             status: None,
             operator_connections: OperatorConnectionCache::new(),
+            offsite_last_tried: Mutex::new(HashMap::new()),
         })
     }
 
@@ -584,9 +588,10 @@ impl VaultWatcher {
     /// met, and a same-host operator still deserves its copy.
     ///
     /// At most [`OFFSITE_DRAIN_BATCH`] rows run per pass so a pass fits the
-    /// worker's 90 s budget; the rest wait for the next pass. Rows for
-    /// endpoints no longer configured are dropped and logged: the user removed
-    /// that operator.
+    /// worker's 90 s budget; the rest wait for the next pass. Endpoints take
+    /// turns ([`OffsitePass`]), so an operator that is down delays its own
+    /// rows and nobody else's. Rows for endpoints no longer configured are
+    /// dropped and logged: the user removed that operator.
     pub async fn drain_offsite_outbox(&self) -> Result<()> {
         if !self.config.replicate_remote {
             return Ok(());
@@ -595,7 +600,7 @@ impl VaultWatcher {
         if rows.is_empty() {
             return Ok(());
         }
-        let configured: std::collections::HashSet<String> = self
+        let configured: HashSet<String> = self
             .config
             .operators
             .iter()
@@ -604,27 +609,54 @@ impl VaultWatcher {
         let vault_id = self.store.get_vault_id()?;
         let (_, device_sk, _, _) = self.store.get_device_state()?;
 
-        for row in rows.into_iter().take(OFFSITE_DRAIN_BATCH) {
+        let (rows, dropped): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|row| configured.contains(&row.endpoint));
+        for row in dropped {
             let snapshot_hex = hex::encode(row.snapshot_id);
-            if !configured.contains(&row.endpoint) {
-                self.store
-                    .complete_offsite(&row.snapshot_id, &row.endpoint)?;
-                let _ = self.store.record_activity(
-                    "OFFSITE_DROPPED",
-                    &format!(
-                        "Offsite replica of {snapshot_hex} dropped: {} is no longer a configured operator",
-                        row.endpoint
-                    ),
-                    &serde_json::json!({
-                        "snapshot_id": snapshot_hex,
-                        "endpoint": row.endpoint,
-                    })
-                    .to_string(),
-                );
-                continue;
-            }
+            self.store
+                .complete_offsite(&row.snapshot_id, &row.endpoint)?;
+            let _ = self.store.record_activity(
+                "OFFSITE_DROPPED",
+                &format!(
+                    "Offsite replica of {snapshot_hex} dropped: {} is no longer a configured operator",
+                    row.endpoint
+                ),
+                &serde_json::json!({
+                    "snapshot_id": snapshot_hex,
+                    "endpoint": row.endpoint,
+                })
+                .to_string(),
+            );
+        }
+
+        let mut pass = {
+            let last_tried = self
+                .offsite_last_tried
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Offsite queue lock failed"))?;
+            OffsitePass::new(rows, &last_tried)
+        };
+        for _ in 0..OFFSITE_DRAIN_BATCH {
+            let Some(row) = pass.next_row() else {
+                break;
+            };
+            let snapshot_hex = hex::encode(row.snapshot_id);
+            self.offsite_last_tried
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Offsite queue lock failed"))?
+                .insert(row.endpoint.clone(), Instant::now());
+            let attempt = OffsiteAttempt::begin(&self.store, &row);
+            let inputs = match self.replication_inputs(&row.snapshot_id, &row.record_cid) {
+                Ok(inputs) => inputs,
+                // A problem with this snapshot's local records says nothing
+                // about the operator, so its other rows keep their turns.
+                Err(error) => {
+                    attempt.failed(&error.to_string())?;
+                    continue;
+                }
+            };
             let outcome = async {
-                let inputs = self.replication_inputs(&row.snapshot_id, &row.record_cid)?;
                 let pool = MultiOperatorPool::new(vec![row.endpoint.clone()])
                     .with_topology(ciphervault_storage::OperatorTopology::default());
                 let replication_started = Instant::now();
@@ -648,6 +680,7 @@ impl VaultWatcher {
                 Ok(replication_ms) => {
                     self.store
                         .complete_offsite(&row.snapshot_id, &row.endpoint)?;
+                    attempt.completed();
                     let superseded = self
                         .store
                         .supersede_offsite_ancestors(&row.snapshot_id, &row.endpoint)?;
@@ -673,11 +706,8 @@ impl VaultWatcher {
                     );
                 }
                 Err(error) => {
-                    self.store.record_offsite_failure(
-                        &row.snapshot_id,
-                        &row.endpoint,
-                        &error.to_string(),
-                    )?;
+                    attempt.failed(&error.to_string())?;
+                    pass.skip_endpoint(&row.endpoint);
                 }
             }
         }
@@ -861,6 +891,93 @@ fn elapsed_ms(started: Instant) -> u64 {
 /// worker's 90 s operation budget.
 pub const OFFSITE_DRAIN_BATCH: usize = 8;
 
+/// The order in which one drain pass tries the outstanding offsite rows.
+///
+/// Endpoints take turns, one row each: the endpoint tried longest ago goes
+/// first, and one that fails gives up its remaining turns in this pass.
+/// Within an endpoint, the row with the fewest attempts goes first, then the
+/// oldest, so a row that keeps failing does not hold back the others.
+struct OffsitePass {
+    turns: VecDeque<(String, VecDeque<OffsiteOutboxEntry>)>,
+}
+
+impl OffsitePass {
+    /// `rows` are the outstanding rows, oldest first.
+    fn new(mut rows: Vec<OffsiteOutboxEntry>, last_tried: &HashMap<String, Instant>) -> Self {
+        // Stable sorts: equal keys keep the oldest-first order.
+        rows.sort_by_key(|row| row.attempts);
+        let mut turns: Vec<(String, VecDeque<OffsiteOutboxEntry>)> = Vec::new();
+        for row in rows {
+            match turns.iter_mut().find(|(name, _)| *name == row.endpoint) {
+                Some((_, queue)) => queue.push_back(row),
+                None => turns.push((row.endpoint.clone(), VecDeque::from([row]))),
+            }
+        }
+        // Never tried (`None`) sorts before any time.
+        turns.sort_by_key(|(endpoint, _)| last_tried.get(endpoint).copied());
+        Self {
+            turns: turns.into(),
+        }
+    }
+
+    /// The next row to try; its endpoint then goes to the back of the line.
+    fn next_row(&mut self) -> Option<OffsiteOutboxEntry> {
+        let (endpoint, mut queue) = self.turns.pop_front()?;
+        let row = queue.pop_front();
+        if !queue.is_empty() {
+            self.turns.push_back((endpoint, queue));
+        }
+        row
+    }
+
+    /// Leaves an endpoint's remaining rows for a later pass.
+    fn skip_endpoint(&mut self, endpoint: &str) {
+        self.turns.retain(|(name, _)| name != endpoint);
+    }
+}
+
+/// One drain attempt of an offsite row. If it is dropped before it ends (the
+/// worker's time budget ran out), it counts as a failed attempt, so the row
+/// does not go first again.
+struct OffsiteAttempt<'a> {
+    store: &'a LocalVaultStore,
+    row: &'a OffsiteOutboxEntry,
+    ended: bool,
+}
+
+impl<'a> OffsiteAttempt<'a> {
+    fn begin(store: &'a LocalVaultStore, row: &'a OffsiteOutboxEntry) -> Self {
+        Self {
+            store,
+            row,
+            ended: false,
+        }
+    }
+
+    fn completed(mut self) {
+        self.ended = true;
+    }
+
+    fn failed(mut self, error: &str) -> Result<()> {
+        self.ended = true;
+        self.store
+            .record_offsite_failure(&self.row.snapshot_id, &self.row.endpoint, error)?;
+        Ok(())
+    }
+}
+
+impl Drop for OffsiteAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let _ = self.store.record_offsite_failure(
+                &self.row.snapshot_id,
+                &self.row.endpoint,
+                "the attempt was cut off before it finished",
+            );
+        }
+    }
+}
+
 fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -928,6 +1045,110 @@ fn is_ignored_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An outstanding row; `age` orders rows like the store does.
+    fn offsite_row(endpoint: &str, age: u8, attempts: u32) -> OffsiteOutboxEntry {
+        OffsiteOutboxEntry {
+            snapshot_id: [age; 32],
+            record_cid: [age; 32],
+            endpoint: endpoint.to_string(),
+            attempts,
+            last_error: None,
+            created_at_utc: i64::from(age),
+        }
+    }
+
+    /// Runs one drain pass in which every endpoint in `down` fails, and
+    /// returns the (endpoint, snapshot) pairs tried.
+    fn run_pass(
+        rows: Vec<OffsiteOutboxEntry>,
+        last_tried: &HashMap<String, Instant>,
+        down: &[&str],
+    ) -> Vec<(String, u8)> {
+        let mut pass = OffsitePass::new(rows, last_tried);
+        let mut tried = Vec::new();
+        for _ in 0..OFFSITE_DRAIN_BATCH {
+            let Some(row) = pass.next_row() else {
+                break;
+            };
+            if down.contains(&row.endpoint.as_str()) {
+                pass.skip_endpoint(&row.endpoint);
+            }
+            tried.push((row.endpoint, row.snapshot_id[0]));
+        }
+        tried
+    }
+
+    #[test]
+    fn an_operator_that_is_down_does_not_block_the_offsite_queue() {
+        // The operator that is down owes the 20 oldest rows, more than a pass.
+        let mut rows: Vec<_> = (0..20).map(|age| offsite_row("down", age, 3)).collect();
+        rows.extend((20..26).map(|age| offsite_row("up", age, 0)));
+
+        let tried = run_pass(rows, &HashMap::new(), &["down"]);
+        let up: Vec<u8> = tried
+            .iter()
+            .filter(|(endpoint, _)| endpoint == "up")
+            .map(|(_, age)| *age)
+            .collect();
+        assert_eq!(up, vec![20, 21, 22, 23, 24, 25], "oldest first: {tried:?}");
+        assert_eq!(tried.len(), 7, "the down operator is tried once: {tried:?}");
+    }
+
+    #[test]
+    fn offsite_endpoints_take_turns_across_passes() {
+        // A pass cut off on its first attempt only ever reaches one endpoint.
+        let names = ["a", "b", "c"];
+        let start = Instant::now();
+        let mut last_tried = HashMap::new();
+        let mut first = Vec::new();
+        for turn in 0..6u64 {
+            let rows = names.iter().map(|name| offsite_row(name, 1, 0)).collect();
+            let row = OffsitePass::new(rows, &last_tried).next_row().unwrap();
+            last_tried.insert(row.endpoint.clone(), start + Duration::from_secs(turn));
+            first.push(row.endpoint);
+        }
+        assert_eq!(first, ["a", "b", "c", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_offsite_row_that_keeps_failing_goes_after_the_others() {
+        let rows = vec![
+            offsite_row("op", 1, 5),
+            offsite_row("op", 2, 0),
+            offsite_row("op", 3, 0),
+        ];
+        let tried = run_pass(rows, &HashMap::new(), &[]);
+        let order: Vec<u8> = tried.into_iter().map(|(_, age)| age).collect();
+        assert_eq!(order, vec![2, 3, 1]);
+    }
+
+    #[test]
+    fn a_cut_off_offsite_attempt_is_recorded_as_failed() {
+        let store = LocalVaultStore::open(":memory:").unwrap();
+        let endpoint = "https://op1.example".to_string();
+        store
+            .record_durable_ack(&[1; 32], &[1; 32], std::slice::from_ref(&endpoint))
+            .unwrap();
+        let attempts = || {
+            let row = store.list_offsite_outbox().unwrap().remove(0);
+            (row.attempts, row.last_error)
+        };
+
+        let row = store.list_offsite_outbox().unwrap().remove(0);
+        drop(OffsiteAttempt::begin(&store, &row));
+        let (count, error) = attempts();
+        assert_eq!(count, 1);
+        assert!(error.unwrap().contains("cut off"));
+
+        OffsiteAttempt::begin(&store, &row)
+            .failed("refused")
+            .unwrap();
+        assert_eq!(attempts(), (2, Some("refused".to_string())));
+
+        OffsiteAttempt::begin(&store, &row).completed();
+        assert_eq!(attempts().0, 2, "a completed attempt records no failure");
+    }
 
     #[test]
     fn test_is_path_matching_tracked() {
