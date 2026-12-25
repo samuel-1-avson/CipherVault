@@ -2,7 +2,8 @@
 """Fail if production (non-test) Rust code uses .unwrap().
 
 Rule (matches IMPLEMENTATION_PLAN.md P2):
-- Files under tests/ dirs or *tests*.rs are test code: ignored.
+- Files under tests/ dirs, tests.rs, *_tests.rs and *test_support* files are
+  test code: ignored.
 - For src files with an inline `#[cfg(test)]` module, only lines before the
   first `#[cfg(test)]` marker count as production.
 - Files with no marker: the whole file is production.
@@ -25,7 +26,12 @@ CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(.*\btest\b.*\)")
 
 def is_test_path(p: Path) -> bool:
     parts = p.parts
-    return "tests" in parts or "test_support" in p.name or p.name == "tests.rs"
+    return (
+        "tests" in parts
+        or "test_support" in p.name
+        or p.name == "tests.rs"
+        or p.name.endswith("_tests.rs")
+    )
 
 
 def prod_lines(path: Path):
