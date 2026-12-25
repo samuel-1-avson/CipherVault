@@ -63,8 +63,13 @@ async fn boot_node(operator_id: &str, repair: RepairConfig) -> (TestNode, Arc<Op
             max_established_per_peer: None,
             blocked_peers: Vec::new(),
             max_rpc_per_sec_per_peer: None,
-            heartbeat_interval: Duration::from_millis(100),
-            heartbeat_timeout: Duration::from_millis(600),
+            // Repair plans use only peers whose last heartbeat is recent, and
+            // each trigger here assesses once. No test in this file stops a
+            // node, so nothing may expire: unoptimized signature checks keep
+            // these single-threaded test runtimes busy enough to deliver
+            // heartbeats more than half a second late.
+            heartbeat_interval: Duration::from_millis(500),
+            heartbeat_timeout: Duration::from_secs(120),
             repair,
         },
         state.clone(),
