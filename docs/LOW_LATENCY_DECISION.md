@@ -1029,6 +1029,9 @@ verified locally only. Results in §4.2.
     - It replays each row to its endpoint alone (a one-operator pool,
       wait-for-all, no placement rule) and handles at most
       `OFFSITE_DRAIN_BATCH` = 8 rows per pass.
+    - Endpoints take turns, one row each, starting with the one tried longest
+      ago. An endpoint that fails gives up its other turns in that pass, so an
+      operator that is down delays only its own rows.
     - It logs `OFFSITE_SYNC_OK` with `lag_secs`, and `OFFSITE_DROPPED` for
       rows whose endpoint is no longer configured.
   - **TUI:** an `Offsite` line on the overview (`N owed · oldest …`,
