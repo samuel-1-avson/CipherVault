@@ -367,6 +367,17 @@ impl OperatorState {
         fs::read(obj_path).ok()
     }
 
+    /// Stored size of an object, without reading it. `None` when it is not
+    /// held or `cid_hex` is malformed.
+    pub(crate) fn stored_object_size(&self, cid_hex: &str) -> Option<u64> {
+        if cid_hex.len() != 64 || hex::decode(cid_hex).is_err() {
+            return None;
+        }
+        fs::metadata(self.data_dir.join("objects").join(cid_hex))
+            .ok()
+            .map(|metadata| metadata.len())
+    }
+
     /// Computes and signs a cryptographic Proof-of-Storage receipt for a challenged object.
     pub fn generate_pos_proof(
         &self,

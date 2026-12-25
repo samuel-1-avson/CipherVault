@@ -763,6 +763,22 @@ async fn case_push_v2_calls(h: Harness) {
     assert_eq!(presence.receipts.len(), 1, "leg {}", h.label());
     verify(&presence.receipts[0], &nonce).expect("presence proof verifies");
 
+    // A repeated object is proven once, over the last nonce given for it.
+    let last: [u8; 32] = rand::random();
+    let presence = client
+        .challenge_objects_batch(&token, vec![item(&nonce), item(&last)])
+        .await
+        .unwrap();
+    assert_eq!(presence.receipts.len(), 1, "leg {}", h.label());
+    verify(&presence.receipts[0], &last).expect("the last nonce is the one proven");
+
+    // The anonymous recovery token reads single objects, never a batch.
+    let error = client
+        .challenge_objects_batch("recovery_anonymous", vec![item(&nonce)])
+        .await
+        .expect_err("an anonymous batch fails");
+    assert_eq!(server_status(&error), Some(401), "leg {}", h.label());
+
     // Ordered batch append: an identical record is a no-op success, and
     // both entries are reported present.
     let batch = client

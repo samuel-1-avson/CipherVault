@@ -4,15 +4,18 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 use ciphervault_storage::types::{
     AppendRecordResponse, ChallengeRequest, ChallengeResponse, LeaseReceipt, LeaseRequest,
-    OperatorInfo, PeerDescriptor, PosBatchRequest, PosBatchResponse, RecoveryBatchRequest,
-    RecoveryBatchResponse, RecoveryBatchResult, RecoveryRecordsResponse, SessionRequest,
-    SessionResponse, FEATURE_PUSH_V2, MAX_POS_BATCH_ITEMS, MAX_RECOVERY_BATCH_RECORDS,
+    OperatorInfo, PeerDescriptor, PosBatchItem, PosBatchRequest, PosBatchResponse,
+    RecoveryBatchRequest, RecoveryBatchResponse, RecoveryBatchResult, RecoveryRecordsResponse,
+    SessionRequest, SessionResponse, FEATURE_PUSH_V2, MAX_POS_BATCH_BYTES, MAX_POS_BATCH_ITEMS,
+    MAX_RECOVERY_BATCH_RECORDS,
 };
 
 use ciphervault_storage::invites::{JoinRefreshRequest, JoinRequest, JoinResponse};
@@ -21,14 +24,42 @@ use ciphervault_storage::StorageError;
 
 use crate::state::OperatorState;
 
+/// The operator-wide limit on concurrent disk operations.
+fn io_limit() -> Arc<tokio::sync::Semaphore> {
+    static IO_LIMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    IO_LIMIT
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16)))
+        .clone()
+}
+
+/// Longest a [`brief_io`] request waits for a free slot.
+const BRIEF_IO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 async fn bounded_io<T: Send + 'static>(
     operation: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, (StatusCode, String)> {
-    static IO_LIMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let limit = IO_LIMIT
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(16)))
-        .clone();
-    bounded_io_with_limit(limit, operation).await
+    bounded_io_with_limit(io_limit(), operation).await
+}
+
+/// [`bounded_io`] for single proofs and lease calls. Clients do not retry
+/// these on 503 (a refused lease drops the operator from the push), and a
+/// waiting one holds no request body, so it queues for up to
+/// [`BRIEF_IO_WAIT`] before it is refused.
+async fn brief_io<T: Send + 'static>(
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
+    brief_io_with_limit(io_limit(), BRIEF_IO_WAIT, operation).await
+}
+
+async fn brief_io_with_limit<T: Send + 'static>(
+    limit: Arc<tokio::sync::Semaphore>,
+    wait: std::time::Duration,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
+    match tokio::time::timeout(wait, limit.acquire_owned()).await {
+        Ok(Ok(permit)) => run_blocking(permit, operation).await,
+        _ => Err(io_exhausted()),
+    }
 }
 
 async fn bounded_io_with_limit<T: Send + 'static>(
@@ -37,12 +68,22 @@ async fn bounded_io_with_limit<T: Send + 'static>(
 ) -> Result<T, (StatusCode, String)> {
     // Waiting request futures otherwise form an unbounded queue even with a
     // bounded blocking worker pool. Admit immediately or let the caller retry.
-    let permit = limit.try_acquire_owned().map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Operator I/O capacity exhausted; retry later".to_owned(),
-        )
-    })?;
+    let permit = limit.try_acquire_owned().map_err(|_| io_exhausted())?;
+    run_blocking(permit, operation).await
+}
+
+fn io_exhausted() -> (StatusCode, String) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Operator I/O capacity exhausted; retry later".to_owned(),
+    )
+}
+
+/// Runs `operation` on a blocking thread and frees its slot when it ends.
+async fn run_blocking<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         operation()
@@ -224,6 +265,24 @@ pub(crate) fn require_session<'a>(
     if !write && token == "recovery_anonymous" {
         return Ok(token);
     }
+    let permission = if write {
+        crate::state::PERMISSION_WRITE
+    } else {
+        crate::state::PERMISSION_READ
+    };
+    require_vault_session(state, headers, permission)
+}
+
+/// Requires a live session for the vault named in `X-CipherVault-Id` that
+/// holds `permission`. Unlike a [`require_session`] read, it never accepts
+/// the anonymous recovery token.
+pub(crate) fn require_vault_session<'a>(
+    state: &OperatorState,
+    headers: &'a HeaderMap,
+    permission: u32,
+) -> Result<&'a str, (StatusCode, String)> {
+    let token =
+        extract_token(headers).ok_or((StatusCode::UNAUTHORIZED, "Missing bearer token".into()))?;
     let vault_id = extract_vault_id(headers).ok_or((
         StatusCode::BAD_REQUEST,
         "Missing X-CipherVault-Id header".into(),
@@ -234,11 +293,6 @@ pub(crate) fn require_session<'a>(
             "X-CipherVault-Id must be 32-byte hex".into(),
         ));
     }
-    let permission = if write {
-        crate::state::PERMISSION_WRITE
-    } else {
-        crate::state::PERMISSION_READ
-    };
     let valid = state.session_has_permission(token, vault_id, permission);
     if !valid {
         return Err((
@@ -512,35 +566,86 @@ fn parse_pos_nonce(nonce_hex: &str) -> Result<[u8; 32], (StatusCode, String)> {
 /// and the readback for objects already held) and, for new objects, after
 /// every upload has finished (the readback). Either way the nonce reaches the
 /// operator in a later request than the bytes, as with the v1 challenge.
+///
+/// One request can read back many objects, so it needs a vault session, reads
+/// each object once, and covers at most [`MAX_POS_BATCH_BYTES`] of storage.
 pub async fn post_objects_presence(
     State(state): State<Arc<OperatorState>>,
     headers: HeaderMap,
     Json(req): Json<PosBatchRequest>,
 ) -> Result<Json<PosBatchResponse>, (StatusCode, String)> {
-    require_session(&state, &headers, false)?;
+    require_vault_session(&state, &headers, crate::state::PERMISSION_READ)?;
     if req.items.is_empty() || req.items.len() > MAX_POS_BATCH_ITEMS {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("Presence batch must hold 1-{MAX_POS_BATCH_ITEMS} items"),
         ));
     }
-    let mut items = Vec::with_capacity(req.items.len());
-    for item in req.items {
-        items.push((item.cid_hex, parse_pos_nonce(&item.nonce_hex)?));
-    }
-    bounded_io(move || {
-        let mut receipts = Vec::new();
-        let mut missing = Vec::new();
-        for (cid, nonce) in items {
-            match state.generate_pos_proof(&cid, &nonce) {
-                Ok(receipt) => receipts.push(receipt),
-                Err(e) if e == "Object not found" => missing.push(cid),
-                Err(e) => return Err((StatusCode::BAD_REQUEST, e)),
+    let items = distinct_pos_items(req.items)?;
+    bounded_io(move || prove_presence(&state, items, MAX_POS_BATCH_BYTES))
+        .await?
+        .map(Json)
+}
+
+/// A validated presence item: the CID as the caller wrote it, and its nonce.
+type PosItem = (String, [u8; 32]);
+
+/// Validates a presence batch and keeps one nonce per object, in the order
+/// the objects first appear. For a repeated object the last nonce counts:
+/// clients read one receipt per CID.
+fn distinct_pos_items(items: Vec<PosBatchItem>) -> Result<Vec<PosItem>, (StatusCode, String)> {
+    let mut positions: HashMap<[u8; 32], usize> = HashMap::with_capacity(items.len());
+    let mut distinct: Vec<PosItem> = Vec::with_capacity(items.len());
+    for item in items {
+        let nonce = parse_pos_nonce(&item.nonce_hex)?;
+        let cid = hex::decode(&item.cid_hex)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .ok_or((
+                StatusCode::BAD_REQUEST,
+                "Invalid CID in presence batch (must be 64 hex characters)".to_string(),
+            ))?;
+        match positions.entry(cid) {
+            Entry::Occupied(position) => distinct[*position.get()] = (item.cid_hex, nonce),
+            Entry::Vacant(position) => {
+                position.insert(distinct.len());
+                distinct.push((item.cid_hex, nonce));
             }
         }
-        Ok(Json(PosBatchResponse { receipts, missing }))
-    })
-    .await?
+    }
+    Ok(distinct)
+}
+
+/// Proves every held object of a presence batch, or refuses the whole batch
+/// with 413 before reading any object when they add up to more than
+/// `max_bytes`. Objects this operator does not hold cost nothing.
+fn prove_presence(
+    state: &OperatorState,
+    items: Vec<PosItem>,
+    max_bytes: u64,
+) -> Result<PosBatchResponse, (StatusCode, String)> {
+    let mut stored_bytes = 0u64;
+    for (cid, _) in &items {
+        stored_bytes = stored_bytes.saturating_add(state.stored_object_size(cid).unwrap_or(0));
+        if stored_bytes > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Presence batch covers more than {max_bytes} stored bytes; send fewer objects per request"
+                ),
+            ));
+        }
+    }
+    let mut receipts = Vec::new();
+    let mut missing = Vec::new();
+    for (cid, nonce) in items {
+        match state.generate_pos_proof(&cid, &nonce) {
+            Ok(receipt) => receipts.push(receipt),
+            Err(e) if e == "Object not found" => missing.push(cid),
+            Err(e) => return Err((StatusCode::BAD_REQUEST, e)),
+        }
+    }
+    Ok(PosBatchResponse { receipts, missing })
 }
 
 /// Push v2 ordered batch append: applies each record exactly as
@@ -640,13 +745,15 @@ pub async fn post_object_challenge(
     let mut nonce = [0u8; 32];
     nonce.copy_from_slice(&nonce_bytes);
 
-    let receipt = state.generate_pos_proof(&cid, &nonce).map_err(|e| {
-        if e == "Object not found" {
-            (StatusCode::NOT_FOUND, e)
-        } else {
-            (StatusCode::BAD_REQUEST, e)
-        }
-    })?;
+    let receipt = brief_io(move || state.generate_pos_proof(&cid, &nonce))
+        .await?
+        .map_err(|e| {
+            if e == "Object not found" {
+                (StatusCode::NOT_FOUND, e)
+            } else {
+                (StatusCode::BAD_REQUEST, e)
+            }
+        })?;
 
     Ok(Json(receipt))
 }
@@ -659,23 +766,27 @@ pub async fn post_lease(
     require_session(&state, &headers, true)?;
     let voucher = extract_voucher(&headers)?;
 
-    let receipt = state
-        .create_lease_with_voucher(
-            &req.closure_digest_hex,
-            req.byte_count,
-            req.term_days,
-            voucher.as_ref(),
-        )
-        .map_err(storage_error_response)?;
-    if let Some(vault_id_hex) = extract_vault_id(&headers) {
-        if let Err(err) = state.record_lease_owner(&receipt.lease_id, vault_id_hex) {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Lease ownership could not be persisted: {err}"),
-            ));
+    let vault_id_hex = extract_vault_id(&headers).map(str::to_owned);
+    brief_io(move || {
+        let receipt = state
+            .create_lease_with_voucher(
+                &req.closure_digest_hex,
+                req.byte_count,
+                req.term_days,
+                voucher.as_ref(),
+            )
+            .map_err(storage_error_response)?;
+        if let Some(vault_id_hex) = vault_id_hex {
+            if let Err(err) = state.record_lease_owner(&receipt.lease_id, &vault_id_hex) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Lease ownership could not be persisted: {err}"),
+                ));
+            }
         }
-    }
-    Ok(Json(receipt))
+        Ok(Json(receipt))
+    })
+    .await?
 }
 
 #[derive(Deserialize)]
@@ -714,10 +825,12 @@ pub async fn list_leases(
         ));
     }
     require_session(&state, &headers, true)?;
-    let vault_id_hex = extract_vault_id(&headers).ok_or((
-        StatusCode::BAD_REQUEST,
-        "Missing X-CipherVault-Id header".to_string(),
-    ))?;
+    let vault_id_hex = extract_vault_id(&headers)
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "Missing X-CipherVault-Id header".to_string(),
+        ))?
+        .to_owned();
     let limit: usize = match query.limit.as_deref() {
         None => 100,
         Some(raw) => raw.parse().unwrap_or(0),
@@ -728,7 +841,7 @@ pub async fn list_leases(
             "limit must be between 1 and 1000".to_string(),
         ));
     }
-    let mut leases = state.list_leases_for_vault(vault_id_hex);
+    let mut leases = brief_io(move || state.list_leases_for_vault(&vault_id_hex)).await?;
     let total = leases.len();
     leases.truncate(limit);
     Ok(Json(ciphervault_storage::types::LeaseListResponse {
@@ -746,15 +859,18 @@ pub async fn post_renew_lease(
     require_session(&state, &headers, true)?;
     let voucher = extract_voucher(&headers)?;
 
-    let receipt = state
-        .renew_owned_lease_with_voucher(
+    let vault_id_hex = extract_vault_id(&headers).unwrap_or_default().to_owned();
+    let receipt = brief_io(move || {
+        state.renew_owned_lease_with_voucher(
             &lease_id,
             req.additional_days,
             req.byte_count,
-            extract_vault_id(&headers).unwrap_or_default(),
+            &vault_id_hex,
             voucher.as_ref(),
         )
-        .map_err(storage_error_response)?;
+    })
+    .await?
+    .map_err(storage_error_response)?;
     Ok(Json(receipt))
 }
 
@@ -1407,6 +1523,116 @@ mod tests {
         desc2.verify().expect("advertised descriptor verifies");
         std::env::remove_var("CIPHERVAULT_ADVERTISE_ENDPOINT");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Proofs and lease calls queue for a slot instead of failing at once,
+    /// but not for longer than the wait they are given.
+    #[tokio::test]
+    async fn brief_io_waits_for_a_slot_then_gives_up() {
+        let limit = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = limit.clone().try_acquire_owned().unwrap();
+
+        let refused =
+            brief_io_with_limit(limit.clone(), std::time::Duration::from_millis(20), || ())
+                .await
+                .unwrap_err();
+        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+
+        let queued = tokio::spawn(brief_io_with_limit(
+            limit.clone(),
+            std::time::Duration::from_secs(30),
+            || 42,
+        ));
+        tokio::task::yield_now().await;
+        assert!(!queued.is_finished());
+        drop(held);
+        assert_eq!(queued.await.unwrap().unwrap(), 42);
+        assert_eq!(limit.available_permits(), 1);
+    }
+
+    /// One presence request can read many objects, so the anonymous recovery
+    /// token is refused, a repeated object is read once, and a batch over the
+    /// byte cap is refused before any object is read.
+    #[tokio::test]
+    async fn presence_batches_need_a_session_and_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("cv-presence-{}", rand::random::<u128>()));
+        let state = Arc::new(OperatorState::new_with_security(
+            "presence".into(),
+            dir.clone(),
+            ciphervault_crypto::generate_signing_key(),
+            crate::state::OperatorSecurityConfig::legacy(),
+        ));
+        let cids: Vec<String> = [vec![1u8; 100], vec![2u8; 100]]
+            .iter()
+            .map(|bytes| {
+                let cid = hex::encode(ciphervault_format::compute_digest(bytes));
+                state.put_object(&cid, bytes).unwrap();
+                cid
+            })
+            .collect();
+        let absent = "e".repeat(64);
+        let item = |cid: &str, nonce: u8| PosBatchItem {
+            cid_hex: cid.to_string(),
+            nonce_hex: hex::encode([nonce; 32]),
+        };
+
+        for vault in [None, Some("a".repeat(64))] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                axum::http::HeaderValue::from_static("Bearer recovery_anonymous"),
+            );
+            let expected = match &vault {
+                Some(vault) => {
+                    headers.insert(
+                        "X-CipherVault-Id",
+                        axum::http::HeaderValue::from_str(vault).unwrap(),
+                    );
+                    StatusCode::UNAUTHORIZED
+                }
+                None => StatusCode::BAD_REQUEST,
+            };
+            let refused = post_objects_presence(
+                State(state.clone()),
+                headers,
+                Json(PosBatchRequest {
+                    items: vec![item(&cids[0], 1)],
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused.0, expected);
+        }
+
+        let distinct = distinct_pos_items(vec![
+            item(&cids[0], 1),
+            item(&cids[1], 2),
+            item(&cids[0].to_uppercase(), 3),
+            item(&cids[0], 4),
+            item(&absent, 5),
+        ])
+        .unwrap();
+        assert_eq!(
+            distinct,
+            vec![
+                (cids[0].clone(), [4u8; 32]),
+                (cids[1].clone(), [2u8; 32]),
+                (absent.clone(), [5u8; 32]),
+            ]
+        );
+        for malformed in ["", "zz", &"a".repeat(62), &"g".repeat(64)] {
+            let refused = distinct_pos_items(vec![item(malformed, 1)]).unwrap_err();
+            assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+        }
+
+        let answer = prove_presence(&state, distinct.clone(), 200).unwrap();
+        assert_eq!(answer.receipts.len(), 2);
+        assert_eq!(answer.missing, vec![absent]);
+        let refused = prove_presence(&state, distinct, 199).unwrap_err();
+        assert_eq!(refused.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 

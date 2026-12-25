@@ -319,6 +319,11 @@ pub struct PosChallengeRequest {
 
 /// Most items one `POST /v2/objects/presence` may carry.
 pub const MAX_POS_BATCH_ITEMS: usize = 1024;
+/// Most stored bytes one `POST /v2/objects/presence` may cover; the operator
+/// answers 413 above it. The client batches 256 objects, which stay under
+/// 70 MiB even when every one is a 256 KiB chunk (the largest profile) and
+/// one is a 4 MiB manifest.
+pub const MAX_POS_BATCH_BYTES: u64 = 128 * 1024 * 1024;
 /// Most records one `POST /v2/recovery/{locator}/records` may carry.
 pub const MAX_RECOVERY_BATCH_RECORDS: usize = 64;
 
