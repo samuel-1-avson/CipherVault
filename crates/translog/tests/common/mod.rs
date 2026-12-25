@@ -8,7 +8,7 @@
 
 use ciphervault_translog::{empty_root, leaf_hash, node_hash, Hash};
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 
 const DEFAULT_SEED: u64 = 0x5eed_c1f3_2026_1119;
 
@@ -38,7 +38,9 @@ pub fn iterations(default: usize) -> usize {
 
 /// `n` leaf hashes of random entries.
 pub fn random_leaves(rng: &mut StdRng, n: usize) -> Vec<Hash> {
-    (0..n).map(|_| leaf_hash(&rng.gen::<[u8; 24]>())).collect()
+    (0..n)
+        .map(|_| leaf_hash(&rng.random::<[u8; 24]>()))
+        .collect()
 }
 
 /// `MTH(D_n)` straight from the recursive definition of RFC 9162 §2.1.1,

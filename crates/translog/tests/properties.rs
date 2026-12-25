@@ -28,7 +28,7 @@ use ciphervault_translog::proof::{
 use ciphervault_translog::{root_from_leaf_hashes, Hash};
 use common::{flip_bit, iterations, random_leaves, reference_root, rng};
 use rand::rngs::StdRng;
-use rand::Rng;
+use rand::RngExt;
 
 /// The shape of `PATH(m, D_n)` from the recursive definition, bottom-up:
 /// `true` where the proof hash is a right sibling. `None` if `m >= n`.
@@ -73,7 +73,7 @@ fn structural_mutations(
     let mut out = Vec::new();
     for i in 0..proof.len() {
         let mut p = proof.to_vec();
-        p[i] = flip_bit(&p[i], rng.gen_range(0..256));
+        p[i] = flip_bit(&p[i], rng.random_range(0..256));
         out.push(("flipped proof hash", p));
     }
     if !proof.is_empty() {
@@ -89,8 +89,8 @@ fn structural_mutations(
         out.push(("prepended hash", prepended));
     }
     if proof.len() >= 2 {
-        let i = rng.gen_range(0..proof.len());
-        let j = (i + rng.gen_range(1..proof.len())) % proof.len();
+        let i = rng.random_range(0..proof.len());
+        let j = (i + rng.random_range(1..proof.len())) % proof.len();
         if proof[i] != proof[j] {
             let mut swapped = proof.to_vec();
             swapped.swap(i, j);
@@ -133,7 +133,7 @@ fn check_inclusion(
             "{ctx}: accepted {what}"
         );
     };
-    for bit in [0, 255, rng.gen_range(0..256)] {
+    for bit in [0, 255, rng.random_range(0..256)] {
         rejects(
             "flipped leaf",
             &flip_bit(&leaf, bit),
@@ -151,7 +151,7 @@ fn check_inclusion(
             &flip_bit(&root, bit),
         );
     }
-    for (what, mutated) in structural_mutations(&proof, &[root, leaf, rng.gen()], rng) {
+    for (what, mutated) in structural_mutations(&proof, &[root, leaf, rng.random()], rng) {
         rejects(what, &leaf, index, size, &mutated, &root);
     }
     for other in [
@@ -159,7 +159,7 @@ fn check_inclusion(
         index ^ 2,
         index.wrapping_add(1),
         index.wrapping_sub(1),
-        rng.gen_range(0..size),
+        rng.random_range(0..size),
         u64::MAX,
     ] {
         if other != index {
@@ -175,7 +175,7 @@ fn check_inclusion(
         size - 1,
         size * 2,
         size / 2,
-        size + rng.gen_range(1..=size),
+        size + rng.random_range(1..=size),
     ] {
         if other == size || other as usize >= roots.len() {
             continue;
@@ -226,7 +226,7 @@ fn check_consistency(
             "{ctx}: accepted {what}"
         );
     };
-    for bit in [0, 255, rng.gen_range(0..256)] {
+    for bit in [0, 255, rng.random_range(0..256)] {
         rejects(
             "flipped old root",
             old_size,
@@ -254,14 +254,14 @@ fn check_consistency(
             &old_root,
         );
     }
-    for (what, mutated) in structural_mutations(&proof, &[old_root, new_root, rng.gen()], rng) {
+    for (what, mutated) in structural_mutations(&proof, &[old_root, new_root, rng.random()], rng) {
         rejects(what, old_size, new_size, &mutated, &old_root, &new_root);
     }
 
     if !size_checks {
         return;
     }
-    let (r1, r2) = (rng.gen_range(1..=m.max(1)), rng.gen_range(1..=n));
+    let (r1, r2) = (rng.random_range(1..=m.max(1)), rng.random_range(1..=n));
     for (m2, n2) in [
         (m + 1, n),
         (m - 1, n),
@@ -334,7 +334,7 @@ fn every_consistency_proof_in_small_trees() {
 fn proofs_in_random_larger_trees() {
     let (mut rng, seed) = rng(4);
     for _ in 0..iterations(40) {
-        let n = rng.gen_range(1..=2500);
+        let n = rng.random_range(1..=2500);
         let leaves = random_leaves(&mut rng, n);
         let mut roots = Vec::with_capacity(n + 1);
         let mut range = CompactRange::new(0);
@@ -345,9 +345,9 @@ fn proofs_in_random_larger_trees() {
         }
         assert_eq!(roots[n], reference_root(&leaves));
         for _ in 0..4 {
-            let m = rng.gen_range(0..n);
+            let m = rng.random_range(0..n);
             check_inclusion(&leaves, &roots, n, m, false, &mut rng, seed);
-            let old = rng.gen_range(1..=n);
+            let old = rng.random_range(1..=n);
             check_consistency(&leaves, &roots, old, n, false, &mut rng, seed);
         }
     }
@@ -357,14 +357,14 @@ fn proofs_in_random_larger_trees() {
 fn forked_histories_are_inconsistent() {
     let (mut rng, seed) = rng(5);
     for _ in 0..iterations(300) {
-        let n = rng.gen_range(2..=200);
-        let m = rng.gen_range(1..n);
+        let n = rng.random_range(2..=200);
+        let m = rng.random_range(1..n);
         let honest = random_leaves(&mut rng, n);
 
         // A fork that rewrites a leaf the old tree already had.
         let mut rewritten = honest.clone();
-        let j = rng.gen_range(0..m);
-        rewritten[j] = rng.gen();
+        let j = rng.random_range(0..m);
+        rewritten[j] = rng.random();
         let old_root = root_from_leaf_hashes(&honest[..m]);
         let forked_root = root_from_leaf_hashes(&rewritten);
         for proof in [
@@ -380,8 +380,8 @@ fn forked_histories_are_inconsistent() {
         // A different extension of the same old tree is consistent with it,
         // but only under its own proof.
         let mut extended = honest.clone();
-        let j = rng.gen_range(m..n);
-        extended[j] = rng.gen();
+        let j = rng.random_range(m..n);
+        extended[j] = rng.random();
         let extended_root = root_from_leaf_hashes(&extended);
         verify_consistency(
             m as u64,
@@ -430,11 +430,11 @@ fn proof_generation_rejects_bad_positions() {
 fn compact_ranges_merge_like_direct_builds() {
     let (mut rng, seed) = rng(7);
     for _ in 0..iterations(300) {
-        let n = rng.gen_range(0..=600);
+        let n = rng.random_range(0..=600);
         let leaves = random_leaves(&mut rng, n);
-        let begin = rng.gen_range(0..=n);
-        let mid = rng.gen_range(begin..=n);
-        let end = rng.gen_range(mid..=n);
+        let begin = rng.random_range(0..=n);
+        let mid = rng.random_range(begin..=n);
+        let end = rng.random_range(mid..=n);
         let build = |from: usize, to: usize| {
             let mut range = CompactRange::new(from as u64);
             for leaf in &leaves[from..to] {
@@ -454,7 +454,7 @@ fn compact_ranges_merge_like_direct_builds() {
                 .unwrap();
         assert_eq!(rebuilt, direct, "{ctx}");
         let mut extra = direct.hashes().to_vec();
-        extra.push(rng.gen());
+        extra.push(rng.random());
         assert!(
             matches!(
                 CompactRange::from_parts(direct.begin(), direct.end(), extra),
@@ -494,9 +494,9 @@ fn compact_ranges_near_the_top_of_the_index_space() {
     let (mut rng, seed) = rng(8);
     let leaves = random_leaves(&mut rng, 700);
     for _ in 0..iterations(60) {
-        let begin = u64::MAX - 700 + rng.gen_range(0..=700u64);
+        let begin = u64::MAX - 700 + rng.random_range(0..=700u64);
         let count = (u64::MAX - begin) as usize;
-        let split = rng.gen_range(0..=count);
+        let split = rng.random_range(0..=count);
         let build = |from: u64, hashes: &[Hash]| {
             let mut range = CompactRange::new(from);
             for leaf in hashes {
@@ -512,7 +512,7 @@ fn compact_ranges_near_the_top_of_the_index_space() {
             .unwrap();
         assert_eq!(merged, direct, "seed {seed}, begin {begin}, split {split}");
         let mut full = direct.clone();
-        assert_eq!(full.append(rng.gen()), Err(CompactRangeError::Full));
+        assert_eq!(full.append(rng.random()), Err(CompactRangeError::Full));
         assert_eq!(full, direct, "a failed append changes nothing");
     }
     // The full tree of 2^64 - 1 leaves holds one hash per level.
