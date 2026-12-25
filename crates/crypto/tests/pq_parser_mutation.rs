@@ -9,10 +9,10 @@ use ciphervault_crypto::pq::{
     open_hybrid, seal_hybrid, HybridKemPublicKey, HybridKemSecretKey, HybridSigningKey,
     HybridVerificationKey,
 };
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 fn random_bytes(rng: &mut StdRng, max_len: usize) -> Vec<u8> {
-    let mut out = vec![0u8; rng.gen_range(0..=max_len)];
+    let mut out = vec![0u8; rng.random_range(0..=max_len)];
     rng.fill(out.as_mut_slice());
     out
 }
@@ -22,28 +22,28 @@ fn mutate(rng: &mut StdRng, valid: &[u8]) -> Vec<u8> {
     if out.is_empty() {
         return random_bytes(rng, 64);
     }
-    match rng.gen_range(0..7) {
+    match rng.random_range(0..7) {
         0 => {
-            let index = rng.gen_range(0..out.len());
-            out[index] ^= 1 << rng.gen_range(0..8);
+            let index = rng.random_range(0..out.len());
+            out[index] ^= 1 << rng.random_range(0..8);
         }
         1 => {
-            let index = rng.gen_range(0..out.len());
+            let index = rng.random_range(0..out.len());
             out.truncate(index);
         }
         2 => {
-            let index = rng.gen_range(0..=out.len());
-            out.insert(index, rng.gen());
+            let index = rng.random_range(0..=out.len());
+            out.insert(index, rng.random());
         }
         3 => {
-            let index = rng.gen_range(0..out.len());
+            let index = rng.random_range(0..out.len());
             out.remove(index);
         }
         4 => {
-            let index = rng.gen_range(0..out.len());
-            let count = rng.gen_range(1..=16).min(out.len() - index);
+            let index = rng.random_range(0..out.len());
+            let count = rng.random_range(1..=16).min(out.len() - index);
             for byte in &mut out[index..index + count] {
-                *byte = rng.gen();
+                *byte = rng.random();
             }
         }
         5 => out.extend(random_bytes(rng, 64)),

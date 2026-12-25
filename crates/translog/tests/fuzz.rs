@@ -21,7 +21,7 @@ use ciphervault_translog::Hash;
 use common::{iterations, rng};
 use ed25519_dalek::SigningKey;
 use rand::rngs::StdRng;
-use rand::Rng;
+use rand::RngExt;
 
 /// Bytes that matter to the formats under test.
 const INTERESTING: &[u8] = b"\n +=/0123456789x.-_abcpAZ\x00\x01\x7f\xe2\x80\x94\xff";
@@ -29,42 +29,42 @@ const INTERESTING: &[u8] = b"\n +=/0123456789x.-_abcpAZ\x00\x01\x7f\xe2\x80\x94\
 /// Applies one to three random edits to `input`.
 fn mutate(rng: &mut StdRng, input: &[u8]) -> Vec<u8> {
     let mut out = input.to_vec();
-    for _ in 0..rng.gen_range(1..=3) {
-        let interesting = INTERESTING[rng.gen_range(0..INTERESTING.len())];
-        match rng.gen_range(0..7) {
+    for _ in 0..rng.random_range(1..=3) {
+        let interesting = INTERESTING[rng.random_range(0..INTERESTING.len())];
+        match rng.random_range(0..7) {
             0 if !out.is_empty() => {
-                let i = rng.gen_range(0..out.len());
-                out[i] ^= 1 << rng.gen_range(0..8);
+                let i = rng.random_range(0..out.len());
+                out[i] ^= 1 << rng.random_range(0..8);
             }
             1 if !out.is_empty() => {
-                let i = rng.gen_range(0..out.len());
+                let i = rng.random_range(0..out.len());
                 out[i] = interesting;
             }
             2 => {
-                let i = rng.gen_range(0..=out.len());
+                let i = rng.random_range(0..=out.len());
                 out.insert(i, interesting);
             }
             3 if !out.is_empty() => {
-                let i = rng.gen_range(0..out.len());
+                let i = rng.random_range(0..out.len());
                 out.remove(i);
             }
             4 => {
-                let len = rng.gen_range(0..=out.len());
+                let len = rng.random_range(0..=out.len());
                 out.truncate(len);
             }
             5 if !out.is_empty() => {
-                let start = rng.gen_range(0..out.len());
-                let end = rng.gen_range(start..=out.len());
+                let start = rng.random_range(0..out.len());
+                let end = rng.random_range(start..=out.len());
                 let chunk = out[start..end].to_vec();
-                let at = rng.gen_range(0..=out.len());
+                let at = rng.random_range(0..=out.len());
                 out.splice(at..at, chunk);
             }
             _ => {
                 if out.is_empty() {
-                    out.push(rng.gen());
+                    out.push(rng.random());
                 } else {
-                    let i = rng.gen_range(0..out.len());
-                    out[i] = rng.gen();
+                    let i = rng.random_range(0..out.len());
+                    out[i] = rng.random();
                 }
             }
         }
@@ -73,8 +73,8 @@ fn mutate(rng: &mut StdRng, input: &[u8]) -> Vec<u8> {
 }
 
 fn random_bytes(rng: &mut StdRng, max_len: usize) -> Vec<u8> {
-    let len = rng.gen_range(0..=max_len);
-    (0..len).map(|_| rng.gen()).collect()
+    let len = rng.random_range(0..=max_len);
+    (0..len).map(|_| rng.random()).collect()
 }
 
 /// Mutations of the corpus, with one input in five pure noise.
@@ -223,21 +223,21 @@ fn tile_paths_round_trip_and_parse_canonically() {
     let (mut rng, seed) = rng(0xf004);
     let mut corpus = Vec::new();
     for _ in 0..iterations(2000) {
-        let index = match rng.gen_range(0..4) {
-            0 => rng.gen_range(0..1000),
-            1 => rng.gen_range(0..10_000_000),
-            2 => u64::MAX - rng.gen_range(0..1000),
-            _ => rng.gen(),
+        let index = match rng.random_range(0..4) {
+            0 => rng.random_range(0..1000),
+            1 => rng.random_range(0..10_000_000),
+            2 => u64::MAX - rng.random_range(0..1000),
+            _ => rng.random(),
         };
-        let width = if rng.gen_bool(0.5) {
+        let width = if rng.random_bool(0.5) {
             256
         } else {
-            rng.gen_range(1..=255)
+            rng.random_range(1..=255)
         };
-        let tile = if rng.gen_bool(0.2) {
+        let tile = if rng.random_bool(0.2) {
             Tile::entries(index, width).unwrap()
         } else {
-            Tile::hashes(rng.gen_range(0..=63), index, width).unwrap()
+            Tile::hashes(rng.random_range(0..=63), index, width).unwrap()
         };
         let path = tile.path();
         assert_eq!(Tile::parse_path(&path), Ok(tile), "seed {seed}: {path}");
@@ -263,7 +263,7 @@ fn tile_paths_round_trip_and_parse_canonically() {
 fn entry_decoder_accepts_only_v1() {
     let (mut rng, seed) = rng(0xf005);
     for i in 0..iterations(4000) {
-        let entry = LogEntry::new(rng.gen(), rng.gen());
+        let entry = LogEntry::new(rng.random(), rng.random());
         assert_eq!(LogEntry::from_bytes(&entry.to_bytes()), Ok(entry));
         let input = if i % 2 == 0 {
             mutate(&mut rng, &entry.to_bytes())
@@ -395,22 +395,24 @@ fn proof_verifiers_reject_garbage_without_panicking() {
         u64::MAX,
     ];
     let pick = |rng: &mut StdRng| -> u64 {
-        if rng.gen_bool(0.5) {
-            special[rng.gen_range(0..special.len())]
+        if rng.random_bool(0.5) {
+            special[rng.random_range(0..special.len())]
         } else {
-            let bits: u32 = rng.gen_range(1..64);
-            rng.gen_range(0..(1u64 << bits))
+            let bits: u32 = rng.random_range(1..64);
+            rng.random_range(0..(1u64 << bits))
         }
     };
     for i in 0..iterations(6000) {
         let size = pick(&mut rng);
-        let index = match rng.gen_range(0..3) {
+        let index = match rng.random_range(0..3) {
             0 => size.wrapping_sub(1),
             1 => pick(&mut rng),
-            _ => rng.gen_range(0..=size.max(1) - 1),
+            _ => rng.random_range(0..=size.max(1) - 1),
         };
-        let proof: Vec<Hash> = (0..rng.gen_range(0..=70)).map(|_| rng.gen()).collect();
-        let (a, b): (Hash, Hash) = (rng.gen(), rng.gen());
+        let proof: Vec<Hash> = (0..rng.random_range(0..=70))
+            .map(|_| rng.random())
+            .collect();
+        let (a, b): (Hash, Hash) = (rng.random(), rng.random());
         assert!(
             verify_inclusion(&a, index, size, &proof, &b).is_err(),
             "seed {seed}, iteration {i}: garbage inclusion proof accepted"
